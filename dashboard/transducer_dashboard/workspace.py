@@ -49,6 +49,7 @@ from .state import (
 
 RAIL_TAB_WIDTH = 44
 DRAWER_WIDTH = 340
+HEADER_HEIGHT = 56
 
 SHELL_CSS = """
 .td-shell { background: #f5f6f8; }
@@ -69,8 +70,11 @@ SHELL_CSS = """
 """
 
 # The header is an HTML pane, whose content lives in its own shadow root, so
-# shell stylesheets do not reach it. Inline styles keep it one banner row.
+# shell stylesheets do not reach it. Inline styles pin the banner to the
+# viewport: it spans the full width and stays put while the canvas scrolls.
 HEADER_GRID_STYLE = (
+    "position:fixed;top:0;left:0;right:0;width:100vw;"
+    f"height:{HEADER_HEIGHT}px;box-sizing:border-box;z-index:5000;"
     "display:grid;grid-template-columns:1fr auto 1fr;align-items:center;"
     "gap:1rem;background:#fff;border-bottom:1px solid #d8dde6;"
     "padding:0.65rem 1rem;"
@@ -296,10 +300,15 @@ class DashboardShell:
             sizing_mode="stretch_both",
             css_classes=["td-shell"],
             stylesheets=[SHELL_CSS],
+            # The fixed-width grid must not widen the shell: that would stretch
+            # the viewport-fixed banner and let the whole page scroll.
+            min_width=0,
             styles={
                 "height": "100vh",
                 "min-height": "0",
                 "max-height": "100vh",
+                "width": "100vw",
+                "min-width": "0",
                 "overflow": "hidden",
             },
             margin=0,
@@ -993,6 +1002,9 @@ class DashboardShell:
             '<button type="submit">Sign out</button></form>'
             "</div>"
             "</div>",
+            # Keep a same-height placeholder in the flow so the rail and canvas
+            # start below the fixed banner.
+            height=HEADER_HEIGHT,
             sizing_mode="stretch_width",
         )
         return self.header

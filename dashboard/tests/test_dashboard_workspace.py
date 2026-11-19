@@ -20,6 +20,7 @@ from transducer_dashboard.state import (
 from transducer_dashboard.workspace import (
     DRAWER_CSS,
     DRAWER_TITLE_CSS,
+    HEADER_HEIGHT,
     RAIL_CSS,
     RAIL_TAB_WIDTH,
     DashboardShell,
@@ -207,6 +208,10 @@ def test_the_header_has_brand_scene_and_user(tmp_path) -> None:
     shell.create_figure(0, 0)
 
     text = shell.header.object
+    assert "position:fixed" in text
+    assert "width:100vw" in text
+    assert f"height:{HEADER_HEIGHT}px" in text
+    assert "z-index:5000" in text
     assert "display:grid" in text
     assert "grid-template-columns:1fr auto 1fr" in text
     assert "td-header-left" in text
@@ -225,6 +230,19 @@ def test_the_header_shows_no_scene_before_one_is_selected(tmp_path) -> None:
 
     assert "No scene selected" in shell.header.object
     assert "figure" not in shell.header.object
+
+
+def test_the_header_is_fixed_to_the_viewport(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+
+    # The banner is pinned to the viewport at a fixed height; the pane keeps an
+    # equal-height slot in the flow so the rail and canvas start below it.
+    assert shell.view.objects[0] is shell.header
+    assert shell.header.height == HEADER_HEIGHT
+    assert shell.header.sizing_mode == "stretch_width"
+    assert shell.view.min_width == 0
+    assert shell.view.styles["width"] == "100vw"
+    assert shell.view.styles["min-width"] == "0"
 
 
 def test_the_canvas_uses_the_grid_background(tmp_path) -> None:
