@@ -250,9 +250,11 @@ Scene canvas (right of the drawers):
 - **Lock** disables moving, resizing, painting, and figure selection.
 - Each figure has a title ribbon and a chart. Click the ribbon to select and
   highlight the figure; drag the ribbon to move it; drag the lower-right corner
-  to resize. Layouts persist immediately and survive reloads and restarts.
-  Figures stay inside the fixed canvas; when it fills up, creating another
-  figure reports that the scene has no room instead of growing the grid.
+  to resize. Resizing snaps to whole cells as you drag, so the chart reflows to
+  the cell grid rather than to the exact pointer position. Layouts persist
+  immediately and survive reloads and restarts. Figures stay inside the fixed
+  canvas; when it fills up, creating another figure reports that the scene has
+  no room instead of growing the grid.
 
 Charts:
 

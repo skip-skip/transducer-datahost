@@ -386,19 +386,28 @@ a drag or resize cannot leave stale pixel geometry behind.
 
 The geometry is never removed while a card is being dragged or resized. Removing
 it would hand the layout back to the generated stylesheet, and if a re-render has
-discarded that stylesheet every card collapses. Instead the `drag` and `resize`
-events call `sync_item_geometry(active)` for the other cards, skipping the one
-under the pointer, so they reflow live without the active card being fought over.
+discarded that stylesheet every card collapses. The `drag` event calls
+`sync_item_geometry(active)` for the other cards, skipping the one under the
+pointer so the drag helper can place it freely.
+
+The `resize` event deliberately does **not** skip the active card. DDResizable
+writes raw mouse-pixel geometry to the card on every move, and the chart inside
+uses `sizing_mode="stretch_both"`, so it reflows to exactly those pixels. If the
+card were left alone until release, GridStack would snap the box to a cell while
+the chart kept the last mouse-release size. Snapping the active card on every
+resize move keeps the box and the chart on the same cell boundaries throughout
+the gesture, so release changes nothing.
 
 GridStack fires `resizestop` from inside its resize helper's stop callback, and
 `DDResizable._cleanHelper()` then restores the inline `width`, `height`, `left`,
 and `top` captured when the resize began. The render script therefore re-applies
-the node geometry on the next microtask, after that cleanup, and only then
-invalidates the layout. Without the deferred pass a horizontal resize leaves the
-card box at its old width while the chart inside has already reflowed to the new
-one, so the figure clips until the card is moved or the page is reloaded. The
-drag helper removes its styles *before* firing `dragstop` and does not restore
-`width` or `height`, which is why drags never showed the same symptom.
+the snapped node geometry on the next microtask, after that cleanup, and only
+then invalidates the layout. Without the deferred pass a horizontal resize can
+leave the card box at the pre-resize cell size while the chart has already
+reflowed to a larger one, so the figure clips until the card is moved or the
+page is reloaded. The drag helper removes its styles *before* firing `dragstop`
+and does not restore `width` or `height`, which is why drags never showed the
+same symptom.
 
 The row height is also written to `data-cell-height` on `#grid`, and the render
 script reads it from there rather than from the data model. It compares
