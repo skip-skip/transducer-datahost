@@ -69,6 +69,24 @@ def test_the_card_wrapper_fills_its_cell_without_gridstack_styles() -> None:
     assert "bottom: 0;" in GRID_CSS
 
 
+def test_every_cell_span_is_pinned_against_inline_pixel_geometry() -> None:
+    # GridStack writes gs-w/gs-h on cell crossings but skips its resize callback
+    # between them, leaving DDResizable's raw pixels to drive the chart. An
+    # author !important rule is the only declaration that beats inline styles.
+    for width in range(1, GRID_COLUMNS + 1):
+        rule = (
+            f'.grid-stack > .grid-stack-item[gs-w="{width}"] '
+            f"{{ width: {(width * 100) / GRID_COLUMNS}% !important; }}"
+        )
+        assert rule in GRID_CSS
+    for height in range(1, GRID_ROWS + 1):
+        rule = (
+            f'.grid-stack > .grid-stack-item[gs-h="{height}"] '
+            f"{{ height: {height * GRID_ROW_HEIGHT}px !important; }}"
+        )
+        assert rule in GRID_CSS
+
+
 def test_the_render_script_publishes_the_measured_cell_size() -> None:
     render = SceneGrid._scripts["render"]
 
@@ -386,6 +404,9 @@ def test_the_render_script_follows_a_gesture_live() -> None:
     resize = render.split("gridstack.on('resize'")[1].split("})")[0]
     assert "sync_item_geometry()" in resize
     assert "sync_item_geometry(el || event.target)" not in resize
+    # A cell crossing changes the snapped size, so Bokeh must re-measure the
+    # stretched chart immediately rather than waiting for resizestop.
+    assert "view.invalidate_layout()" in resize
 
 
 def test_the_render_script_settles_geometry_after_resize_cleanup() -> None:

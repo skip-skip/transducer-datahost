@@ -32,6 +32,24 @@ from .state import (
 GRID_BACKGROUND = "#f7f8fa"
 GRID_LINE = "#e2e6ec"
 
+# GridStack skips its resize callback on mouse moves that stay inside one cell
+# (`_dragOrResize` returns early when the rounded w/h are unchanged). On those
+# moves DDResizable's raw-pixel inline width/height still reach the card, and a
+# stretch_both chart reflows to the pointer instead of the cell grid. An author
+# stylesheet `!important` rule beats a non-important inline declaration, and
+# keying the rules on the gs-w/gs-h attributes GridStack writes at each cell
+# crossing makes the box snap on its own. Keep one rule per legal span.
+_SNAP_WIDTH_CSS = "\n".join(
+    f'.grid-stack > .grid-stack-item[gs-w="{w}"] '
+    f"{{ width: {(w * 100) / GRID_COLUMNS}% !important; }}"
+    for w in range(1, GRID_COLUMNS + 1)
+)
+_SNAP_HEIGHT_CSS = "\n".join(
+    f'.grid-stack > .grid-stack-item[gs-h="{h}"] '
+    f"{{ height: {h * GRID_ROW_HEIGHT}px !important; }}"
+    for h in range(1, GRID_ROWS + 1)
+)
+
 GRID_CSS = """
 .figure-card {
   background: #fff;
@@ -92,6 +110,12 @@ GRID_CSS = """
   bottom: 0;
   left: 0;
 }}
+/* Pin each card to its cell span. GridStack writes gs-w/gs-h on every cell
+   crossing but skips its resize callback between crossings, so on those moves
+   only DDResizable's raw inline pixels change. An author !important rule beats
+   that inline declaration, keeping the chart's ResizeObserver on cell sizes. */
+{_SNAP_WIDTH_CSS}
+{_SNAP_HEIGHT_CSS}
 .grid-stack.td-mode-edit {{ cursor: crosshair; user-select: none; }}
 .grid-stack.td-mode-edit .grid-stack-item {{ cursor: default; }}
 .grid-stack.td-mode-lock .grid-stack-item {{ cursor: default; }}
@@ -711,15 +735,16 @@ class SceneGrid(pn.layout.GridStack):
         // is the only geometry that survives a re-render, so handing it back to
         // GridStack's generated stylesheet would blank the cards whenever that
         // stylesheet is missing. Drags skip the active card so the drag helper
-        // can place it freely. Resizes snap the active card too: leaving it at
-        // DDResizable's raw mouse pixels lets the Bokeh chart reflow to that
-        // exact size on every move, and it never returns to the cell grid when
-        // the pointer is released.
+        // can place it freely. Resizes snap the active card too; the stylesheet
+        // rules keyed on gs-w/gs-h hold the box between cell crossings.
         gridstack.on('drag', (event, el) => {
           sync_item_geometry(el || event.target)
         })
         gridstack.on('resize', () => {
           sync_item_geometry()
+          // GridStack only emits this when the snapped span changes, which is
+          // exactly when Bokeh needs to re-measure the stretched chart.
+          view.invalidate_layout()
         })
         gridstack.on('change', (event, nodes) => {
           sync_item_geometry()
