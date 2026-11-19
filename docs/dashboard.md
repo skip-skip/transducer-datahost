@@ -226,9 +226,10 @@ Figure settings drawer:
 
 Scene canvas (right of the drawers):
 
-- A fixed 12-column, 6-row grid with 220 px rows; the smallest figure is a
-  single cell. The grid scales in width with the browser but never changes its
-  row count, height, or card density when figures are created.
+- A fixed 12-column, 6-row grid with 110 x 110 px cells (1320 x 660 px); the
+  smallest figure is a single cell. The grid does not scale with the browser: a
+  narrower window scrolls the canvas horizontally instead of shrinking cards,
+  and creating figures never changes its size or card density.
 - The canvas is light gray with 1 px grid lines on the cell boundaries, so
   empty cells read as a working grid behind the white figure cards.
 - A **Lock** / **Unlock** button fixed to the bottom-right overlays the canvas.
@@ -427,7 +428,8 @@ Manual browser checklist:
    the real figure with that exact span, selected. Painting stops at an existing
    figure, and a drag that starts on a figure moves or selects it. The grid
    keeps the same size, row count, and card density before and after the figure
-   appears.
+   appears. Resizing the window does not change card sizes; a narrow window
+   scrolls the canvas horizontally while the rail stays in place.
 5. Click Lock; figures no longer move, resize, or respond to selection, and
    painting is unavailable. Click Unlock to edit again. Reload; the canvas
    starts unlocked.

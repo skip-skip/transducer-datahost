@@ -212,11 +212,13 @@ State remains one JSON file on the `dashboard_state` volume.
 
 - 12 columns.
 - 6 rows.
-- 220 px row height.
+- 110 px row height.
+- 110 px column width, so cells are square.
 - Minimum figure size: 1 cell (1 column x 1 row).
 
-These are module constants for the MVP. The grid is a single static size: it
-never grows when figures are created and only scales in width with the browser.
+These are module constants for the MVP. The grid is a single static size:
+1320 x 660 px. It never grows when figures are created and does not scale with
+the browser; a viewport narrower than the canvas scrolls it horizontally.
 Per-scene grid configuration is a follow-up.
 
 A version 2 document written while the grid still grew with its figures may
@@ -351,11 +353,53 @@ nested Bokeh shadow roots, where shell stylesheets do not reach.
   background.
 
 The grid is fixed at `GRID_ROWS` rows (6) and `GRID_ROWS * GRID_ROW_HEIGHT`
-tall, with `stretch_width` sizing. Only its width follows the browser; creating
-figures never changes the row count, height, or card density. `SceneGrid` derives
-its cell height from that explicit height, so the cell size stays correct even
-when the canvas is rebuilt in place and the new element has not been laid out
-yet. Panel also sizes each figure card from the same explicit height.
+(660 px) tall and `GRID_COLUMNS * GRID_CELL_WIDTH` (1320 px) wide. Both the grid
+and its wrapper use `fixed` sizing, so neither dimension follows the browser;
+creating figures never changes the canvas or the card density. The canvas fills
+the space beside the rail and scrolls horizontally when that space is too
+narrow; it sets `min_width=0` explicitly because Panel otherwise infers a
+`min_width` from the fixed-width child and refuses to shrink. Card `left` and
+`width` stay percentages, but they are now percentages of a fixed canvas, so
+every cell remains 110 px wide. The row height is a
+server constant (`SceneGrid.cell_height`, defaulting to `GRID_ROW_HEIGHT`) that
+the render script passes to GridStack directly. It is never derived from
+`model.height`, `offsetHeight`, or any other measurement: a re-render happens
+before the new element has been laid out, and a zero measurement makes GridStack
+discard its generated geometry stylesheet, which collapses every card to the top
+of the canvas. The `after_layout` and `nrows` scripts re-assert the same
+constant, and the render script disposes any previous GridStack instance on the
+old element before initializing the new one. Panel also sizes each figure card
+from the same explicit height.
+
+The same geometry is written into the rendered HTML: every `.grid-stack-item`
+carries inline `position`, `left`, `width`, `top`, and `height` computed from
+its cells and `cell_height`. GridStack normally positions items from a
+per-instance stylesheet generated at init, and Panel discards the shadow-root
+element that holds it when it re-renders the component. Inline geometry survives
+that replacement, and `sync_item_geometry()` re-applies it from the live
+GridStack nodes after init, on `change`, and on every resize or layout pass, so
+a drag or resize cannot leave stale pixel geometry behind.
+
+The geometry is never removed while a card is being dragged or resized. Removing
+it would hand the layout back to the generated stylesheet, and if a re-render has
+discarded that stylesheet every card collapses. Instead the `drag` and `resize`
+events call `sync_item_geometry(active)` for the other cards, skipping the one
+under the pointer, so they reflow live without the active card being fought over.
+
+GridStack fires `resizestop` from inside its resize helper's stop callback, and
+`DDResizable._cleanHelper()` then restores the inline `width`, `height`, `left`,
+and `top` captured when the resize began. The render script therefore re-applies
+the node geometry on the next microtask, after that cleanup, and only then
+invalidates the layout. Without the deferred pass a horizontal resize leaves the
+card box at its old width while the chart inside has already reflowed to the new
+one, so the figure clips until the card is moved or the page is reloaded. The
+drag helper removes its styles *before* firing `dragstop` and does not restore
+`width` or `height`, which is why drags never showed the same symptom.
+
+The row height is also written to `data-cell-height` on `#grid`, and the render
+script reads it from there rather than from the data model. It compares
+`gridstack.opts.cellHeight` (not `getCellHeight()`, which measures the first item
+when the option is zero) and re-applies the constant when they differ.
 
 The grid canvas is light gray (`#f7f8fa`) with 1 px cell lines (`#e2e6ec`).
 The rule targets the inner `.grid-stack` element and sizes the background with
@@ -439,9 +483,13 @@ figure is created:
   accept the card, and a full `refresh()` remains the fallback if the view
   structure is unexpected.
 
-The targeted path is what makes the pending placeholder hand off to the real
-card quickly: the grid is not torn down, so the placeholder is replaced in place
-instead of disappearing with the old canvas.
+The targeted path keeps the pending placeholder useful: the placeholder is drawn
+in the live grid, and the `MutationObserver` in the render script clears it as
+soon as a `grid-stack-item` appears. Because the grid's children changed, Panel
+re-renders the `ReactiveHTML` component and GridStack is initialized again on a
+fresh element; that re-render is safe because the row height is a server
+constant rather than a measurement, and because the previous GridStack instance
+is disposed before the new one starts.
 
 ### Ribbon click versus drag
 
