@@ -272,7 +272,7 @@ personal/shared split and no editor allowlist in the MVP.
 
 ```text
 Shell (custom pn.Row / pn.Column with self-hosted CSS)
-├── Header banner (three-region grid)
+├── Header banner (three-region grid, fixed to the viewport at full width)
 │   ├── Left: "Transducer dashboard"
 │   ├── Center: scene name · figure count ("No scene selected" when none)
 │   └── Right: "Signed in as <user>" and Sign out
@@ -300,8 +300,12 @@ Shell (custom pn.Row / pn.Column with self-hosted CSS)
 ```
 
 The header is a single `pn.pane.HTML` using a CSS grid (`1fr auto 1fr`) so the
-brand, scene summary, and user block stay left, center, and right without
-absolute positioning. The canvas below it is just the grid: scene title and
+brand, scene summary, and user block stay left, center, and right. It is pinned
+to the viewport with `position: fixed`, a `100vw` width, and a constant
+`HEADER_HEIGHT`, so it always covers the top of the screen at full width and
+neither widens with the fixed-size canvas nor moves when that canvas scrolls.
+The pane keeps an equal-height slot in the shell flow so the rail and canvas
+start below the banner. The canvas below it is just the grid: scene title and
 figure count live only in the banner.
 
 A persistent `pn.Modal` is appended to the shell and opened only when a publish
