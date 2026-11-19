@@ -378,6 +378,15 @@ def test_the_render_script_follows_a_gesture_live() -> None:
     assert "gridstack.on('resize'" in render
     assert "sync_item_geometry(el || event.target)" in render
 
+    # Drags leave the active card to the drag helper, but a resize must snap
+    # that card on every move; otherwise its stretched_both chart reflows to
+    # the raw mouse pixels and stays there after the cell geometry is restored.
+    drag = render.split("gridstack.on('drag'")[1].split("})")[0]
+    assert "sync_item_geometry(el || event.target)" in drag
+    resize = render.split("gridstack.on('resize'")[1].split("})")[0]
+    assert "sync_item_geometry()" in resize
+    assert "sync_item_geometry(el || event.target)" not in resize
+
 
 def test_the_render_script_settles_geometry_after_resize_cleanup() -> None:
     render = SceneGrid._scripts["render"]

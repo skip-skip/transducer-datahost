@@ -350,8 +350,10 @@ class SceneGrid(pn.layout.GridStack):
             ? keep.closest('.grid-stack-item')
             : keep;
           for (const el of gridstack.getGridItems()) {
-            // The card under the pointer is positioned by GridStack's own
-            // drag/resize helper; writing its geometry here would fight it.
+            // During a drag the card under the pointer belongs to GridStack's
+            // drag helper, so writing its geometry here would fight it.
+            // Resizes pass no `keep`: the resized card is snapped like the rest
+            // so its Bokeh chart reflows to cell geometry, not raw mouse pixels.
             if (el === active) {
               continue;
             }
@@ -685,8 +687,8 @@ class SceneGrid(pn.layout.GridStack):
           // GridStack fires 'resizestop' from inside its resize helper's stop
           // callback, then DDResizable._cleanHelper() restores the inline
           // width/height/left/top captured when the resize began. Re-apply the
-          // node geometry after that cleanup so the card box matches the size
-          // the content already reflowed to.
+          // snapped node geometry after that cleanup so the box returns to the
+          // cell boundaries the chart has been tracking throughout the drag.
           const settle = () => {
             if (
               state.gridstack !== gridstack ||
@@ -705,15 +707,19 @@ class SceneGrid(pn.layout.GridStack):
           }
         }
         // Follow the engine live while a card is being dragged or resized so
-        // the other cards reflow around it. The inline geometry is never
-        // removed: it is the only geometry that survives a re-render, so
-        // handing it back to GridStack's generated stylesheet would blank the
-        // cards whenever that stylesheet is missing.
+        // the cards reflow around it. The inline geometry is never removed: it
+        // is the only geometry that survives a re-render, so handing it back to
+        // GridStack's generated stylesheet would blank the cards whenever that
+        // stylesheet is missing. Drags skip the active card so the drag helper
+        // can place it freely. Resizes snap the active card too: leaving it at
+        // DDResizable's raw mouse pixels lets the Bokeh chart reflow to that
+        // exact size on every move, and it never returns to the cell grid when
+        // the pointer is released.
         gridstack.on('drag', (event, el) => {
           sync_item_geometry(el || event.target)
         })
-        gridstack.on('resize', (event, el) => {
-          sync_item_geometry(el || event.target)
+        gridstack.on('resize', () => {
+          sync_item_geometry()
         })
         gridstack.on('change', (event, nodes) => {
           sync_item_geometry()
