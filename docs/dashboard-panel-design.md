@@ -390,13 +390,17 @@ discarded that stylesheet every card collapses. The `drag` event calls
 `sync_item_geometry(active)` for the other cards, skipping the one under the
 pointer so the drag helper can place it freely.
 
-The `resize` event deliberately does **not** skip the active card. DDResizable
-writes raw mouse-pixel geometry to the card on every move, and the chart inside
-uses `sizing_mode="stretch_both"`, so it reflows to exactly those pixels. If the
-card were left alone until release, GridStack would snap the box to a cell while
-the chart kept the last mouse-release size. Snapping the active card on every
-resize move keeps the box and the chart on the same cell boundaries throughout
-the gesture, so release changes nothing.
+The `resize` event deliberately does **not** skip the active card, so the inline
+geometry that survives a re-render always matches its snapped span. That alone
+is not enough for the contents: GridStack's `_dragOrResize` returns early when
+the rounded `w`/`h` have not changed, so its `resize` callback fires only on cell
+crossings. DDResizable writes raw mouse-pixel inline width and height on *every*
+move, and the chart uses `sizing_mode="stretch_both"`, so between crossings the
+chart follows the pointer while the box appears snapped. The stylesheet therefore
+pins each legal span with an author `!important` rule keyed on the `gs-w`/`gs-h`
+attributes GridStack writes at each crossing; those declarations beat DDResizable's
+non-important inline pixels. The `resize` callback also invalidates the Bokeh
+layout, which re-measures the chart at exactly the moment the snapped size changes.
 
 GridStack fires `resizestop` from inside its resize helper's stop callback, and
 `DDResizable._cleanHelper()` then restores the inline `width`, `height`, `left`,
