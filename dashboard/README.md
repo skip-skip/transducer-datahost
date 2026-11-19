@@ -21,7 +21,7 @@ mounted at `/var/lib/transducer-dashboard/state.json`. It contains:
   unpublished figure drafts are per session and are not stored.
 
 Scenes are shared between all users; there are no personal scenes. The grid is
-12 columns wide with 220 px rows, and a figure can be as small as one cell.
+12 columns wide with 110 px rows, and a figure can be as small as one cell.
 
 In the browser, the bottom-right **Lock** button freezes the layout; **Unlock**
 restores editing. While unlocked, figures move and resize, and painting an empty

@@ -39,7 +39,9 @@ from .settings import DashboardSettings
 from .state import (
     DEFAULT_RANGE,
     GRID_COLUMNS,
+    GRID_ROW_HEIGHT,
     GRID_ROWS,
+    GRID_WIDTH,
     RANGES,
     StateError,
     StateStore,
@@ -1135,10 +1137,15 @@ class DashboardShell:
             self.canvas_body,
             css_classes=["td-canvas"],
             sizing_mode="stretch_both",
+            # Panel would otherwise infer min_width from the fixed-width grid
+            # and refuse to let the canvas shrink, so no scrollbar could appear.
+            min_width=0,
             styles={
                 "position": "relative",
                 "z-index": "1",
                 "min-height": "0",
+                "min-width": "0",
+                "overflow-x": "auto",
                 "overflow-y": "auto",
                 "background": GRID_BACKGROUND,
                 "padding-bottom": "5rem",
@@ -1151,9 +1158,11 @@ class DashboardShell:
         grid = SceneGrid(
             ncols=GRID_COLUMNS,
             nrows=rows,
+            cell_height=GRID_ROW_HEIGHT,
             locked=self._locked,
             height=grid_height(rows),
-            sizing_mode="stretch_width",
+            width=GRID_WIDTH,
+            sizing_mode="fixed",
             css_classes=["scene-grid"],
             stylesheets=[GRID_CSS],
         )
@@ -1183,8 +1192,9 @@ class DashboardShell:
         self._schedule_chart_load(scene["id"])
         return pn.Column(
             grid,
+            width=GRID_WIDTH,
             height=grid_height(rows),
-            sizing_mode="stretch_width",
+            sizing_mode="fixed",
             margin=(0, 0, 0, 0),
         )
 

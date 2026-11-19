@@ -75,13 +75,22 @@ GRID_CSS = """
   background-image:
     linear-gradient(to right, {GRID_LINE} 1px, transparent 1px),
     linear-gradient(to bottom, {GRID_LINE} 1px, transparent 1px);
-  /* The render script publishes the cell size GridStack actually snapped to,
-     so the lines stay on cell edges at any width or row height. The values
-     below are only fallbacks for the first paint. */
+  /* The canvas has a fixed point size. The render script publishes the cell
+     size GridStack actually snapped to, so the lines stay on cell edges; the
+     values below are only fallbacks for the first paint. */
   background-size:
     var(--td-cell-width, calc(100% / {GRID_COLUMNS}))
     var(--td-cell-height, {GRID_ROW_HEIGHT}px);
   box-shadow: inset -1px -1px 0 {GRID_LINE};
+}}
+/* GridStack normally sizes the content wrapper from the stylesheet it
+   generates at init. Pin it to the item here so the card keeps filling its
+   cell even if that stylesheet is discarded by a re-render. */
+.grid-stack > .grid-stack-item > .grid-stack-item-content {{
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
 }}
 .grid-stack.td-mode-edit {{ cursor: crosshair; user-select: none; }}
 .grid-stack.td-mode-edit .grid-stack-item {{ cursor: default; }}
@@ -225,19 +234,53 @@ class SceneGrid(pn.layout.GridStack):
         default=MIN_FIGURE_HEIGHT, bounds=(1, None), doc="Minimum figure height."
     )
 
+    cell_height = param.Integer(
+        default=GRID_ROW_HEIGHT,
+        bounds=(1, None),
+        doc=(
+            "Fixed pixel height of one grid row. The client uses this value "
+            "instead of measuring the element, which is zero-sized while a "
+            "re-render is still being laid out."
+        ),
+    )
+
     _template = """
-    <div id="grid" class="grid-stack" style="width: 100%; height: 100%">
+    {% set cols = ncols or 12 %}
+    {% set rows = nrows or 6 %}
+    <div id="grid" class="grid-stack"
+         data-cell-height="{{ cell_height }}"
+         style="width: 100%; height: 100%">
     {% for key, obj in objects.items() %}
-      <div data-id="{{ id(obj) }}" class="grid-stack-item" gs-h="{{ (key[2] or nrows)-(key[0] or 0) }}" gs-w="{{ (key[3] or ncols)-(key[1] or 0) }}" gs-y="{{ (key[0] or 0) }}" gs-x="{{ (key[1] or 0) }}" gs-min-w="{{ min_figure_width }}" gs-min-h="{{ min_figure_height }}">
+      {% set x0 = key[1] or 0 %}
+      {% set y0 = key[0] or 0 %}
+      {% set w = (key[3] or cols) - x0 %}
+      {% set h = (key[2] or rows) - y0 %}
+      <div data-id="{{ id(obj) }}" class="grid-stack-item"
+           gs-h="{{ h }}" gs-w="{{ w }}" gs-y="{{ y0 }}" gs-x="{{ x0 }}"
+           gs-min-w="{{ min_figure_width }}" gs-min-h="{{ min_figure_height }}"
+           style="position: absolute;
+                  left: {{ (x0 * 100) / cols }}%;
+                  width: {{ (w * 100) / cols }}%;
+                  top: {{ y0 * cell_height }}px;
+                  height: {{ h * cell_height }}px;">
         <div id="content" class="grid-stack-item-content">${obj}</div>
       </div>
     {% endfor %}
     </div>
-    """  # noqa: E501
+    """
 
     _scripts = {
         **pn.layout.GridStack._scripts,
         "render": """
+        // The row height is a server constant, also written onto the element
+        // so it does not depend on the data model arriving before the script.
+        // Never measure the element here: on a re-render the new element has
+        // not been laid out yet, and a zero measurement makes GridStack drop
+        // its geometry rules.
+        const row_height = Number(
+          grid.getAttribute('data-cell-height') || data.cell_height
+        )
+        state.cell_height = row_height
         const options = {
           column: data.ncols,
           disableResize: !data.allow_resize,
@@ -248,14 +291,90 @@ class SceneGrid(pn.layout.GridStack):
         }
         if (data.nrows) {
           options.row = data.nrows
-          const height = model.height || grid.offsetHeight;
-          options.cellHeight = Math.floor(height/data.nrows);
+        }
+        if (Number.isFinite(row_height) && row_height > 0) {
+          options.cellHeight = row_height
+        }
+        if (state.cell_resize_observer) {
+          state.cell_resize_observer.disconnect();
+        }
+        if (state.pending_timeout) {
+          clearTimeout(state.pending_timeout);
+          state.pending_timeout = null;
+        }
+        if (state.gridstack && state.gridstack.el && state.gridstack.el !== grid) {
+          try {
+            state.gridstack.destroy(false);
+          } catch (error) {
+            // The previous instance may already be gone.
+          }
         }
         const gridstack = GridStack.init(options, grid);
+
+        function enforce_cell_height() {
+          if (!gridstack.opts) {
+            return;
+          }
+          const target = Number(state.cell_height);
+          if (!Number.isFinite(target) || target <= 0) {
+            return;
+          }
+          // Compare the configured value, not getCellHeight(): when
+          // opts.cellHeight is 0 that method measures the first item instead
+          // of reporting the zero, so the missing stylesheet would go
+          // unnoticed.
+          if (
+            gridstack.opts.cellHeight !== target ||
+            gridstack.opts.cellHeightUnit !== 'px'
+          ) {
+            gridstack.cellHeight(target);
+          }
+        }
+        enforce_cell_height();
+        // GridStack positions items through a per-instance stylesheet that is
+        // recreated by every GridStack.init(). Panel discards the element that
+        // holds it on a re-render, which leaves the items without top/height
+        // (and left/width) until GridStack runs again. Inline geometry is part
+        // of the rendered HTML, so it survives that re-render; mirror the
+        // current node layout back onto the items after any layout change.
+        function sync_item_geometry(keep) {
+          if (!gridstack.el) {
+            return;
+          }
+          const cols = data.ncols || 1;
+          const height = Number(state.cell_height);
+          if (!Number.isFinite(height) || height <= 0) {
+            return;
+          }
+          const active = (keep && keep.closest)
+            ? keep.closest('.grid-stack-item')
+            : keep;
+          for (const el of gridstack.getGridItems()) {
+            // The card under the pointer is positioned by GridStack's own
+            // drag/resize helper; writing its geometry here would fight it.
+            if (el === active) {
+              continue;
+            }
+            const node = el.gridstackNode;
+            if (!node) {
+              continue;
+            }
+            el.style.position = 'absolute';
+            el.style.left = `${(node.x * 100) / cols}%`;
+            el.style.width = `${(node.w * 100) / cols}%`;
+            el.style.top = `${node.y * height}px`;
+            el.style.height = `${node.h * height}px`;
+          }
+        }
         // Paint the cell grid from the geometry GridStack is using. Row heights
         // are pixels and column widths are percentages, so measuring both keeps
         // the background on the same snapping intervals as the figures.
         function sync_cell_size() {
+          if (!gridstack.el || !gridstack.opts) {
+            return;
+          }
+          enforce_cell_height();
+          sync_item_geometry();
           const cell_width = gridstack.cellWidth();
           const cell_height = gridstack.getCellHeight();
           if (Number.isFinite(cell_width) && cell_width > 0) {
@@ -412,7 +531,10 @@ class SceneGrid(pn.layout.GridStack):
         }
 
         state.sync_cell_size = sync_cell_size;
+        state.sync_item_geometry = sync_item_geometry;
+        state.enforce_cell_height = enforce_cell_height;
         sync_cell_size();
+        sync_item_geometry();
         if (typeof ResizeObserver !== 'undefined') {
           if (state.cell_resize_observer) {
             state.cell_resize_observer.disconnect();
@@ -551,21 +673,72 @@ class SceneGrid(pn.layout.GridStack):
               x1: node.x+node.w, y1: node.y+node.h
             })
           }
+          // A re-render can run this before the new grid has picked up its
+          // items. Publishing an empty snapshot would make the server clear
+          // the stored layout, so only send a complete one.
+          if (items.length !== gridstack.getGridItems().length) {
+            return
+          }
           data.state = items
         }
+        function settle_resize() {
+          // GridStack fires 'resizestop' from inside its resize helper's stop
+          // callback, then DDResizable._cleanHelper() restores the inline
+          // width/height/left/top captured when the resize began. Re-apply the
+          // node geometry after that cleanup so the card box matches the size
+          // the content already reflowed to.
+          const settle = () => {
+            if (
+              state.gridstack !== gridstack ||
+              !gridstack.el ||
+              !gridstack.el.isConnected
+            ) {
+              return;
+            }
+            sync_item_geometry();
+            view.invalidate_layout();
+          };
+          if (typeof queueMicrotask === 'function') {
+            queueMicrotask(settle);
+          } else {
+            setTimeout(settle, 0);
+          }
+        }
+        // Follow the engine live while a card is being dragged or resized so
+        // the other cards reflow around it. The inline geometry is never
+        // removed: it is the only geometry that survives a re-render, so
+        // handing it back to GridStack's generated stylesheet would blank the
+        // cards whenever that stylesheet is missing.
+        gridstack.on('drag', (event, el) => {
+          sync_item_geometry(el || event.target)
+        })
+        gridstack.on('resize', (event, el) => {
+          sync_item_geometry(el || event.target)
+        })
+        gridstack.on('change', (event, nodes) => {
+          sync_item_geometry()
+        })
         gridstack.on('dragstop', (event, el) => {
+          sync_item_geometry()
           sync_state()
         })
         gridstack.on('resizestop', (event, el) => {
+          sync_item_geometry()
           sync_state()
-          view.invalidate_layout()
+          settle_resize()
         })
         sync_state()
         state.gridstack = gridstack
         state.init = false
         """,
         "after_layout": """
-        self.nrows()
+        if (!state.gridstack) {
+          return
+        }
+        state.gridstack.opts.row = data.nrows
+        if (state.enforce_cell_height) {
+          state.enforce_cell_height()
+        }
         if (!state.init) {
           state.init = true
           view.invalidate_layout()
@@ -573,6 +746,25 @@ class SceneGrid(pn.layout.GridStack):
         state.gridstack.engine._notify()
         if (state.sync_cell_size) {
           state.sync_cell_size()
+        }
+        if (state.sync_item_geometry) {
+          state.sync_item_geometry()
+        }
+        """,
+        "nrows": """
+        if (!state.gridstack) {
+          return
+        }
+        state.gridstack.opts.row = data.nrows
+        const el = state.gridstack.el
+        const raw = el && el.getAttribute('data-cell-height')
+        const target = Number(raw || data.cell_height || state.cell_height)
+        if (Number.isFinite(target) && target > 0) {
+          state.cell_height = target
+          state.gridstack.cellHeight(target)
+        }
+        if (state.sync_item_geometry) {
+          state.sync_item_geometry()
         }
         """,
         "locked": """

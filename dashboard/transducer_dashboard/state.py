@@ -37,7 +37,12 @@ LOCK_FILENAME = ".state.lock"
 # Grid configuration for the MVP. Per-scene grids are a follow-up.
 GRID_COLUMNS = 12
 GRID_ROWS = 6
-GRID_ROW_HEIGHT = 220
+GRID_ROW_HEIGHT = 110
+# Fixed point scale for the canvas: 110 x 110 px cells, so the grid is
+# 1320 x 660 px. A narrower viewport scrolls the canvas instead of shrinking
+# cards or redistributing columns.
+GRID_CELL_WIDTH = GRID_ROW_HEIGHT
+GRID_WIDTH = GRID_COLUMNS * GRID_CELL_WIDTH
 MIN_FIGURE_WIDTH = 1
 MIN_FIGURE_HEIGHT = 1
 # Non-interactive callers (demo fixtures, scripts) still get a readable figure.

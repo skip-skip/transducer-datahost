@@ -1,5 +1,6 @@
 import json
 
+import jinja2
 import panel as pn
 
 from transducer_dashboard.grid import (
@@ -12,9 +13,11 @@ from transducer_dashboard.grid import (
     grid_height,
 )
 from transducer_dashboard.state import (
+    GRID_CELL_WIDTH,
     GRID_COLUMNS,
     GRID_ROW_HEIGHT,
     GRID_ROWS,
+    GRID_WIDTH,
     MIN_FIGURE_HEIGHT,
     MIN_FIGURE_WIDTH,
 )
@@ -40,6 +43,13 @@ def test_grid_height_uses_the_configured_row_height() -> None:
     assert grid_height() == GRID_ROWS * GRID_ROW_HEIGHT
 
 
+def test_the_grid_has_a_fixed_point_scale() -> None:
+    # Square 110 px cells: 12 x 6 cells in a fixed 1320 x 660 px canvas.
+    assert GRID_CELL_WIDTH == GRID_ROW_HEIGHT
+    assert GRID_WIDTH == GRID_COLUMNS * GRID_CELL_WIDTH
+    assert GRID_WIDTH == 1320
+
+
 def test_the_grid_background_tracks_the_cell_size() -> None:
     assert "--td-cell-width" in GRID_CSS
     assert "--td-cell-height" in GRID_CSS
@@ -51,6 +61,14 @@ def test_the_grid_background_tracks_the_cell_size() -> None:
     assert ":host(.scene-grid)" in GRID_CSS
 
 
+def test_the_card_wrapper_fills_its_cell_without_gridstack_styles() -> None:
+    # GridStack sizes .grid-stack-item-content from the stylesheet it
+    # generates at init, which a Panel re-render discards.
+    assert ".grid-stack > .grid-stack-item > .grid-stack-item-content" in GRID_CSS
+    assert "top: 0;" in GRID_CSS
+    assert "bottom: 0;" in GRID_CSS
+
+
 def test_the_render_script_publishes_the_measured_cell_size() -> None:
     render = SceneGrid._scripts["render"]
 
@@ -60,6 +78,48 @@ def test_the_render_script_publishes_the_measured_cell_size() -> None:
     assert "'--td-cell-height'" in render
     assert "ResizeObserver" in render
     assert "state.sync_cell_size()" in SceneGrid._scripts["after_layout"]
+
+
+def test_the_grid_uses_a_fixed_server_side_cell_height() -> None:
+    grid = SceneGrid(ncols=GRID_COLUMNS, nrows=GRID_ROWS)
+
+    assert grid.cell_height == GRID_ROW_HEIGHT
+    render = SceneGrid._scripts["render"]
+    assert "options.cellHeight = row_height" in render
+    assert "grid.getAttribute('data-cell-height')" in render
+    # A re-render happens before the new element is laid out, so measuring it
+    # would produce a zero row height and GridStack would drop its geometry.
+    assert "offsetHeight" not in render
+    assert "model.height" not in render
+
+
+def test_the_after_layout_script_keeps_the_fixed_cell_height() -> None:
+    after_layout = SceneGrid._scripts["after_layout"]
+    nrows = SceneGrid._scripts["nrows"]
+
+    assert "state.enforce_cell_height()" in after_layout
+    assert "self.nrows()" not in after_layout
+    assert "offsetHeight" not in after_layout
+    assert "data.cell_height" in nrows
+    assert "offsetHeight" not in nrows
+
+
+def test_the_cell_height_scripts_ignore_a_missing_value() -> None:
+    # Never pass undefined to GridStack.cellHeight(): it would fall back to a
+    # square cell measured from an element that may not be laid out yet.
+    render = SceneGrid._scripts["render"]
+    nrows = SceneGrid._scripts["nrows"]
+
+    assert "Number.isFinite(target)" in render
+    assert "Number.isFinite(target)" in nrows
+
+
+def test_the_render_script_replaces_the_previous_gridstack_instance() -> None:
+    render = SceneGrid._scripts["render"]
+
+    assert "state.gridstack.destroy(false)" in render
+    assert "state.cell_resize_observer.disconnect()" in render
+    assert "state.gridstack = gridstack" in render
 
 
 def test_scene_grid_enforces_minimum_figure_size() -> None:
@@ -233,3 +293,116 @@ def test_chart_placeholder_escapes_its_message() -> None:
 
     assert "&lt;b&gt;bad&lt;/b&gt;" in pane.object
     assert "figure-chart-error" in pane.object
+
+
+def render_grid_template(grid: SceneGrid) -> str:
+    """Render the ReactiveHTML template without a running server."""
+
+    context = {
+        "id": id,
+        "objects": grid.objects,
+        "ncols": grid.ncols,
+        "nrows": grid.nrows,
+        "cell_height": grid.cell_height,
+        "min_figure_width": grid.min_figure_width,
+        "min_figure_height": grid.min_figure_height,
+    }
+    return jinja2.Template(SceneGrid._template).render(context)
+
+
+def test_the_template_sets_item_geometry_inline() -> None:
+    # GridStack's own geometry lives in a stylesheet it generates at init.
+    # Panel discards the element that holds it when it re-renders the grid, so
+    # the geometry must also be part of the rendered HTML.
+    grid = SceneGrid(
+        ncols=GRID_COLUMNS, nrows=GRID_ROWS, cell_height=GRID_ROW_HEIGHT
+    )
+    card = FigureCard(make_figure(), on_select=lambda figure_id: None)
+
+    grid[1:3, 3:6] = card
+
+    html = render_grid_template(grid)
+
+    assert "position: absolute;" in html
+    assert "left: 25.0%;" in html
+    assert "width: 25.0%;" in html
+    assert f"top: {GRID_ROW_HEIGHT}px;" in html
+    assert f"height: {2 * GRID_ROW_HEIGHT}px;" in html
+
+
+def test_the_grid_carries_its_row_height_as_an_attribute() -> None:
+    # The render script reads the height from the element instead of relying
+    # on the data model being applied first.
+    grid = SceneGrid(
+        ncols=GRID_COLUMNS, nrows=GRID_ROWS, cell_height=GRID_ROW_HEIGHT
+    )
+
+    html = render_grid_template(grid)
+
+    assert f'data-cell-height="{GRID_ROW_HEIGHT}"' in html
+
+
+def test_enforce_cell_height_checks_the_configured_value() -> None:
+    # getCellHeight() measures the first item when opts.cellHeight is 0, which
+    # hides the fact that GridStack never generated its geometry stylesheet.
+    render = SceneGrid._scripts["render"]
+
+    assert "gridstack.opts.cellHeight !== target" in render
+    assert "gridstack.opts.cellHeightUnit !== 'px'" in render
+    assert "gridstack.getCellHeight() !== target" not in render
+
+
+def test_the_render_script_resyncs_item_geometry_after_layout_changes() -> None:
+    render = SceneGrid._scripts["render"]
+    after_layout = SceneGrid._scripts["after_layout"]
+    nrows = SceneGrid._scripts["nrows"]
+
+    assert "function sync_item_geometry(keep)" in render
+    assert "state.sync_item_geometry = sync_item_geometry" in render
+    assert "sync_item_geometry()" in render
+    assert "gridstack.on('change'" in render
+    assert "state.sync_item_geometry()" in after_layout
+    assert "state.sync_item_geometry()" in nrows
+
+
+def test_the_render_script_follows_a_gesture_live() -> None:
+    render = SceneGrid._scripts["render"]
+
+    # Removing inline geometry on dragstart/resizestart used to hand the
+    # layout back to a stylesheet that a re-render may have discarded, which
+    # blanked every card until the pointer was released.
+    assert "clear_item_geometry" not in render
+    assert "gridstack.on('dragstart'" not in render
+    assert "gridstack.on('resizestart'" not in render
+    assert "gridstack.on('drag'" in render
+    assert "gridstack.on('resize'" in render
+    assert "sync_item_geometry(el || event.target)" in render
+
+
+def test_the_render_script_settles_geometry_after_resize_cleanup() -> None:
+    render = SceneGrid._scripts["render"]
+
+    # DDResizable._cleanHelper() restores the pre-resize inline geometry after
+    # GridStack fires 'resizestop', so the final sync has to run later.
+    assert "function settle_resize()" in render
+    assert "queueMicrotask(settle)" in render
+    assert "setTimeout(settle, 0)" in render
+    assert "state.gridstack !== gridstack" in render
+
+    settle = render.split("function settle_resize()")[1].split(
+        "// Follow the engine live"
+    )[0]
+    assert "sync_item_geometry();" in settle
+    assert "view.invalidate_layout();" in settle
+
+    resizestop = render.split("gridstack.on('resizestop'")[1].split("})")[0]
+    assert "settle_resize()" in resizestop
+    assert "view.invalidate_layout()" not in resizestop
+
+
+def test_sync_state_never_publishes_a_partial_layout() -> None:
+    render = SceneGrid._scripts["render"]
+
+    # The server reacts to an empty state by clearing the stored layout, so a
+    # snapshot must only be sent once the grid has picked up every item.
+    assert "items.length !== gridstack.getGridItems().length" in render

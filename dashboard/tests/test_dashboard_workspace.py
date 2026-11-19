@@ -14,6 +14,7 @@ from transducer_dashboard.state import (
     GRID_COLUMNS,
     GRID_ROW_HEIGHT,
     GRID_ROWS,
+    GRID_WIDTH,
     StateStore,
 )
 from transducer_dashboard.workspace import (
@@ -601,10 +602,28 @@ def test_a_selected_scene_shows_an_empty_grid(tmp_path) -> None:
     assert shell.grid is not None
     assert shell.grid.ncols == GRID_COLUMNS
     assert shell.grid.nrows == 6
-    assert shell.grid.sizing_mode == "stretch_width"
+    assert shell.grid.sizing_mode == "fixed"
+    assert shell.grid.width == GRID_WIDTH
     assert shell.grid.height == 6 * GRID_ROW_HEIGHT
+    assert shell.canvas_body.width == GRID_WIDTH
     assert shell.canvas_body.height == 6 * GRID_ROW_HEIGHT
     assert shell.figure_cards == {}
+
+
+def test_the_canvas_scrolls_horizontally_instead_of_scaling(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+
+    shell.create_scene()
+
+    # The canvas fills the space beside the rail, but its fixed-width content
+    # overflows into a horizontal scrollbar on a narrower viewport.
+    canvas = shell._view.objects[1].objects[1]
+    assert canvas.sizing_mode == "stretch_both"
+    assert canvas.min_width == 0
+    assert canvas.styles["overflow-x"] == "auto"
+    assert canvas.styles["overflow-y"] == "auto"
+    assert shell.grid.width == GRID_WIDTH
+    assert shell.canvas_body.width == GRID_WIDTH
 
 
 def test_create_figure_creates_a_default_size_figure(tmp_path) -> None:
@@ -729,6 +748,7 @@ def test_creating_a_figure_never_resizes_the_grid(tmp_path) -> None:
     assert second["layout"] == {"x": 3, "y": 0, "w": 3, "h": 2}
     assert shell.grid is grid
     assert shell.grid.nrows == GRID_ROWS
+    assert shell.grid.cell_height == GRID_ROW_HEIGHT
     assert shell.grid.height == GRID_ROWS * GRID_ROW_HEIGHT
     assert shell.canvas_body.height == GRID_ROWS * GRID_ROW_HEIGHT
     assert shell.rail is rail
