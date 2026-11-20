@@ -27,9 +27,9 @@ def make_figure(figure_id: str = "fig", title: str = "Untitled figure"):
     return {
         "id": figure_id,
         "title": title,
-        "location_id": None,
-        "series_id": None,
-        "range": "7d",
+        "x_label": "Time",
+        "y_label": "Value",
+        "mappings": {"x": "ts", "y": "value", "color": "identification"},
         "layout": {"x": 0, "y": 0, "w": 3, "h": 2},
     }
 

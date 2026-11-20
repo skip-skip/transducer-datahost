@@ -576,7 +576,13 @@ The service adds only read-only endpoints to the API: `/whoami`, `/series/{id}`,
 
 ## ADR-027: Select dashboard figures by location, not logger
 
-**Status:** Accepted
+**Status:** Superseded by the v3 figure-mappings design
+([dashboard.md](dashboard.md), [dashboard-panel-design.md](dashboard-panel-design.md))
+
+The decision below is retained as history. V3 replaces the location/analyte
+selectors with generic x, y, and color mappings and reads grouped rows from
+`GET /points`, so a figure can split one chart into one line per location,
+serial, analyte, unit, or channel without a per-figure series binding.
 
 **Context:** Figures were reached by picking a logger serial ("Source") and then one of
 its series. In this dataset loggers move between wells — one serial appears at `MCMW-04`,
@@ -613,7 +619,7 @@ several locations into one chart.
 
 ## ADR-028: Use HoloViz Panel for the dashboard frontend
 
-**Status:** Accepted (implementation in progress)
+**Status:** Accepted; v3 redesign implemented locally, browser verification pending
 
 **Context:** The dashboard v1 UI is FastAPI + Jinja2 + HTMX + Plotly. It renders a
 single selected figure at a time and keeps figures in a flat folder list. A scenes
@@ -633,11 +639,12 @@ inside the existing FastAPI service.
   environment is upgraded from 1.4.4.
 - FastAPI keeps `/login`, `/logout`, `/health`, the security headers, the read client,
   and the JSON state store. Panel owns the dashboard UI.
-- State moves to version 2: a list of **shared** scenes, each with gridded figures.
-  There is no personal/shared split and no editor allowlist in the MVP; any valid read
-  token may create/delete scenes and edit figures.
-- A version 1 state file is archived as `state.v1.json` and replaced with an empty
-  version 2 document. Personal figures are not published into shared scenes.
+- State moves to version 3: a list of **shared** scenes, each with gridded figures.
+  Figures store axis labels and x/y/color mappings instead of a location/series pair
+  and range. There is no personal/shared split and no editor allowlist in the MVP;
+  any valid read token may create/delete scenes and edit figures.
+- A version 2 state file is archived as `state.v2.json` and replaced with an empty
+  version 3 document. No saved figure settings are published into shared scenes.
 - The grid is fixed at 12 columns, 6 rows, 110 px square cells, and a
   1320 x 660 px canvas. It never grows when figures are created and does not
   scale with the browser: a narrow viewport scrolls the canvas horizontally.
@@ -675,5 +682,5 @@ The detailed component, state, interaction, and test design is in
 - No database schema, role, or read-API write route changes.
 
 This ADR supersedes the UI stack and the personal/shared figure scoping in ADR-026. It
-retains ADR-026's JSON state and authentication boundaries and ADR-027's location-based
-figure selection.
+retains ADR-026's JSON state and authentication boundaries. ADR-027's location-based
+figure selection was later superseded by the v3 mappings noted above.

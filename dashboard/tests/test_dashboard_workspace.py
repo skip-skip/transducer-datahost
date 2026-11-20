@@ -58,12 +58,31 @@ SERIES = [
 ]
 SERIES_BY_LOCATION = {1: SERIES[:2], 2: SERIES[2:]}
 POINTS = [
-    {"ts": "2026-11-10T00:00:00", "value": 1.5},
-    {"ts": "2026-11-10T01:00:00", "value": 2.5},
+    {
+        "ts": "2026-11-10T00:00:00",
+        "ts_utc": "2026-11-10T05:00:00+00:00",
+        "value": 1.5,
+        "min_value": 1.0,
+        "max_value": 2.0,
+        "n": 3,
+        "group": "LEVEL",
+    },
+    {
+        "ts": "2026-11-10T01:00:00",
+        "ts_utc": "2026-11-10T06:00:00+00:00",
+        "value": 2.5,
+        "min_value": 2.0,
+        "max_value": 3.0,
+        "n": 4,
+        "group": "TEMPERATURE",
+    },
 ]
 
 
 class FakeReadClient:
+    def __init__(self) -> None:
+        self.grouped_calls: list[dict[str, Any]] = []
+
     def whoami(self, token: str) -> str:
         return "alice"
 
@@ -95,6 +114,27 @@ class FakeReadClient:
         tz: str = "local",
         location_id: int | None = None,
     ) -> list[dict]:
+        return [dict(row) for row in POINTS]
+
+    def grouped_points(
+        self,
+        token: str,
+        *,
+        start: str,
+        end: str,
+        points: int,
+        tz: str = "local",
+        group_by: str | None = None,
+    ) -> list[dict]:
+        self.grouped_calls.append(
+            {
+                "start": start,
+                "end": end,
+                "points": points,
+                "tz": tz,
+                "group_by": group_by,
+            }
+        )
         return [dict(row) for row in POINTS]
 
 
@@ -1048,23 +1088,41 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
 
     assert shell.settings_title is not None
     assert shell.settings_title.value == figure["title"]
-    assert shell.settings_location is not None
-    assert shell.settings_location.options["All locations"] == ""
-    assert shell.settings_location.options.get("MCMW-04") == "1"
-    assert shell.settings_location.value == ""
-    assert shell.settings_analyte is not None
-    assert shell.settings_analyte.value == ""
-    assert option_values(shell.settings_analyte) == ["", "10", "11", "12"]
-    assert "LEVEL · 1096043 · ch1 · [ft]" in shell.settings_analyte.options
-    assert shell.settings_range is not None
-    assert shell.settings_range.value == "7d"
+    assert shell.settings_x_label is not None
+    assert shell.settings_x_label.value == "Time"
+    assert shell.settings_y_label is not None
+    assert shell.settings_y_label.value == "Value"
+    assert shell.settings_x_data is not None
+    assert shell.settings_x_data.value == "ts"
+    assert option_values(shell.settings_x_data) == ["ts", "ts_utc"]
+    assert shell.settings_y_data is not None
+    assert shell.settings_y_data.value == "value"
+    assert option_values(shell.settings_y_data) == [
+        "value",
+        "min_value",
+        "max_value",
+        "n",
+    ]
+    assert shell.settings_color is not None
+    assert shell.settings_color.value == "identification"
+    assert option_values(shell.settings_color) == [
+        "",
+        "location",
+        "series",
+        "serial",
+        "identification",
+        "unit",
+        "data_kind",
+        "channel",
+    ]
     assert shell.settings_publish is not None
     assert shell.settings_publish.label == "Published"
     assert shell.settings_publish.disabled is True
     assert shell.has_unpublished_changes(figure["id"]) is False
     assert shell.settings_delete is not None
     assert shell.settings_message is not None
-    assert "Choose a location and analyte" in shell.settings_message.object
+    assert "Figure settings" in shell.settings_body.objects[0].object
+    assert "Mappings" in shell.settings_body.objects[4].object
 
 
 def test_editing_a_figure_keeps_the_change_local_until_published(tmp_path) -> None:
@@ -1092,16 +1150,18 @@ def test_publishing_updates_the_figure_and_the_ribbon(tmp_path) -> None:
     assert figure is not None
 
     shell.settings_title.value = "Well level"
-    shell.settings_location.value = "1"
-    shell.settings_analyte.value = "10"
-    shell.settings_range.value = "24h"
+    shell.settings_x_label.value = "Local time"
+    shell.settings_y_label.value = "Head (ft)"
+    shell.settings_x_data.value = "ts_utc"
+    shell.settings_y_data.value = "min_value"
+    shell.settings_color.value = ""
     shell.settings_publish.clicks += 1
 
     stored = store.load()["scenes"][0]["figures"][0]
     assert stored["title"] == "Well level"
-    assert stored["location_id"] == 1
-    assert stored["series_id"] == 10
-    assert stored["range"] == "24h"
+    assert stored["x_label"] == "Local time"
+    assert stored["y_label"] == "Head (ft)"
+    assert stored["mappings"] == {"x": "ts_utc", "y": "min_value", "color": None}
     assert shell.figure_cards[figure["id"]].ribbon.label == "Well level"
     assert shell.has_unpublished_changes(figure["id"]) is False
     assert shell.settings_publish.label == "Published"
@@ -1152,8 +1212,7 @@ def test_publishing_writes_only_the_changed_fields(tmp_path, monkeypatch) -> Non
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
     shell.create_figure(0, 0)
-    shell.settings_location.value = "1"
-    shell.settings_analyte.value = "10"
+    shell.settings_title.value = "Initial"
     shell.settings_publish.clicks += 1
 
     calls: list[dict] = []
@@ -1170,15 +1229,12 @@ def test_publishing_writes_only_the_changed_fields(tmp_path, monkeypatch) -> Non
     assert calls == [{"title": "Renamed"}]
 
 
-def test_publishing_a_new_location_writes_the_analyte_pair(
+def test_publishing_a_mapping_change_writes_the_whole_mapping(
     tmp_path, monkeypatch
 ) -> None:
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
     shell.create_figure(0, 0)
-    shell.settings_location.value = "1"
-    shell.settings_analyte.value = "10"
-    shell.settings_publish.clicks += 1
 
     calls: list[dict] = []
     original = scenes.update_figure
@@ -1188,29 +1244,27 @@ def test_publishing_a_new_location_writes_the_analyte_pair(
         return original(data, scene_id, figure_id, **kwargs)
 
     monkeypatch.setattr(scenes, "update_figure", spy)
-    shell.settings_location.value = "2"
-    shell.settings_analyte.value = "12"
+    shell.settings_color.value = "unit"
     shell.settings_publish.clicks += 1
 
-    assert calls == [{"location_id": 2, "series_id": 12}]
+    assert calls == [
+        {"mappings": {"x": "ts", "y": "value", "color": "unit"}}
+    ]
 
 
-def test_publishing_requires_an_analyte(tmp_path) -> None:
+def test_publishing_rejects_a_blank_label(tmp_path) -> None:
     shell, store = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    shell.settings_title.value = "Named but empty"
+    shell.settings_x_label.value = "   "
     shell.settings_publish.clicks += 1
 
-    assert shell.settings_message.visible is True
-    assert "Choose an analyte" in shell.settings_message.object
+    assert "X-label must not be blank" in shell.settings_message.object
     stored = store.load()["scenes"][0]["figures"][0]
-    assert stored["title"] == figure["title"]
-    assert stored["series_id"] is None
+    assert stored["x_label"] == figure["x_label"]
     assert shell.has_unpublished_changes(figure["id"]) is True
-    assert shell.settings_publish.label == "Publish"
 
 
 def test_publishing_rejects_a_blank_title(tmp_path) -> None:
@@ -1220,7 +1274,6 @@ def test_publishing_rejects_a_blank_title(tmp_path) -> None:
     assert figure is not None
 
     shell.settings_title.value = "   "
-    shell.settings_analyte.value = "10"
     shell.settings_publish.clicks += 1
 
     assert "Title must not be blank" in shell.settings_message.object
@@ -1229,40 +1282,19 @@ def test_publishing_rejects_a_blank_title(tmp_path) -> None:
     assert shell.has_unpublished_changes(figure["id"]) is True
 
 
-def test_publishing_rejects_an_analyte_without_readings_at_the_location(
-    tmp_path, monkeypatch
-) -> None:
+def test_changing_a_mapping_refreshes_the_chart(tmp_path) -> None:
     shell, store = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    shell.settings_location.value = "1"
-    shell.settings_analyte.value = "10"
-    monkeypatch.setattr(
-        shell.client, "series_at_location", lambda *args, **kwargs: []
-    )
-    shell.settings_publish.clicks += 1
+    shell.settings_y_data.value = "n"
 
-    assert "no readings at this location" in shell.settings_message.object
+    chart = shell.figure_cards[figure["id"]].chart
+    assert isinstance(chart, pn.pane.Bokeh)
+    assert shell._drafts[figure["id"]]["mappings"]["y"] == "n"
     stored = store.load()["scenes"][0]["figures"][0]
-    assert stored["series_id"] is None
-    assert shell.has_unpublished_changes(figure["id"]) is True
-
-
-def test_changing_the_location_refreshes_the_analyte_options(tmp_path) -> None:
-    shell, _ = make_shell(tmp_path)
-    shell.create_scene()
-    shell.create_figure(0, 0)
-
-    shell.settings_location.value = "1"
-    assert option_values(shell.settings_analyte) == ["", "10", "11"]
-    shell.settings_analyte.value = "10"
-
-    shell.settings_location.value = "2"
-
-    assert option_values(shell.settings_analyte) == ["", "12"]
-    assert shell.settings_analyte.value == ""
+    assert stored["mappings"]["y"] == "value"
 
 
 def test_deleting_a_figure_requires_confirmation(tmp_path) -> None:
@@ -1293,62 +1325,38 @@ def test_deleting_a_figure_requires_confirmation(tmp_path) -> None:
     assert "Select a figure" in shell.settings_body.objects[0].object
 
 
-def test_a_failed_location_load_is_reported_in_the_settings_card(
-    tmp_path, monkeypatch
-) -> None:
-    shell, _ = make_shell(tmp_path)
-    shell.create_scene()
-
-    def fail(token: str):
-        raise ReadApiError(502, "read API is unreachable")
-
-    monkeypatch.setattr(shell.client, "locations", fail)
-    shell.create_figure(0, 0)
-
-    assert shell.settings_location is not None
-    assert shell.settings_location.options == {"All locations": ""}
-    assert shell.settings_message.visible is True
-    assert "Could not load locations" in shell.settings_message.object
-
-
 def test_a_draft_selection_renders_a_bokeh_chart(tmp_path) -> None:
     shell, store = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    shell.settings_analyte.value = "10"
+    shell.settings_color.value = "series"
 
     assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Bokeh)
-    assert store.load()["scenes"][0]["figures"][0]["series_id"] is None
+    assert store.load()["scenes"][0]["figures"][0]["mappings"]["color"] == (
+        "identification"
+    )
 
 
 @pytest.mark.parametrize(
-    ("range_key", "hours"), [("24h", 24), ("7d", 24 * 7), ("30d", 24 * 30)]
+    ("days", "hours"), [(1, 24), (7, 24 * 7), (30, 24 * 30)]
 )
 def test_a_chart_requests_the_configured_window_and_point_cap(
-    tmp_path, monkeypatch, range_key: str, hours: int
+    tmp_path, days: int, hours: int
 ) -> None:
-    shell, _ = make_shell(tmp_path)
+    shell, _ = make_shell(tmp_path, default_window_days=days)
     shell.create_scene()
     shell.create_figure(0, 0)
-    calls: list[dict] = []
 
-    def points(token: str, series_id: int, **kwargs) -> list[dict]:
-        calls.append({"series_id": series_id, **kwargs})
-        return [dict(row) for row in POINTS]
+    shell.load_charts(shell.selected_scene_id)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(shell.client, "points", points)
-    shell.settings_analyte.value = "10"
-    shell.settings_location.value = "1"
-    shell.settings_range.value = range_key
-
+    calls = shell.client.grouped_calls
     assert calls
     last = calls[-1]
-    assert last["series_id"] == 10
     assert last["points"] == 2000
     assert last["tz"] == "local"
-    assert last["location_id"] == 1
+    assert last["group_by"] == "identification"
     span = datetime.fromisoformat(last["end"]) - datetime.fromisoformat(
         last["start"]
     )
@@ -1361,8 +1369,8 @@ def test_a_figure_without_data_shows_an_inline_message(tmp_path, monkeypatch) ->
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    monkeypatch.setattr(shell.client, "points", lambda *args, **kwargs: [])
-    shell.settings_analyte.value = "10"
+    monkeypatch.setattr(shell.client, "grouped_points", lambda *args, **kwargs: [])
+    shell.settings_y_data.value = "n"
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.HTML)
@@ -1378,8 +1386,8 @@ def test_a_failed_chart_load_does_not_break_the_scene(tmp_path, monkeypatch) -> 
     def fail(*args, **kwargs):
         raise ReadApiError(502, "read API is unreachable")
 
-    monkeypatch.setattr(shell.client, "points", fail)
-    shell.settings_analyte.value = "10"
+    monkeypatch.setattr(shell.client, "grouped_points", fail)
+    shell.settings_y_data.value = "n"
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.HTML)
@@ -1397,10 +1405,10 @@ def test_opening_a_scene_loads_a_chart_for_every_figure(tmp_path) -> None:
     assert second is not None
 
     shell.select_figure(first["id"])
-    shell.settings_analyte.value = "10"
+    shell.settings_title.value = "First"
     shell.settings_publish.clicks += 1
     shell.select_figure(second["id"])
-    shell.settings_analyte.value = "11"
+    shell.settings_title.value = "Second"
     shell.settings_publish.clicks += 1
 
     shell.refresh()
@@ -1409,44 +1417,33 @@ def test_opening_a_scene_loads_a_chart_for_every_figure(tmp_path) -> None:
     assert isinstance(shell.figure_cards[second["id"]].chart, pn.pane.Bokeh)
 
 
-def test_an_unconfigured_figure_shows_the_choose_prompt(tmp_path) -> None:
+def test_a_new_figure_renders_a_chart_with_the_default_mappings(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
     chart = shell.figure_cards[figure["id"]].chart
-    assert isinstance(chart, pn.pane.HTML)
-    assert "Choose a location and analyte" in chart.object
-
-
-@pytest.mark.parametrize(
-    ("days", "expected"), [(1, "24h"), (7, "7d"), (30, "30d")]
-)
-def test_new_figures_use_the_configured_default_range(
-    tmp_path, days: int, expected: str
-) -> None:
-    shell, _ = make_shell(tmp_path, default_window_days=days)
-    shell.create_scene()
-
-    figure = shell.create_figure(0, 0)
-
-    assert figure is not None
-    assert figure["range"] == expected
+    assert isinstance(chart, pn.pane.Bokeh)
+    assert figure["mappings"] == {
+        "x": "ts",
+        "y": "value",
+        "color": "identification",
+    }
 
 
 def configure_and_publish(
     shell: DashboardShell,
     *,
     title: str = "Figure",
-    location: str = "1",
-    analyte: str = "10",
-    range_key: str = "7d",
+    x_label: str = "Time",
+    y_label: str = "Value",
+    color: str = "identification",
 ) -> None:
     shell.settings_title.value = title
-    shell.settings_location.value = location
-    shell.settings_analyte.value = analyte
-    shell.settings_range.value = range_key
+    shell.settings_x_label.value = x_label
+    shell.settings_y_label.value = y_label
+    shell.settings_color.value = color
     shell.settings_publish.clicks += 1
 
 
@@ -1483,9 +1480,9 @@ def test_selecting_a_figure_does_not_create_a_draft(tmp_path) -> None:
     # Rebuilding the settings form must not look like an edit: Panel pushes the
     # fresh widgets to the browser, and a Select whose value is not among its
     # options is reset to None during that sync.
-    _sync_widget_to_model(shell.settings_location)
-    _sync_widget_to_model(shell.settings_analyte)
-    _sync_widget_to_model(shell.settings_range)
+    _sync_widget_to_model(shell.settings_x_data)
+    _sync_widget_to_model(shell.settings_y_data)
+    _sync_widget_to_model(shell.settings_color)
 
     assert shell.has_unpublished_changes(first["id"]) is False
     assert shell.has_unpublished_changes(second["id"]) is False
@@ -1628,14 +1625,14 @@ def test_a_non_overlapping_server_change_does_not_conflict(tmp_path) -> None:
 
     shell_b, _ = make_shell(tmp_path, label="bob")
     shell_b.select_figure(figure["id"])
-    shell_b.settings_range.value = "24h"
+    shell_b.settings_y_label.value = "Other axis"
     shell_b.settings_publish.clicks += 1
 
     shell_a.settings_publish.clicks += 1
 
     stored = store.load()["scenes"][0]["figures"][0]
     assert stored["title"] == "From Alice"
-    assert stored["range"] == "24h"
+    assert stored["y_label"] == "Other axis"
     assert shell_a.conflict_modal.open is False
     assert shell_a.has_unpublished_changes(figure["id"]) is False
 

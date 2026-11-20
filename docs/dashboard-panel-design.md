@@ -1,6 +1,6 @@
 # Panel dashboard design
 
-**Status:** Accepted; implementation in progress ([ADR-028](decisions.md#adr-028-use-holoviz-panel-for-the-dashboard-frontend))
+**Status:** Accepted; v3 redesign implemented locally, browser verification pending ([ADR-028](decisions.md#adr-028-use-holoviz-panel-for-the-dashboard-frontend))
 
 This document defines the replacement dashboard frontend. It supersedes the
 FastAPI + Jinja2 + HTMX + Plotly UI described in [dashboard.md](dashboard.md)
@@ -156,13 +156,13 @@ source-map fetches prompted by `//# sourceMappingURL=` comments inside the local
 served bundles, not code loads. They are expected and must not be "fixed" by adding
 the CDN to `connect-src`.
 
-## 4. State model (version 2)
+## 4. State model (version 3)
 
 State remains one JSON file on the `dashboard_state` volume.
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "scenes": [
     {
       "id": "7f3c2a...",
@@ -171,9 +171,9 @@ State remains one JSON file on the `dashboard_state` volume.
         {
           "id": "b91e4d...",
           "title": "GC-1980 water level",
-          "location_id": 7,
-          "series_id": 42,
-          "range": "7d",
+          "x_label": "Time",
+          "y_label": "Level (m)",
+          "mappings": {"x": "ts", "y": "value", "color": "identification"},
           "layout": { "x": 0, "y": 0, "w": 3, "h": 2 },
           "created_at": "2026-11-17T13:00:00Z",
           "updated_at": "2026-11-17T13:00:00Z"
@@ -195,11 +195,15 @@ State remains one JSON file on the `dashboard_state` volume.
 
 ### Invariants
 
-- `version` is `2`.
+- `version` is `3`.
 - `scenes` is a list. Scene IDs and figure IDs are unique non-empty strings.
-- Scene and figure names/titles are non-empty strings.
-- `location_id` and `series_id` are integers or `null`.
-- `range` is one of `24h`, `7d`, `30d`.
+- Scene and figure names/titles are non-empty strings; `x_label` and `y_label`
+  are strings.
+- `mappings` contains `x` (`ts` site-local or `ts_utc`), `y` (`value`,
+  `min_value`, `max_value`, or `n`), and `color` (`none`, `location`, `series`,
+  `serial`, `identification`, `unit`, `data_kind`, or `channel`). Defaults are
+  `ts`, `value`, and `identification`. There are no `location_id`, `series_id`,
+  or `range` fields.
 - `layout` contains integer `x`, `y`, `w`, `h` with:
   - `x >= 0`, `y >= 0`
   - `w >= 1`, `h >= 1`
@@ -221,22 +225,19 @@ These are module constants for the MVP. The grid is a single static size:
 the browser; a viewport narrower than the canvas scrolls it horizontally.
 Per-scene grid configuration is a follow-up.
 
-A version 2 document written while the grid still grew with its figures may
-contain layouts below row 6. On load, those figures are pulled up into the fixed
-canvas (and shrunk only if taller than the whole grid), and the normalized
-document is written back. Other invalid layouts are still rejected.
+Out-of-bounds layouts in a version 3 document are rejected; the fixed canvas is
+not grown to fit them.
 
-### Version 1 state
+### Version 2 state
 
-There is no automatic migration. On first load of a version 1 document:
+There is no automatic migration. On first load of a version 2 document:
 
-1. Copy `state.json` to `state.v1.json`.
-2. Write a fresh version 2 document with no scenes.
+1. Copy `state.json` to `state.v2.json`.
+2. Write a fresh version 3 document with no scenes.
 3. Leave the archived file on the volume for manual recovery.
 
-This avoids silently publishing personal figures into shared scenes. The
-dashboard is not yet verified against production data, so a clean start is
-acceptable.
+No saved figure settings are published into the shared scenes, so a container
+upgraded from v2 starts with an empty dashboard.
 
 ## 5. Domain operations
 
@@ -248,15 +249,14 @@ The domain layer is plain Python and is testable without Panel.
   - Removes the scene and clears matching UI selections.
 - `add_figure(state, scene_id, x, y) -> figure`
   - Creates a default-size (3 x 2) figure at `(x, y)`.
-  - Defaults: title `Untitled figure`, `range = 7d`, no location or series.
+  - Defaults: title `Untitled figure`, axis labels `Time` and `Value`, and
+    mappings `x = ts`, `y = value`, `color = identification`.
 - `add_figure_at(state, scene_id, x, y, w, h) -> figure`
   - Creates a figure with the exact span painted on the canvas (1 x 1 or
     larger) and never falls back to another slot.
-- `update_figure(state, scene_id, figure_id, *, title, location_id, series_id,
-  range) -> figure`
-  - Validates the title and range.
-  - The web layer validates that the series exists and that a location/series
-    pair has readings together before saving.
+- `update_figure(state, scene_id, figure_id, *, title, x_label, y_label,
+  mappings) -> figure`
+  - Validates the title and mappings; no series or location lookup is needed.
 - `delete_figure(state, scene_id, figure_id) -> None`
   - Clears matching UI selections.
 - `update_layout(state, scene_id, layouts) -> None`
@@ -285,10 +285,15 @@ Shell (custom pn.Row / pn.Column with self-hosted CSS)
 │   └── Figure settings drawer (collapse is per session)
 │       ├── Empty state: "Select a figure"
 │       └── Selected figure
-│           ├── Title
-│           ├── Location select ("All locations" plus known locations)
-│           ├── Analyte select (series for the chosen location)
-│           ├── Range: 24h / 7d / 30d
+│           ├── Figure settings
+│           │   ├── Title
+│           │   ├── X-label
+│           │   └── Y-label
+│           ├── Mappings
+│           │   ├── X-data: ts (site-local) / ts_utc
+│           │   ├── Y-data: value / min_value / max_value / n
+│           │   └── Color: none / location / series / serial /
+│           │       identification / unit / data_kind / channel
 │           ├── Publish (disabled and labeled "Published" when synced)
 │           └── Delete figure
 └── Center scene canvas
@@ -523,7 +528,7 @@ existing card in place; it does not rebuild the grid.
 
 ### Draft and publish
 
-- Settings edits (title, location, analyte, range) update a session-local draft
+- Settings edits (title, axis labels, mappings) update a session-local draft
   keyed by figure ID. The draft holds only the fields the user changed.
 - The settings form and the figure chart render from the stored figure with the
   draft overlaid. No state file write happens on edit.
@@ -532,9 +537,9 @@ existing card in place; it does not rebuild the grid.
   are tracked separately so a selection change cannot drop the unpublished class.
 - Reverting a field to its stored value removes that override. An empty draft is
   deleted and the button returns to `Published`.
-- `Publish` validates the effective figure (title, analyte, location/series pair),
-  then writes only the overridden fields inside one `StateStore.mutate`.
-  Location and analyte are written together when either is overridden.
+- `Publish` validates the effective figure (non-blank title and supported
+  mappings), then writes only the overridden fields inside one
+  `StateStore.mutate`. No read API lookup is required.
 - The baseline settings signature is recorded when the draft starts. Inside the
   mutation, only the fields being written are compared with the baseline; a
   difference raises `PublishConflict`, writes nothing, and opens the modal.
@@ -566,20 +571,19 @@ grid is discarded. The selected scene is stored in per-user UI state.
 
 ## 8. Chart specification
 
-- Bokeh `figure` with a single `line` glyph, a datetime x-axis, and a hover
-  tooltip showing the timestamp and value.
-- Wrapped in `pn.pane.Bokeh` with `sizing_mode="stretch_both"`.
-- Ranges: `24h`, `7d`, `30d`; default `7d`.
-- Data comes from `ReadClient.points(...)` with the figure's optional
-  `location_id`, the configured site time zone, and `DASHBOARD_MAX_POINTS`.
-- Location and analyte resolution reuses the current rules:
-  - `GET /locations` fills the location select.
-  - `GET /locations/{id}/series` fills the analyte select.
-  - "All locations" is allowed and behaves like an un-scoped figure.
-- Publishing rejects a missing series and a location/series pair with no readings
-  together.
-- Empty figures show "Choose a location and analyte."
-- A failed chart shows an inline error and does not break the scene.
+- Bokeh `figure` wrapped in `pn.pane.Bokeh` with `sizing_mode="stretch_both"`.
+- Data comes from `ReadClient.grouped_points(...)`, which calls `GET /points`
+  with the figure's `mappings.color` as `group_by`, the global window from
+  `DASHBOARD_DEFAULT_WINDOW_DAYS`, the site time zone, and
+  `DASHBOARD_MAX_POINTS`. The points budget is shared across groups.
+- `mappings.x` and `mappings.y` choose the row fields used for the x and y
+  values; `x_label` and `y_label` are applied to the axes. A hover tooltip shows
+  the mapped x and y values.
+- Color grouping draws one colored `line` glyph per distinct `group` value:
+  group values `a`/`b`/`c` create three lines. The legend is shown when there is
+  more than one group; `color = none` draws a single ungrouped line.
+- An empty window shows "No data available." A failed chart shows an inline
+  error and does not break the scene.
 - Charts for every figure in the selected scene are loaded on scene open. Lazy
   viewport loading is a follow-up.
 
@@ -613,13 +617,13 @@ grid is discarded. The selected scene is stored in per-user UI state.
 
 Automated:
 
-- State v2 validation, round-trip, backup/restore, and the v1 archive behavior.
+- State v3 validation, round-trip, backup/restore, and the v2 archive behavior.
 - Scene and figure domain operations, layout bounds, minimum size, and UI
   selection cleanup.
 - FastAPI auth, health, security headers, Panel mount, and `root_path`.
 - Panel app construction and callbacks with a fake session and read client.
-- Chart builder with sample bucketed points.
-- Read-client and settings tests remain.
+- Chart builder with sample grouped rows, mappings, and axis labels.
+- Read-client `grouped_points` and settings tests.
 
 Manual browser checklist:
 
@@ -637,7 +641,9 @@ Manual browser checklist:
    starts unlocked.
 6. Click a ribbon; the figure highlights and the settings drawer keeps its
    current open/closed state.
-7. Set title, location, analyte, and range; the chart renders for 24h/7d/30d.
+7. Set title, axis labels, and mappings; the chart uses the selected x/y fields,
+   applies the labels, and draws one line per color group with a legend when
+   multiple groups exist.
 8. Delete a figure; the scene updates and the selection clears.
 9. Log in with a second token; the same scenes are visible.
 10. No `POSTGRES_*` variables in the dashboard container.
@@ -653,16 +659,17 @@ asset.
 2. **Mount Panel:** upgrade to Panel >= 1.5, mount a placeholder app in FastAPI,
    remove Jinja/HTMX/vendor assets, verify `root_path`, cookie access, CSP, and
    local resources.
-3. **State v2 and domain:** schema, validation, v1 archive, scene/figure CRUD,
+3. **State v3 and domain:** schema, validation, v2 archive, scene/figure CRUD,
    layout, tests.
 4. **Scene shell:** left ribbon rail with full-height vertical scenes and settings
    tabs whose bodies open to the right and push the next drawer, scene
    create/delete.
 5. **Grid canvas:** `SceneGrid`, ribbon drag/click, selection, layout
    persistence, the bottom-right lock toggle, and canvas painting.
-6. **Figure settings and charts:** title/location/analyte/range/delete, the
-   session-local draft and publish/conflict flow, Bokeh time-series rendering,
-   loading and error states.
+6. **Figure settings and charts:** title/axis labels/mappings/delete, the
+   session-local draft and publish/conflict flow, grouped `GET /points` with
+   `ReadClient.grouped_points(...)`, colored Bokeh lines with a legend when
+   multiple groups exist, loading and error states.
 7. **Hardening:** cookie validation, CSP, in-process lock, restart/restore
    coverage.
 8. **Docs closeout:** rewrite `dashboard.md`, update `dashboard/README.md`, and
@@ -673,11 +680,10 @@ Acceptance criteria:
 - The MVP interactions in section 1 work in a browser.
 - Scenes are shared between two read tokens.
 - Layouts survive reload and container restart.
-- A figure cannot be published with an invalid series or an incompatible
-  location/series pair.
+- A figure cannot be published with a blank title or an unsupported mapping.
 - The dashboard container still has no database credentials.
 - No database schema, role, or read-API write route is added.
-- `state.json` v2 loads and validates; a v1 file is archived, not published.
+- `state.json` v3 loads and validates; a v2 file is archived, not published.
 - The old Jinja/HTMX/Plotly assets and dependencies are removed.
 - Python tests, ruff, and mypy pass.
 

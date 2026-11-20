@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import os
 import tempfile
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -166,6 +166,93 @@ class FakeReadClient:
             )
         return rows
 
+    def grouped_points(
+        self,
+        token: str,
+        *,
+        start: str,
+        end: str,
+        points: int,
+        tz: str = "local",
+        group_by: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Deterministic stand-in for the grouped ``/points`` endpoint."""
+
+        self._check(token)
+        try:
+            start_dt = datetime.fromisoformat(start)
+            end_dt = datetime.fromisoformat(end)
+        except ValueError as exc:
+            raise ReadApiError(400, "start and end must be ISO timestamps") from exc
+        if end_dt <= start_dt:
+            return []
+
+        series_rows = self.series(token)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for series in series_rows:
+            label = self._group_value(series, group_by)
+            grouped.setdefault(label, []).append(series)
+
+        target = max(2, min(points // max(1, len(grouped)), POINT_LIMIT))
+        step = (end_dt - start_dt) / (target - 1)
+        rows: list[dict[str, Any]] = []
+        for label, members in grouped.items():
+            for index in range(target):
+                timestamp = start_dt + step * index
+                series = members[index % len(members)]
+                series_id = series["series_id"]
+                base = 2.0 + (series_id % 7)
+                amplitude = 0.6 + (series_id % 5) * 0.2
+                value = (
+                    base
+                    + amplitude * math.sin(index / 6.0 + series_id * 0.7)
+                    + 0.15 * math.sin(index / 1.7 + series_id * 0.7)
+                )
+                rows.append(
+                    {
+                        "ts": timestamp.replace(microsecond=0).isoformat(),
+                        "ts_utc": timestamp.replace(
+                            microsecond=0, tzinfo=UTC
+                        ).isoformat(),
+                        "value": round(value, 4),
+                        "min_value": round(value - 0.2, 4),
+                        "max_value": round(value + 0.2, 4),
+                        "n": index + 1,
+                        "group": label,
+                    }
+                )
+        return rows
+
+    @staticmethod
+    def _group_value(series: dict[str, Any], group_by: str | None) -> str:
+        if group_by is None:
+            return ""
+        columns = {
+            "location": "location",
+            "series": "series_id",
+            "serial": "serial_number",
+            "identification": "identification",
+            "unit": "unit",
+            "data_kind": "data_kind",
+            "channel": "channel_no",
+        }
+        column = columns.get(group_by)
+        if column is None:
+            return ""
+        if column == "location":
+            for location_id, series_ids in SERIES_BY_LOCATION.items():
+                if series["series_id"] in series_ids:
+                    return next(
+                        (
+                            row["name"]
+                            for row in LOCATIONS
+                            if row["location_id"] == location_id
+                        ),
+                        str(location_id),
+                    )
+            return ""
+        return str(series[column])
+
 
 def default_state_dir() -> Path:
     configured = os.environ.get(DEV_STATE_DIR_ENV)
@@ -197,25 +284,25 @@ def seed_state(store: StateStore, label: str = DEV_LABEL) -> None:
             return
 
         scene = scenes.create_scene(data, "Demo")
-        level = scenes.add_figure(data, scene["id"], 0, 0, range_key="7d")
+        level = scenes.add_figure(data, scene["id"], 0, 0)
         scenes.update_figure(
             data,
             scene["id"],
             level["id"],
             title="Water level",
-            location_id=1,
-            series_id=10,
-            range="7d",
+            x_label="Time",
+            y_label="Water level (ft)",
+            mappings={"x": "ts", "y": "value", "color": "identification"},
         )
-        temperature = scenes.add_figure(data, scene["id"], 3, 0, range_key="7d")
+        temperature = scenes.add_figure(data, scene["id"], 3, 0)
         scenes.update_figure(
             data,
             scene["id"],
             temperature["id"],
             title="Temperature",
-            location_id=1,
-            series_id=11,
-            range="7d",
+            x_label="Time",
+            y_label="Temperature (C)",
+            mappings={"x": "ts", "y": "value", "color": "identification"},
         )
         scenes.set_ui(
             data,

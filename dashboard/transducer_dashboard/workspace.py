@@ -37,14 +37,13 @@ from .grid import (
 from .read_client import ReadApiError, ReadClient
 from .settings import DashboardSettings
 from .state import (
-    DEFAULT_RANGE,
     GRID_COLUMNS,
     GRID_ROW_HEIGHT,
     GRID_ROWS,
     GRID_WIDTH,
-    RANGES,
     StateError,
     StateStore,
+    validate_mappings,
 )
 
 RAIL_TAB_WIDTH = 44
@@ -87,6 +86,24 @@ HEADER_RIGHT_STYLE = (
     "justify-self:end;display:flex;align-items:center;gap:0.75rem;"
 )
 MUTED_STYLE = "color:#5b6472;"
+
+X_DATA_OPTIONS = {"Time (site local)": "ts", "Time (UTC)": "ts_utc"}
+Y_DATA_OPTIONS = {
+    "Mean value": "value",
+    "Minimum value": "min_value",
+    "Maximum value": "max_value",
+    "Bucket count": "n",
+}
+COLOR_OPTIONS = {
+    "None": "",
+    "Location": "location",
+    "Series": "series",
+    "Serial number": "serial",
+    "Analyte": "identification",
+    "Unit": "unit",
+    "Data kind": "data_kind",
+    "Channel": "channel",
+}
 
 # The notice is an HTML pane too, so it carries its own stylesheet. Fixing it to
 # the viewport keeps transient messages out of the shell's layout.
@@ -282,9 +299,11 @@ class DashboardShell:
         self.rail: pn.Row | None = None
         self.canvas_body: Any = None
         self.settings_title: pn.widgets.TextInput | None = None
-        self.settings_location: pn.widgets.Select | None = None
-        self.settings_analyte: pn.widgets.Select | None = None
-        self.settings_range: pn.widgets.RadioButtonGroup | None = None
+        self.settings_x_label: pn.widgets.TextInput | None = None
+        self.settings_y_label: pn.widgets.TextInput | None = None
+        self.settings_x_data: pn.widgets.Select | None = None
+        self.settings_y_data: pn.widgets.Select | None = None
+        self.settings_color: pn.widgets.Select | None = None
         self.settings_message: pn.pane.HTML | None = None
         self.settings_publish: pn.widgets.Button | None = None
         self.settings_delete: pn.widgets.Button | None = None
@@ -295,7 +314,6 @@ class DashboardShell:
         self.conflict_overwrite: pn.widgets.Button | None = None
         self.conflict_revert: pn.widgets.Button | None = None
         self._figure_delete_confirm_id: str | None = None
-        self._locations_cache: list[dict[str, Any]] | None = None
         self._view = pn.Column(
             sizing_mode="stretch_both",
             css_classes=["td-shell"],
@@ -578,9 +596,7 @@ class DashboardShell:
         label = self.session.label
 
         def operation(data: dict[str, Any]) -> dict[str, Any]:
-            figure = scenes.add_figure(
-                data, scene_id, x, y, range_key=self._default_range()
-            )
+            figure = scenes.add_figure(data, scene_id, x, y)
             scenes.set_ui(
                 data,
                 label,
@@ -609,15 +625,7 @@ class DashboardShell:
         label = self.session.label
 
         def operation(data: dict[str, Any]) -> dict[str, Any]:
-            figure = scenes.add_figure_at(
-                data,
-                scene_id,
-                x,
-                y,
-                width,
-                height,
-                range_key=self._default_range(),
-            )
+            figure = scenes.add_figure_at(data, scene_id, x, y, width, height)
             scenes.set_ui(
                 data,
                 label,
@@ -747,11 +755,14 @@ class DashboardShell:
 
     @staticmethod
     def _settings_signature(figure: dict[str, Any]) -> tuple[Any, ...]:
+        mappings = figure["mappings"]
         return (
             figure["title"],
-            figure["location_id"],
-            figure["series_id"],
-            figure["range"],
+            figure["x_label"],
+            figure["y_label"],
+            mappings["x"],
+            mappings["y"],
+            mappings["color"],
         )
 
     def _find_figure(self, figure_id: str) -> dict[str, Any] | None:
@@ -1240,29 +1251,33 @@ class DashboardShell:
             )
 
     def _render_chart(self, figure: dict[str, Any]) -> Any:
-        series_id = figure["series_id"]
-        if series_id is None:
-            return chart_placeholder("Choose a location and analyte.")
-
+        mappings = figure["mappings"]
         start, end = charts.window(
-            figure["range"], site_timezone=self.settings.site_timezone
+            self._default_range(), site_timezone=self.settings.site_timezone
         )
         try:
-            rows = self.client.points(
+            rows = self.client.grouped_points(
                 self.session.token,
-                series_id,
                 start=start,
                 end=end,
                 points=self.settings.max_points,
                 tz="local",
-                location_id=figure["location_id"],
+                group_by=mappings["color"] or None,
             )
         except ReadApiError as exc:
             return chart_placeholder(
                 f"Could not load chart: {exc.detail}", error=True
             )
 
-        plot = charts.build_chart(rows, site_timezone=self.settings.site_timezone)
+        plot = charts.build_chart(
+            rows,
+            site_timezone=self.settings.site_timezone,
+            x_column=mappings["x"],
+            y_column=mappings["y"],
+            color_column=mappings["color"] or None,
+            x_label=figure["x_label"],
+            y_label=figure["y_label"],
+        )
         if plot is None:
             return chart_placeholder("No data available for this range.")
         return pn.pane.Bokeh(plot, sizing_mode="stretch_both")
@@ -1296,9 +1311,11 @@ class DashboardShell:
         stored = self._selected_figure()
         if stored is None:
             self.settings_title = None
-            self.settings_location = None
-            self.settings_analyte = None
-            self.settings_range = None
+            self.settings_x_label = None
+            self.settings_y_label = None
+            self.settings_x_data = None
+            self.settings_y_data = None
+            self.settings_color = None
             self.settings_message = None
             self.settings_publish = None
             self.settings_delete = None
@@ -1310,6 +1327,7 @@ class DashboardShell:
 
         figure = self._effective_figure(stored)
         figure_id = stored["id"]
+        mappings = figure["mappings"]
 
         message = pn.pane.HTML("", visible=False, sizing_mode="stretch_width")
         self.settings_message = message
@@ -1321,63 +1339,43 @@ class DashboardShell:
         )
         self.settings_title = title
 
-        location_rows: list[tuple[str, str]] = [("All locations", "")]
-        location_error = ""
-        try:
-            for row in self._load_locations():
-                location_id = row.get("location_id")
-                if not isinstance(location_id, int) or isinstance(location_id, bool):
-                    continue
-                label = str(row.get("name") or f"Location {location_id}")
-                location_rows.append((label, str(location_id)))
-        except ReadApiError as exc:
-            location_error = f"Could not load locations: {exc.detail}"
-
-        location_options = self._option_map(location_rows)
-        location_value = (
-            "" if figure["location_id"] is None else str(figure["location_id"])
-        )
-        if location_value not in location_options.values():
-            location_value = ""
-        location = pn.widgets.Select(
-            label="Location",
-            options=location_options,
-            value=location_value,
+        x_label = pn.widgets.TextInput(
+            label="X-label",
+            value=figure["x_label"],
             sizing_mode="stretch_width",
         )
-        self.settings_location = location
+        self.settings_x_label = x_label
 
-        analyte_rows: list[tuple[str, str]] = [("Choose an analyte", "")]
-        analyte_error = ""
-        try:
-            for row in self._load_series(self._selected_id(location_value)):
-                series_id = row.get("series_id")
-                if not isinstance(series_id, int) or isinstance(series_id, bool):
-                    continue
-                analyte_rows.append((self._series_label(row), str(series_id)))
-        except ReadApiError as exc:
-            analyte_error = f"Could not load analytes: {exc.detail}"
-
-        analyte_options = self._option_map(analyte_rows)
-        series_value = "" if figure["series_id"] is None else str(figure["series_id"])
-        if series_value not in analyte_options.values():
-            series_value = ""
-        analyte = pn.widgets.Select(
-            label="Analyte",
-            options=analyte_options,
-            value=series_value,
+        y_label = pn.widgets.TextInput(
+            label="Y-label",
+            value=figure["y_label"],
             sizing_mode="stretch_width",
         )
-        self.settings_analyte = analyte
+        self.settings_y_label = y_label
 
-        range_value = figure["range"] if figure["range"] in RANGES else DEFAULT_RANGE
-        range_group = pn.widgets.RadioButtonGroup(
-            label="Range",
-            options=list(RANGES),
-            value=range_value,
+        x_data = pn.widgets.Select(
+            label="X-data",
+            options=X_DATA_OPTIONS,
+            value=self._option_value(X_DATA_OPTIONS, mappings["x"]),
             sizing_mode="stretch_width",
         )
-        self.settings_range = range_group
+        self.settings_x_data = x_data
+
+        y_data = pn.widgets.Select(
+            label="Y-data",
+            options=Y_DATA_OPTIONS,
+            value=self._option_value(Y_DATA_OPTIONS, mappings["y"]),
+            sizing_mode="stretch_width",
+        )
+        self.settings_y_data = y_data
+
+        color = pn.widgets.Select(
+            label="Color",
+            options=COLOR_OPTIONS,
+            value=self._option_value(COLOR_OPTIONS, mappings["color"] or ""),
+            sizing_mode="stretch_width",
+        )
+        self.settings_color = color
 
         publish = pn.widgets.Button(
             label="Published",
@@ -1425,75 +1423,58 @@ class DashboardShell:
         def on_title(event: Any, target: str = figure_id) -> None:
             self._on_settings_title_change(event, target)
 
-        def on_location(event: Any, target: str = figure_id) -> None:
-            self._on_settings_location_change(event, target)
+        def on_x_label(event: Any, target: str = figure_id) -> None:
+            self._on_settings_label_change(event, "x_label", target)
 
-        def on_analyte(event: Any, target: str = figure_id) -> None:
-            self._on_settings_analyte_change(event, target)
+        def on_y_label(event: Any, target: str = figure_id) -> None:
+            self._on_settings_label_change(event, "y_label", target)
 
-        def on_range(event: Any, target: str = figure_id) -> None:
-            self._on_settings_range_change(event, target)
+        def on_x_data(event: Any, target: str = figure_id) -> None:
+            self._on_settings_mapping_change(event, "x", target)
+
+        def on_y_data(event: Any, target: str = figure_id) -> None:
+            self._on_settings_mapping_change(event, "y", target)
+
+        def on_color(event: Any, target: str = figure_id) -> None:
+            self._on_settings_mapping_change(event, "color", target)
 
         # Watchers are attached after the widgets are populated so building the
         # form does not create drafts.
         title.param.watch(on_title, "value")
-        location.param.watch(on_location, "value")
-        analyte.param.watch(on_analyte, "value")
-        range_group.param.watch(on_range, "value")
-
-        if location_error:
-            self._set_settings_message(location_error, error=True)
-        elif analyte_error:
-            self._set_settings_message(analyte_error, error=True)
-        elif len(analyte_options) == 1:
-            self._set_settings_message("No analytes are available for this selection.")
-        elif figure["series_id"] is None:
-            self._set_settings_message("Choose a location and analyte.")
+        x_label.param.watch(on_x_label, "value")
+        y_label.param.watch(on_y_label, "value")
+        x_data.param.watch(on_x_data, "value")
+        y_data.param.watch(on_y_data, "value")
+        color.param.watch(on_color, "value")
 
         self._update_publish_button()
 
         return [
+            self._settings_heading("Figure settings"),
             title,
-            location,
-            analyte,
-            range_group,
+            x_label,
+            y_label,
+            self._settings_heading("Mappings"),
+            x_data,
+            y_data,
+            color,
             publish,
             *delete_controls,
             message,
         ]
 
-    def _load_locations(self) -> list[dict[str, Any]]:
-        if self._locations_cache is None:
-            self._locations_cache = self.client.locations(self.session.token)
-        return self._locations_cache
-
-    def _load_series(self, location_id: int | None) -> list[dict[str, Any]]:
-        if location_id is None:
-            return self.client.series(self.session.token)
-        return self.client.series_at_location(self.session.token, location_id)
+    @staticmethod
+    def _settings_heading(label: str) -> pn.pane.HTML:
+        return pn.pane.HTML(
+            f'<p style="margin:0.5rem 0 0.25rem;font-weight:600;'
+            f'color:#1d2433;">{html.escape(label)}</p>'
+        )
 
     @staticmethod
-    def _series_label(row: dict[str, Any]) -> str:
-        parts = [str(row.get("identification") or "Series")]
-        serial = row.get("serial_number")
-        if serial:
-            parts.append(str(serial))
-        channel = row.get("channel_no")
-        if channel:
-            parts.append(f"ch{channel}")
-        unit = row.get("unit")
-        if unit:
-            parts.append(f"[{unit}]")
-        return " · ".join(parts)
+    def _option_value(options: dict[str, str], value: str) -> str:
+        """Return a stored value that is still offered, or the first option."""
 
-    @staticmethod
-    def _selected_id(value: Any) -> int | None:
-        if value is None or value == "":
-            return None
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
+        return value if value in options.values() else next(iter(options.values()))
 
     @staticmethod
     def _option_map(rows: list[tuple[str, str]]) -> dict[str, str]:
@@ -1532,82 +1513,46 @@ class DashboardShell:
             return
         self._set_draft_field(figure_id, title=(event.new or "").strip())
 
-    def _on_settings_range_change(self, event: Any, figure_id: str) -> None:
-        if self._suspend_settings or event.new not in RANGES:
-            return
-        self._set_draft_field(figure_id, refresh_chart=True, range=event.new)
-
-    def _on_settings_analyte_change(self, event: Any, figure_id: str) -> None:
+    def _on_settings_label_change(
+        self, event: Any, field: str, figure_id: str
+    ) -> None:
         if self._suspend_settings:
             return
         self._set_draft_field(
-            figure_id,
-            refresh_chart=True,
-            series_id=self._selected_id(event.new),
+            figure_id, refresh_chart=True, **{field: (event.new or "").strip()}
         )
 
-    def _on_settings_location_change(self, event: Any, figure_id: str) -> None:
+    def _on_settings_mapping_change(
+        self, event: Any, field: str, figure_id: str
+    ) -> None:
         if self._suspend_settings:
             return
-        analyte = self.settings_analyte
-        if analyte is None:
+        stored = self._find_figure(figure_id)
+        if stored is None:
             return
-        current = analyte.value
-        location_id = self._selected_id(event.new)
-        try:
-            rows = self._load_series(location_id)
-        except ReadApiError as exc:
-            self._suspend_settings = True
-            try:
-                analyte.options = {"Choose an analyte": ""}
-                analyte.value = ""
-            finally:
-                self._suspend_settings = False
-            self._set_settings_message(
-                f"Could not load analytes: {exc.detail}", error=True
-            )
-            self._set_draft_field(
-                figure_id,
-                refresh_chart=True,
-                location_id=location_id,
-                series_id=None,
-            )
-            return
-
-        analyte_rows: list[tuple[str, str]] = [("Choose an analyte", "")]
-        for row in rows:
-            series_id = row.get("series_id")
-            if isinstance(series_id, int) and not isinstance(series_id, bool):
-                analyte_rows.append((self._series_label(row), str(series_id)))
-        options = self._option_map(analyte_rows)
-        analyte_value = current if current in options.values() else ""
-        self._suspend_settings = True
-        try:
-            analyte.options = options
-            analyte.value = analyte_value
-        finally:
-            self._suspend_settings = False
-
-        if len(options) == 1:
-            self._set_settings_message("No analytes are available for this location.")
-        else:
-            self._set_settings_message("")
+        mappings = dict(self._effective_figure(stored)["mappings"])
+        value = event.new
+        if field == "color" and not value:
+            value = None
+        mappings[field] = value
         self._set_draft_field(
-            figure_id,
-            refresh_chart=True,
-            location_id=location_id,
-            series_id=self._selected_id(analyte_value),
+            figure_id, refresh_chart=True, mappings=mappings
         )
 
     def _validate_publish(self, effective: dict[str, Any]) -> str | None:
-        if not str(effective["title"]).strip():
-            return "Title must not be blank."
-        if effective["range"] not in RANGES:
-            return "Choose a range."
-        series_id = effective["series_id"]
-        if series_id is None:
-            return "Choose an analyte."
-        return self._validate_figure_selection(effective["location_id"], series_id)
+        labels = {
+            "title": "Title",
+            "x_label": "X-label",
+            "y_label": "Y-label",
+        }
+        for field, label in labels.items():
+            if not str(effective[field]).strip():
+                return f"{label} must not be blank."
+        try:
+            validate_mappings(effective["mappings"])
+        except StateError as exc:
+            return str(exc)
+        return None
 
     def _on_publish_figure(self, event: Any = None) -> None:
         self._publish_figure()
@@ -1645,8 +1590,15 @@ class DashboardShell:
             return
 
         fields = dict(draft)
-        if "title" in fields:
-            fields["title"] = str(fields["title"]).strip()
+        for field in ("title", "x_label", "y_label"):
+            if field in fields:
+                fields[field] = str(fields[field]).strip()
+        if "mappings" in fields:
+            try:
+                fields["mappings"] = dict(validate_mappings(fields["mappings"]))
+            except StateError as exc:
+                self._set_settings_message(str(exc), error=True)
+                return
         effective = self._effective_figure(stored)
 
         error = self._validate_publish(effective)
@@ -1670,15 +1622,15 @@ class DashboardShell:
 
             if not force:
                 current = self._settings_signature(figure)
+                labels = ("title", "X-label", "Y-label", "x-data", "y-data", "color")
                 changed: list[str] = []
-                if "title" in fields and current[0] != baseline[0]:
-                    changed.append("title")
-                if "range" in fields and current[3] != baseline[3]:
-                    changed.append("range")
-                if (
-                    "location_id" in fields or "series_id" in fields
-                ) and current[1:3] != baseline[1:3]:
-                    changed.append("location or analyte")
+                for index, field in enumerate(("title", "x_label", "y_label")):
+                    if field in fields and current[index] != baseline[index]:
+                        changed.append(labels[index])
+                if "mappings" in fields:
+                    for index in range(3, 6):
+                        if current[index] != baseline[index]:
+                            changed.append(labels[index])
                 if changed:
                     raise PublishConflict(
                         "This figure changed on the server ("
@@ -1687,21 +1639,9 @@ class DashboardShell:
                     )
 
             updates: dict[str, Any] = {}
-            if "title" in fields:
-                updates["title"] = fields["title"]
-            if "range" in fields:
-                updates["range"] = fields["range"]
-            if "location_id" in fields or "series_id" in fields:
-                updates["location_id"] = (
-                    fields["location_id"]
-                    if "location_id" in fields
-                    else figure["location_id"]
-                )
-                updates["series_id"] = (
-                    fields["series_id"]
-                    if "series_id" in fields
-                    else figure["series_id"]
-                )
+            for field in ("title", "x_label", "y_label", "mappings"):
+                if field in fields:
+                    updates[field] = fields[field]
             return scenes.update_figure(
                 data, target_scene, target_figure, **updates
             )
@@ -1807,20 +1747,6 @@ class DashboardShell:
             self._selected_figure_id = None
         self._notify("Reverted to the published figure.")
         self.refresh()
-
-    def _validate_figure_selection(
-        self, location_id: int | None, series_id: int
-    ) -> str | None:
-        try:
-            if location_id is None:
-                self.client.series_detail(self.session.token, series_id)
-            else:
-                rows = self.client.series_at_location(self.session.token, location_id)
-                if series_id not in {row.get("series_id") for row in rows}:
-                    return "That analyte has no readings at this location."
-        except ReadApiError as exc:
-            return f"Could not verify the selection: {exc.detail}"
-        return None
 
     def _on_request_delete_figure(self, event: Any = None) -> None:
         if self._selected_figure_id is None:

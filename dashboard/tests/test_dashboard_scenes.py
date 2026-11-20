@@ -100,22 +100,20 @@ def test_add_figure_places_a_default_size_figure() -> None:
         "h": DEFAULT_FIGURE_HEIGHT,
     }
     assert figure["title"] == scenes.DEFAULT_FIGURE_TITLE
-    assert figure["range"] == "7d"
-    assert figure["location_id"] is None
-    assert figure["series_id"] is None
+    assert figure["x_label"] == "Time"
+    assert figure["y_label"] == "Value"
+    assert figure["mappings"] == {"x": "ts", "y": "value", "color": "identification"}
     assert scene["figures"] == [figure]
     validate_state(state)
 
 
-def test_add_figure_uses_the_requested_default_range() -> None:
+def test_add_figure_uses_the_default_mappings() -> None:
     state = default_state()
     scene = make_scene(state)
 
-    figure = scenes.add_figure(state, scene["id"], 0, 0, range_key="24h")
+    figure = scenes.add_figure(state, scene["id"], 0, 0)
 
-    assert figure["range"] == "24h"
-    with pytest.raises(scenes.SceneError, match="range"):
-        scenes.add_figure(state, scene["id"], 3, 0, range_key="1y")
+    assert figure["mappings"] == {"x": "ts", "y": "value", "color": "identification"}
 
 
 def test_add_figure_uses_the_first_free_slot_when_the_cell_is_taken() -> None:
@@ -186,10 +184,10 @@ def test_add_figure_at_keeps_the_painted_span() -> None:
     state = default_state()
     scene = make_scene(state)
 
-    figure = scenes.add_figure_at(state, scene["id"], 2, 1, 5, 4, range_key="24h")
+    figure = scenes.add_figure_at(state, scene["id"], 2, 1, 5, 4)
 
     assert figure["layout"] == {"x": 2, "y": 1, "w": 5, "h": 4}
-    assert figure["range"] == "24h"
+    assert figure["mappings"] == {"x": "ts", "y": "value", "color": "identification"}
     assert scene["figures"] == [figure]
     validate_state(state)
 
@@ -274,44 +272,42 @@ def test_update_figure_changes_fields_and_preserves_unset_values() -> None:
         scene["id"],
         figure["id"],
         title="  Water level  ",
-        location_id=7,
-        series_id=42,
-        range="24h",
+        x_label="  Local time  ",
+        y_label="  Feet  ",
+        mappings={"x": "ts_utc", "y": "min_value", "color": None},
     )
 
     assert updated["title"] == "Water level"
-    assert updated["location_id"] == 7
-    assert updated["series_id"] == 42
-    assert updated["range"] == "24h"
+    assert updated["x_label"] == "Local time"
+    assert updated["y_label"] == "Feet"
+    assert updated["mappings"] == {"x": "ts_utc", "y": "min_value", "color": None}
 
     scenes.update_figure(state, scene["id"], figure["id"], title="Renamed")
 
     stored = scenes.get_figure(state, scene["id"], figure["id"])
     assert stored["title"] == "Renamed"
-    assert stored["location_id"] == 7
-    assert stored["series_id"] == 42
-    assert stored["range"] == "24h"
-
-    scenes.update_figure(
-        state, scene["id"], figure["id"], location_id=None, series_id=None
-    )
-
-    assert stored["location_id"] is None
-    assert stored["series_id"] is None
+    assert stored["x_label"] == "Local time"
+    assert stored["y_label"] == "Feet"
+    assert stored["mappings"] == {"x": "ts_utc", "y": "min_value", "color": None}
     validate_state(state)
 
 
-def test_update_figure_rejects_blank_title_and_bad_values() -> None:
+def test_update_figure_rejects_blank_labels_and_bad_mappings() -> None:
     state = default_state()
     scene = make_scene(state)
     figure = scenes.add_figure(state, scene["id"], 0, 0)
 
     with pytest.raises(scenes.SceneError, match="blank"):
         scenes.update_figure(state, scene["id"], figure["id"], title="   ")
-    with pytest.raises(scenes.SceneError, match="range"):
-        scenes.update_figure(state, scene["id"], figure["id"], range="1y")
-    with pytest.raises(scenes.SceneError, match="location_id"):
-        scenes.update_figure(state, scene["id"], figure["id"], location_id="7")
+    with pytest.raises(scenes.SceneError, match="blank"):
+        scenes.update_figure(state, scene["id"], figure["id"], x_label=" ")
+    with pytest.raises(scenes.SceneError, match=r"x must be one of"):
+        scenes.update_figure(
+            state,
+            scene["id"],
+            figure["id"],
+            mappings={"x": "bad", "y": "value", "color": None},
+        )
 
 
 def test_update_figure_rejects_an_unknown_figure() -> None:

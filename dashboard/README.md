@@ -9,13 +9,14 @@ Production URL: `https://<INGEST_HOSTNAME>:8443/dashboard/`.
 
 ## State
 
-Layout state is a single JSON file on the Compose volume `dashboard_state`,
+Layout state is a single version 3 JSON file on the Compose volume `dashboard_state`,
 mounted at `/var/lib/transducer-dashboard/state.json`. It contains:
 
 - `scenes`: shared scenes visible to every read key. Each scene has a name and a
   list of figures.
-- Each figure binds to an optional `location_id` and `series_id`, a range
-  (`24h`, `7d`, `30d`), and a grid layout (`x`, `y`, `w`, `h`).
+- Each figure stores `id`, `title`, `x_label`, `y_label`, `mappings` (`x`, `y`,
+  `color`), and a grid layout (`x`, `y`, `w`, `h`), with `created_at` and
+  `updated_at`. There are no per-figure location, analyte, or range fields.
 - `ui[<token label>]`: the selected scene, selected figure, and scenes drawer
   collapse state for each user. The settings drawer collapse state and
   unpublished figure drafts are per session and are not stored.
@@ -44,41 +45,48 @@ stay in flow left-to-right, so opening scenes pushes the settings drawer and the
 canvas right, and opening settings pushes the canvas. Both drawers can be open
 at once, and both span the full height below the header.
 
-The settings drawer edits the title, location, analyte, and range (`24h`, `7d`,
-`30d`). Edits apply to a session-local draft first: the form and that figure's
-chart preview the change, and the figure card gets a yellow border (orange while
-selected) to show it is unpublished. The drawer button reads `Publish` and is
-enabled while the figure has changes; it reads `Published` and is disabled when
-the figure matches the shared state. Reloading the page discards drafts.
+The settings drawer has two sections. **Figure settings** holds Title, X-label, and
+Y-label. **Mappings** holds X-data (`ts` site-local or `ts_utc`, default `ts`),
+Y-data (`value`, `min_value`, `max_value`, or `n`, default `value`), and Color
+(`none`, `location`, `series`, `serial`, `identification`, `unit`, `data_kind`, or
+`channel`, default `identification`). Location, Analyte, and Range controls are gone;
+the window is global (`DASHBOARD_DEFAULT_WINDOW_DAYS`). Publish and Delete figure
+remain.
 
-Publishing writes only the changed settings and verifies the result against the
-read API: an unknown series is rejected, and a series with no readings at the
-chosen location is rejected. If another session changed the same settings after
-the draft started, publishing opens a modal that offers **Overwrite** or **Revert
-to server state**; closing the modal keeps the draft. Changes to other settings
-are merged because the publish only writes the fields that were edited. Layout
-drags and resizes still save immediately and are not part of a draft. Deleting a
-figure takes two clicks (delete, then confirm).
+Edits apply to a session-local draft first: the form and that figure's chart preview
+the change, and the figure card gets a yellow border (orange while selected) to show
+it is unpublished. The drawer button reads `Publish` and is enabled while the figure
+has changes; it reads `Published` and is disabled when the figure matches the shared
+state. Reloading the page discards drafts.
 
-Every configured figure in the selected scene loads a Bokeh time-series chart.
-Charts start from a loading placeholder and are filled in after the page
-renders; an unconfigured figure asks for a location and analyte, an empty range
-says no data is available, and a read-API failure shows an inline error without
-breaking the rest of the scene. Range windows use `SITE_TIMEZONE`, and each
-request is capped at `DASHBOARD_MAX_POINTS`.
+Publishing writes only the changed settings and rejects a blank title or an unsupported
+mapping. If another session changed the same settings after the draft started,
+publishing opens a modal that offers **Overwrite** or **Revert to server state**;
+closing the modal keeps the draft. Changes to other settings are merged because the
+publish only writes the fields that were edited. Layout drags and resizes still save
+immediately and are not part of a draft. Deleting a figure takes two clicks (delete,
+then confirm).
+
+Every figure in the selected scene loads a Bokeh time-series chart. Charts use
+`ReadClient.grouped_points(...)`, which calls `GET /points` with the color mapping as
+`group_by`; the returned rows supply the mapped x and y fields. Color grouping draws
+one colored line per distinct group value (values `a`/`b`/`c` produce three lines) and
+shows a legend when there is more than one group. X- and Y-labels are applied to the
+axes. Charts start from a loading placeholder; an empty window says no data is
+available, and a read-API failure shows an inline error without breaking the rest of
+the scene. The global window uses `SITE_TIMEZONE`, and each request is capped at
+`DASHBOARD_MAX_POINTS`.
 
 Writes take a process-wide lock plus a file lock, fsync a temporary file, copy
 the previous version to `state.json.bak`, and atomically replace `state.json`.
 The container runs one uvicorn worker.
 
-A version 1 state file (personal/shared figures) is archived to
-`state.v1.json` and replaced with an empty version 2 document on first load. It
-is never published into the shared scenes.
+A version 2 state file is archived to `state.v2.json` and replaced with a fresh
+empty version 3 document on first load. It is never published into the shared
+scenes.
 
-A figure binds to a `series_id` plus an optional `location_id`. The UI presents
-**Location** and **Analyte** selectors, which resolve to one series at one
-location via `/locations` and `/locations/{id}/series`; chart points are then
-scoped to that location. Figures left on "All locations" chart the whole series.
+The old `GET /series/{id}/points` endpoint is still available for compatibility,
+but the dashboard charts use the grouped `GET /points` endpoint.
 
 ## Configuration
 
@@ -88,10 +96,10 @@ scoped to that location. Figures left on "All locations" chart the whole series.
 | `DASHBOARD_SECRET_KEY` | required | Signs the session cookie |
 | `DASHBOARD_STATE_DIR` | `/var/lib/transducer-dashboard` | JSON state directory |
 | `DASHBOARD_SESSION_MAX_AGE` | `28800` | Session lifetime (seconds) |
-| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Range for new figures (`<=1` → 24h, `<=7` → 7d, otherwise 30d) |
+| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Global chart window for every figure |
 | `DASHBOARD_MAX_POINTS` | `2000` | Chart point cap |
 | `DASHBOARD_COOKIE_SECURE` | `true` | Set `false` only for plain-HTTP local development |
-| `SITE_TIMEZONE` | `America/New_York` | Range calculation time zone |
+| `SITE_TIMEZONE` | `America/New_York` | Chart window calculation time zone |
 
 ## Operations
 
@@ -104,7 +112,7 @@ docker compose exec dashboard cat /var/lib/transducer-dashboard/state.json \
 
 Restore by stopping the dashboard, replacing `state.json`, keeping ownership for
 the container user (uid 10001), and starting it again. `state.json.bak` holds the
-previous version. `state.v1.json` holds the archived version 1 document after a
+previous version. `state.v2.json` holds the archived version 2 document after a
 schema upgrade.
 
 ## Development

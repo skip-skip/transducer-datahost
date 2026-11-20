@@ -108,6 +108,50 @@ def test_points_forward_location_scope() -> None:
     assert seen["location_id"] is None
 
 
+def test_grouped_points_forwards_window_and_group() -> None:
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/points"
+        seen.update(request.url.params)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "ts": "2026-11-10T00:00:00",
+                        "value": 1.0,
+                        "group": "LEVEL",
+                    }
+                ]
+            },
+        )
+
+    client = make_client(handler)
+
+    rows = client.grouped_points(
+        "t",
+        start="a",
+        end="b",
+        points=50,
+        tz="local",
+        group_by="identification",
+    )
+
+    assert rows[0]["group"] == "LEVEL"
+    assert dict(seen) == {
+        "start": "a",
+        "end": "b",
+        "points": "50",
+        "tz": "local",
+        "group_by": "identification",
+    }
+
+    seen.clear()
+    client.grouped_points("t", start="a", end="b", points=50)
+    assert "group_by" not in seen
+
+
 def test_transport_failure_becomes_502() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("down", request=request)

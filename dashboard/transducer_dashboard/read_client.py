@@ -126,3 +126,27 @@ class ReadClient:
         )
         data = payload.get("data") if isinstance(payload, dict) else None
         return data if isinstance(data, list) else []
+
+    def grouped_points(
+        self,
+        token: str,
+        *,
+        start: str,
+        end: str,
+        points: int,
+        tz: str = "local",
+        group_by: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Bucket readings across series, split by one categorical column."""
+
+        params: dict[str, Any] = {
+            "start": start,
+            "end": end,
+            "points": points,
+            "tz": tz,
+        }
+        if group_by is not None:
+            params["group_by"] = group_by
+        payload = self._get(token, "/points", params=params)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return data if isinstance(data, list) else []

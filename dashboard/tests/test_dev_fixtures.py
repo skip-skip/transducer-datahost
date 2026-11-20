@@ -37,6 +37,27 @@ def test_fake_points_stay_inside_the_requested_window() -> None:
     assert all(isinstance(row["value"], float) for row in rows)
 
 
+def test_fake_grouped_points_include_every_mapping_column() -> None:
+    client = FakeReadClient()
+    end = datetime(2026, 11, 18, 12, 0)
+    start = end - timedelta(days=7)
+
+    rows = client.grouped_points(
+        "dev",
+        start=start.isoformat(),
+        end=end.isoformat(),
+        points=12,
+        group_by="identification",
+    )
+
+    assert {row["group"] for row in rows} == {"LEVEL", "TEMPERATURE"}
+    assert all(
+        {"ts", "ts_utc", "value", "min_value", "max_value", "n", "group"} <= row.keys()
+        for row in rows
+    )
+    assert all(row["ts_utc"].endswith("+00:00") for row in rows)
+
+
 def test_build_shell_seeds_a_demo_scene(tmp_path) -> None:
     shell = build_shell(tmp_path, seed=True)
 
@@ -45,6 +66,14 @@ def test_build_shell_seeds_a_demo_scene(tmp_path) -> None:
     assert shell.selected_figure_id is not None
     assert shell.settings_card is not None
     assert shell.settings_card.collapsed is False
+
+    figure = shell.store.load()["scenes"][0]["figures"][0]
+    assert figure["y_label"] == "Water level (ft)"
+    assert figure["mappings"] == {
+        "x": "ts",
+        "y": "value",
+        "color": "identification",
+    }
 
 
 def test_build_app_accepts_the_dev_token(tmp_path) -> None:

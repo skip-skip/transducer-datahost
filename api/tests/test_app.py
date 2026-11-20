@@ -388,3 +388,112 @@ def test_series_points_location_scope_works_in_utc_mode() -> None:
     assert "location_id = %s" in captured["statement"]
     assert captured["params"][-1] == 5
 
+
+def test_grouped_points_rejects_unknown_group_by() -> None:
+    client = TestClient(create_app(make_settings()))
+
+    response = client.get(
+        "/points",
+        params={
+            "start": "2026-01-01T00:00:00",
+            "end": "2026-01-02T00:00:00",
+            "group_by": "identification; DROP TABLE readings",
+        },
+        headers={"Authorization": "Bearer token"},
+    )
+
+    assert response.status_code == 400
+    assert "group_by" in response.json()["detail"]
+
+
+def test_grouped_points_shares_the_row_budget_across_groups() -> None:
+    statements: list[str] = []
+    params_log: list[tuple] = []
+
+    class RecordingCursor(FakeCursor):
+        def execute(self, statement, params=None):
+            statements.append(statement)
+            params_log.append(params)
+
+        def fetchall(self):
+            if len(statements) == 1:
+                return [{"grp": "LEVEL"}, {"grp": "TEMPERATURE"}]
+            return []
+
+    class RecordingConnection(FakeConnection):
+        def cursor(self, row_factory=None):
+            return RecordingCursor()
+
+    class RecordingDatabase:
+        def connect(self):
+            return RecordingConnection()
+
+    settings = ReadSettings(
+        database=RecordingDatabase(), tokens={"test": "token"}
+    )
+    client = TestClient(create_app(settings))
+
+    response = client.get(
+        "/points",
+        params={
+            "start": "2026-01-01T00:00:00",
+            "end": "2026-01-02T00:00:00",
+            "points": 100,
+            "group_by": "identification",
+        },
+        headers={"Authorization": "Bearer token"},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["groups"] == ["LEVEL", "TEMPERATURE"]
+    assert payload["group_by"] == "identification"
+    # One day across 100 points and two groups => 50 buckets/group => 1764 s.
+    assert payload["bucket_seconds"] == 1764
+    assert params_log[1][0] == "1764 seconds"
+    assert "COALESCE(identification::text, '')" in statements[1]
+    assert 'grp AS "group"' in statements[1]
+    assert "GROUP BY bucket, grp" in statements[1]
+
+
+def test_grouped_points_applies_optional_filters() -> None:
+    captured: dict[str, object] = {}
+
+    class CapturingCursor(FakeCursor):
+        def execute(self, statement, params=None):
+            captured["statement"] = statement
+            captured["params"] = params
+
+    class CapturingConnection(FakeConnection):
+        def cursor(self, row_factory=None):
+            return CapturingCursor()
+
+    class CapturingDatabase:
+        def connect(self):
+            return CapturingConnection()
+
+    settings = ReadSettings(
+        database=CapturingDatabase(), tokens={"test": "token"}
+    )
+    client = TestClient(create_app(settings))
+
+    response = client.get(
+        "/points",
+        params={
+            "start": "2026-01-01T00:00:00",
+            "end": "2026-01-02T00:00:00",
+            "series_id": 7,
+            "location_id": 3,
+            "data_kind": "level",
+        },
+        headers={"Authorization": "Bearer token"},
+    )
+
+    assert response.status_code == 200
+    statement = str(captured["statement"])
+    assert "series_id = %s" in statement
+    assert "location_id = %s" in statement
+    assert "data_kind = %s" in statement
+    assert response.json()["groups"] == []
+    assert response.json()["group_by"] is None
+

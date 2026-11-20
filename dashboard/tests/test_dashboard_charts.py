@@ -78,20 +78,81 @@ def test_build_chart_draws_one_line_with_a_time_and_value_tooltip() -> None:
         {"ts": "2026-11-10T01:00:00", "value": 2.5},
     ]
 
-    plot = charts.build_chart(rows, site_timezone=SITE_TZ, unit="ft")
+    plot = charts.build_chart(
+        rows,
+        site_timezone=SITE_TZ,
+        x_label="Local time",
+        y_label="Water level (ft)",
+    )
 
     renderers = [r for r in plot.renderers if isinstance(r, GlyphRenderer)]
     assert len(renderers) == 1
     assert renderers[0].glyph.line_width == 1.5
     hover = plot.select(HoverTool)[0]
-    assert hover.tooltips == [("Time", "@when"), ("Value (ft)", "@value{0.0000}")]
-    assert plot.yaxis.axis_label == "ft"
+    assert hover.tooltips == [
+        ("Local time", "@when"),
+        ("Water level (ft)", "@value{0.0000}"),
+    ]
+    assert plot.xaxis.axis_label == "Local time"
+    assert plot.yaxis.axis_label == "Water level (ft)"
 
 
-def test_build_chart_labels_the_value_without_a_unit() -> None:
+def test_build_chart_uses_the_default_axis_labels() -> None:
     plot = charts.build_chart(
         [{"ts": "2026-11-10T00:00:00", "value": 1.5}], site_timezone=SITE_TZ
     )
 
     hover = plot.select(HoverTool)[0]
     assert ("Value", "@value{0.0000}") in hover.tooltips
+    assert plot.xaxis.axis_label == "Time"
+    assert plot.yaxis.axis_label == "Value"
+
+
+def test_build_chart_draws_one_line_per_color_group() -> None:
+    rows = [
+        {"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"},
+        {"ts": "2026-11-10T01:00:00", "value": 2.0, "group": "b"},
+        {"ts": "2026-11-10T02:00:00", "value": 3.0, "group": "a"},
+        {"ts": "2026-11-10T03:00:00", "value": 4.0, "group": "c"},
+    ]
+
+    plot = charts.build_chart(
+        rows,
+        site_timezone=SITE_TZ,
+        color_column="identification",
+        x_label="Time",
+        y_label="Value",
+    )
+
+    renderers = [r for r in plot.renderers if isinstance(r, GlyphRenderer)]
+    assert len(renderers) == 3
+    assert {item.label["value"] for item in plot.legend.items} == {"a", "b", "c"}
+    hover = plot.select(HoverTool)[0]
+    assert ("Series", "@series") in hover.tooltips
+
+
+def test_chart_groups_uses_selected_columns_and_sorts_groups() -> None:
+    rows = [
+        {"ts_utc": "2026-11-10T05:00:00+00:00", "min_value": 2.0, "group": "b"},
+        {"ts_utc": "2026-11-10T06:00:00+00:00", "min_value": 1.0, "group": "a"},
+    ]
+
+    groups = charts.chart_groups(
+        rows,
+        site_timezone=SITE_TZ,
+        x_column="ts_utc",
+        y_column="min_value",
+        color_column="unit",
+    )
+
+    assert [group[0] for group in groups] == ["a", "b"]
+    assert groups[0][2] == [1.0]
+    assert groups[0][1][0].astimezone(ZoneInfo("UTC")).hour == 6
+
+
+def test_chart_groups_rejects_unknown_columns() -> None:
+    assert charts.chart_groups(
+        [{"ts": "2026-11-10T00:00:00", "value": 1.0}],
+        site_timezone=SITE_TZ,
+        x_column="bad",
+    ) == []

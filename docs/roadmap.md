@@ -1,8 +1,9 @@
 # Roadmap and Acceptance Criteria
 
 The repository is currently at **Phase 4 (VM deployment) pending verification**. Phases 0–3
-and the application services are implemented and unit-tested locally, and the dashboard
-service (Phase 8) is implemented with unit tests. The Phase 1 SQL has
+and the application services are implemented and unit-tested locally; the Panel dashboard
+(Phase 9) is in place, including its v3 figure-settings redesign and grouped read API.
+Browser verification remains. The Phase 1 SQL has
 been verified against an embedded PostgreSQL 16.2; Docker/Compose verification on the
 Linux VM, the TLS certificate, and the production backfill remain.
 
@@ -218,10 +219,11 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
   `panel.io.fastapi.add_applications`.
 - [x] Jinja templates, HTMX, Plotly, vendored GridStack assets, and the `node --check`
   verification step are removed. The image stays Python-only.
-- [x] State version 2: shared scenes, each a collection of gridded figures. A version 1
-  `state.json` is archived as `state.v1.json` and replaced with an empty v2 document;
-  the abandoned intermediate v2 draft (`shared`/`personal`) is archived as
-  `state.v2-legacy.json`.
+- [x] State version 2: shared scenes, each a collection of gridded figures (superseded
+  by the v3 work below).
+- [x] State version 3: figures store `title`, `x_label`, `y_label`, and `mappings`
+  (`x`, `y`, `color`) instead of `location_id`, `series_id`, and `range`. A v2
+  `state.json` is archived as `state.v2.json` and replaced with a fresh empty v3 document.
 - [x] Scene domain operations: create and delete scenes; per-user selected scene and
   scenes drawer collapse state.
 - [x] Left ribbon rail with full-height vertical tabs stacked left-to-right; the scenes
@@ -238,19 +240,25 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
   refresh appends the new card without rebuilding the shell.
 - [x] Figure title ribbon: click selects and highlights the figure and populates the
   settings drawer; drag moves the figure. Layout persists across reloads and restarts.
-- [x] Settings drawer with a vertical tab that opens to the right and pushes the canvas:
-  title, location (including "All locations"), analyte, range (24h/7d/30d), publish, and
-  confirmed delete. Edits stay in a session-local draft, the card gets a yellow/orange
-  unpublished border, and publishing detects a conflicting server change and offers
-  overwrite or revert. Its collapse state is per session; only its tab toggles it.
-- [x] Bokeh time-series charts for every figure in the selected scene, with loading and
-  inline error states.
+- [x] Settings drawer with a vertical tab that opens to the right and pushes the canvas,
+  a session-local draft, a yellow/orange unpublished border, and overwrite/revert on a
+  conflicting publish. Its collapse state is per session; only its tab toggles it.
+- [x] Settings drawer sections: Figure settings (Title, X-label, Y-label) and Mappings
+  (X-data `ts`/`ts_utc`, Y-data `value`/`min_value`/`max_value`/`n`, Color `none` or a
+  grouping field). Location, Analyte, and Range controls are removed; Publish and
+  Delete figure remain. The window is global via `DASHBOARD_DEFAULT_WINDOW_DAYS`.
+- [x] Grouped read API `GET /points` plus `ReadClient.grouped_points(...)`. It buckets
+  across series, shares the points budget across groups, and keeps
+  `GET /series/{id}/points` for compatibility.
+- [x] Bokeh time-series charts for every figure in the selected scene, built from grouped
+  rows with the mapped x/y fields and axis labels. A color mapping draws one line per
+  group with a legend when multiple groups exist. Loading and inline error states stay.
 - [x] Panel cookie validation against the existing signed session cookie, the minimum
   Content Security Policy for Bokeh/Panel, and self-hosted Panel resources.
-- [x] Tests for state v2, scene/figure operations, and the Panel mount.
-- [x] Tests for the Panel scene-shell, grid (layout lock and canvas painting), and
-  settings-drawer callbacks.
-- [x] Tests for the chart builder.
+- [x] Tests for scene/figure operations and the Panel mount; scene-shell and grid
+  (layout lock and canvas painting) callbacks remain covered.
+- [x] Tests for state v3 and the v2 archive, settings-drawer callbacks, the grouped
+  read-client call, and the chart builder with mappings and color groups.
 
 **Exit criteria**
 
@@ -261,19 +269,19 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
 - [ ] Clicking a ribbon selects the figure; dragging moves it; the layout survives reload
   and restart. (Selection and layout persistence are automated; dragging needs the
   browser checklist.)
-- [x] Figures cannot be published with an invalid series or an incompatible
-  location/series pair.
-- [x] Charts render for 24h/7d/30d within `DASHBOARD_MAX_POINTS`.
+- [x] Figures cannot be published with a blank title or an unsupported mapping.
+- [x] Charts render for the global `DASHBOARD_DEFAULT_WINDOW_DAYS` window within
+  `DASHBOARD_MAX_POINTS`, with one line per color group and a legend when needed.
 - [x] Two read tokens see the same scenes.
 - [x] The dashboard container has no `POSTGRES_*` environment variables, and no database
   schema, role, or read-API write route is added.
 - [ ] No external CDN requests; the page works under the final CSP. (Asset URLs, the
   per-route CSP header, and the `unsafe-eval`/`blob:` allowances are automated; the
   in-browser load and grid interaction need the browser checklist.)
-- [x] `state.json` backup and restore tested, including the v1 archive.
-- [x] Python tests, ruff, and mypy pass.
+- [x] `state.json` backup and restore tested, including the v2 archive.
+- [x] Python tests, ruff, and mypy pass for the v3 redesign.
 
-The two unchecked items are the manual browser checks in
+The remaining unchecked items are the manual browser checks in
 [dashboard.md](dashboard.md#8-verification).
 
 ## Global acceptance criteria (v1)

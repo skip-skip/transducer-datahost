@@ -5,14 +5,10 @@ write cycle takes a process-wide re-entrant lock and a file lock, writes a
 temporary file, fsyncs it, keeps the previous version as ``state.json.bak``, and
 atomically replaces ``state.json``.
 
-Version 1 documents (personal/shared figures) are archived to ``state.v1.json``
-and replaced with a fresh version 2 document. Version 1 personal figures are
-never published into the shared scenes of version 2.
-
-An intermediate version 2 draft used top-level ``shared``/``personal`` keys
-instead of ``scenes``/``ui``. Those documents are archived to
-``state.v2-legacy.json`` and replaced with a fresh version 2 document so a
-container left on the abandoned schema still starts.
+Version 1 documents (personal/shared figures) are archived to ``state.v1.json``.
+Version 2 documents (series-based figures) are archived to ``state.v2.json``.
+Either is replaced with a fresh version 3 document, whose figures describe their
+chart through labels and column mappings instead of a single series.
 """
 
 from __future__ import annotations
@@ -27,11 +23,11 @@ from typing import Any
 
 from filelock import FileLock
 
-STATE_VERSION = 2
+STATE_VERSION = 3
 STATE_FILENAME = "state.json"
 BACKUP_FILENAME = "state.json.bak"
 ARCHIVE_V1_FILENAME = "state.v1.json"
-ARCHIVE_V2_LEGACY_FILENAME = "state.v2-legacy.json"
+ARCHIVE_V2_FILENAME = "state.v2.json"
 LOCK_FILENAME = ".state.lock"
 
 # Grid configuration for the MVP. Per-scene grids are a follow-up.
@@ -50,8 +46,23 @@ MIN_FIGURE_HEIGHT = 1
 DEFAULT_FIGURE_WIDTH = 3
 DEFAULT_FIGURE_HEIGHT = 2
 
-RANGES = ("24h", "7d", "30d")
-DEFAULT_RANGE = "7d"
+# Columns offered by the grouped points API. X is temporal, Y is numeric, and
+# Color is categorical: each distinct value becomes its own chart line.
+X_COLUMNS = ("ts", "ts_utc")
+Y_COLUMNS = ("value", "min_value", "max_value", "n")
+COLOR_COLUMNS = (
+    None,
+    "location",
+    "series",
+    "serial",
+    "identification",
+    "unit",
+    "data_kind",
+    "channel",
+)
+DEFAULT_X_LABEL = "Time"
+DEFAULT_Y_LABEL = "Value"
+DEFAULT_MAPPINGS = {"x": "ts", "y": "value", "color": "identification"}
 
 STATE_KEYS = frozenset({"version", "scenes", "ui"})
 SCENE_KEYS = frozenset({"id", "name", "figures", "created_at", "updated_at"})
@@ -59,14 +70,15 @@ FIGURE_KEYS = frozenset(
     {
         "id",
         "title",
-        "location_id",
-        "series_id",
-        "range",
+        "x_label",
+        "y_label",
+        "mappings",
         "layout",
         "created_at",
         "updated_at",
     }
 )
+MAPPINGS_KEYS = frozenset({"x", "y", "color"})
 LAYOUT_KEYS = frozenset({"x", "y", "w", "h"})
 UI_KEYS = frozenset(
     {"selected_scene_id", "selected_figure_id", "scenes_tray_collapsed"}
@@ -154,6 +166,20 @@ def validate_layout(layout: Any, where: str = "layout") -> None:
         raise StateError(f"{where} must fit within {GRID_ROWS} rows")
 
 
+def validate_mappings(mappings: Any, where: str = "mappings") -> dict[str, Any]:
+    if not isinstance(mappings, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(mappings, MAPPINGS_KEYS, where, required=True)
+    if mappings["x"] not in X_COLUMNS:
+        raise StateError(f"{where}.x must be one of {', '.join(X_COLUMNS)}")
+    if mappings["y"] not in Y_COLUMNS:
+        raise StateError(f"{where}.y must be one of {', '.join(Y_COLUMNS)}")
+    if mappings["color"] not in COLOR_COLUMNS:
+        allowed = ", ".join(str(value) for value in COLOR_COLUMNS)
+        raise StateError(f"{where}.color must be one of {allowed}")
+    return mappings
+
+
 def _validate_figure(figure: Any, where: str) -> None:
     if not isinstance(figure, dict):
         raise StateError(f"{where} must be an object")
@@ -161,10 +187,9 @@ def _validate_figure(figure: Any, where: str) -> None:
 
     _non_empty_string(figure["id"], f"{where}.id")
     _non_empty_string(figure["title"], f"{where}.title")
-    _optional_int(figure["location_id"], f"{where}.location_id")
-    _optional_int(figure["series_id"], f"{where}.series_id")
-    if figure["range"] not in RANGES:
-        raise StateError(f"{where}.range must be one of {', '.join(RANGES)}")
+    _non_empty_string(figure["x_label"], f"{where}.x_label")
+    _non_empty_string(figure["y_label"], f"{where}.y_label")
+    validate_mappings(figure["mappings"], f"{where}.mappings")
     validate_layout(figure["layout"], f"{where}.layout")
     _non_empty_string(figure["created_at"], f"{where}.created_at")
     _non_empty_string(figure["updated_at"], f"{where}.updated_at")
@@ -206,64 +231,6 @@ def validate_ui(entry: Any, where: str = "ui") -> None:
         entry["scenes_tray_collapsed"], bool
     ):
         raise StateError(f"{where}.scenes_tray_collapsed must be a boolean")
-
-
-def _is_legacy_v2(data: Mapping[Any, Any]) -> bool:
-    """Return True for the abandoned v2 draft with shared/personal scopes."""
-
-    version = data.get("version")
-    return (
-        isinstance(version, int)
-        and not isinstance(version, bool)
-        and version == STATE_VERSION
-        and ("shared" in data or "personal" in data)
-        and "scenes" not in data
-        and "ui" not in data
-    )
-
-
-def _fit_layout_rows(data: dict[str, Any]) -> bool:
-    """Pull legacy layouts into the fixed grid instead of rejecting them.
-
-    Earlier versions let the grid grow with the figures. A document from one of
-    those versions may contain figures below ``GRID_ROWS``. Move each one up
-    into the fixed canvas, shrinking it only when it is taller than the whole
-    grid, and write the normalized document back.
-    """
-
-    changed = False
-    scenes = data.get("scenes")
-    if not isinstance(scenes, list):
-        return False
-    for scene in scenes:
-        if not isinstance(scene, dict):
-            continue
-        figures = scene.get("figures")
-        if not isinstance(figures, list):
-            continue
-        for figure in figures:
-            if not isinstance(figure, dict):
-                continue
-            layout = figure.get("layout")
-            if not isinstance(layout, dict):
-                continue
-            y = layout.get("y")
-            height = layout.get("h")
-            if (
-                isinstance(y, bool)
-                or not isinstance(y, int)
-                or isinstance(height, bool)
-                or not isinstance(height, int)
-                or y < 0
-                or height < 1
-                or y + height <= GRID_ROWS
-            ):
-                continue
-            fitted_height = min(height, GRID_ROWS)
-            layout["h"] = fitted_height
-            layout["y"] = GRID_ROWS - fitted_height
-            changed = True
-    return changed
 
 
 def validate_state(data: Any) -> dict[str, Any]:
@@ -311,7 +278,7 @@ class StateStore:
         self.path = self.directory / STATE_FILENAME
         self.backup_path = self.directory / BACKUP_FILENAME
         self.archive_v1_path = self.directory / ARCHIVE_V1_FILENAME
-        self.archive_v2_legacy_path = self.directory / ARCHIVE_V2_LEGACY_FILENAME
+        self.archive_v2_path = self.directory / ARCHIVE_V2_FILENAME
         self.lock_path = self.directory / LOCK_FILENAME
         self._lock = FileLock(str(self.lock_path))
         self._mutex = threading.RLock()
@@ -347,18 +314,17 @@ class StateStore:
             return default_state()
         data = self._read_unlocked()
         version = data.get("version")
-        if isinstance(version, int) and not isinstance(version, bool) and version == 1:
-            self._archive_unlocked(self.archive_v1_path, "version 1")
-            fresh = default_state()
-            self._write_unlocked(fresh)
-            return fresh
-        if _is_legacy_v2(data):
-            self._archive_unlocked(self.archive_v2_legacy_path, "legacy version 2")
-            fresh = default_state()
-            self._write_unlocked(fresh)
-            return fresh
-        if _fit_layout_rows(data):
-            self._write_unlocked(data)
+        if isinstance(version, int) and not isinstance(version, bool):
+            if version == 1:
+                self._archive_unlocked(self.archive_v1_path, "version 1")
+                fresh = default_state()
+                self._write_unlocked(fresh)
+                return fresh
+            if version == 2:
+                self._archive_unlocked(self.archive_v2_path, "version 2")
+                fresh = default_state()
+                self._write_unlocked(fresh)
+                return fresh
         return validate_state(data)
 
     def _read_unlocked(self) -> dict[str, Any]:

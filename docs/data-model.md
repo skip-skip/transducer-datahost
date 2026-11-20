@@ -273,9 +273,8 @@ service:
 
 - `scenes`: shared scenes visible to every valid read token. Each scene has a name and a
   list of figures.
-- Each figure stores `id`, `title`, optional `location_id`, optional `series_id`, a
-  `range` (`24h`, `7d`, `30d`), a grid `layout` (`x`, `y`, `w`, `h`), `created_at`, and
-  `updated_at`.
+- Each figure stores `id`, `title`, `x_label`, `y_label`, `mappings` (`x`, `y`, `color`),
+  a grid `layout` (`x`, `y`, `w`, `h`), `created_at`, and `updated_at`.
 - `ui[<read-token label>]`: selected scene, selected figure, and scenes drawer collapse
   state (stored as `scenes_tray_collapsed`).
 
@@ -283,14 +282,16 @@ Unpublished figure edits are not part of the document. They live in the browser 
 as a per-figure draft and are discarded on reload; publishing writes the changed figure
 fields back to the shared scene.
 
-Figures bind to `transducer.series.series_id` and `transducer.location.location_id` by
-value only; there is no foreign key because the dashboard has no database connection.
-The UI derives Location and Analyte labels from `/api/locations` and
-`/api/locations/{id}/series`.
+Figures no longer bind to a single `series_id` and `location_id`. `mappings.x` selects
+`ts` (site-local) or `ts_utc`; `mappings.y` selects `value`, `min_value`, `max_value`, or
+`n`; `mappings.color` selects a grouping field (`none`, `location`, `series`, `serial`,
+`identification`, `unit`, `data_kind`, or `channel`). The dashboard reads bucketed,
+optionally grouped rows from `GET /api/points`, which draws from `v_reading` and
+`v_reading_utc`; the read role needs no new grants. The time window is global, set by
+`DASHBOARD_DEFAULT_WINDOW_DAYS`.
 
-A version 1 document (personal/shared figures) is archived as `state.v1.json` and
-replaced with an empty version 2 document on first load; it is never published into the
-shared scenes. See
-[docs/dashboard-panel-design.md](dashboard-panel-design.md#4-state-model-version-2) for
+A version 2 document is archived as `state.v2.json` and replaced with a fresh empty
+version 3 document on first load; it is never published into the shared scenes. See
+[dashboard-panel-design.md](dashboard-panel-design.md#4-state-model-version-3) for
 the document shape, atomic-write behavior, and backup procedure. Migrating this state
 into PostgreSQL later would not change the timeseries schema.

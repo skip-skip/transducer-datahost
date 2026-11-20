@@ -100,7 +100,7 @@ in PostgreSQL.
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "scenes": [
     {
       "id": "6b1e0c...",
@@ -109,9 +109,9 @@ in PostgreSQL.
         {
           "id": "5f0c8e...",
           "title": "GC-1980 water level",
-          "location_id": 7,
-          "series_id": 42,
-          "range": "7d",
+          "x_label": "Time",
+          "y_label": "Level (m)",
+          "mappings": {"x": "ts", "y": "value", "color": "identification"},
           "layout": {"x": 0, "y": 0, "w": 3, "h": 2},
           "created_at": "2026-11-11T13:00:00Z",
           "updated_at": "2026-11-11T13:00:00Z"
@@ -135,30 +135,21 @@ Rules:
 
 - Scenes are shared between every valid read token; there are no personal
   scenes and no editor allowlist in the MVP.
-- A figure binds to a `series_id` and an optional `location_id`. Location and
-  analyte are UI selectors that resolve to one series at one location, so
-  multi-channel loggers, unit changes, and loggers that moved between wells stay
-  unambiguous.
-- `location_id` is null for an un-scoped figure: it charts the whole series
-  across every location, and the location selector shows "All locations".
-- `series_id` is null until a figure is configured; such a figure shows a
-  prompt instead of a chart.
-- `range` is one of `24h`, `7d`, `30d`. New figures start at the range implied
-  by `DASHBOARD_DEFAULT_WINDOW_DAYS`.
+- A figure's `mappings` choose the x field, y field, and color grouping for its
+  chart. `x` is `ts` (site-local) or `ts_utc` (default `ts`); `y` is `value`,
+  `min_value`, `max_value`, or `n` (default `value`); `color` is `none`,
+  `location`, `series`, `serial`, `identification`, `unit`, `data_kind`, or
+  `channel` (default `identification`). `x_label` and `y_label` label the axes.
+- There are no per-figure location, analyte, or range settings. Every chart uses
+  the global window from `DASHBOARD_DEFAULT_WINDOW_DAYS`.
 - The selected scene, selected figure, and scenes drawer collapse state are stored
   per token label under `ui`. The settings drawer collapse state and unpublished
   figure drafts are session-only and are not persisted.
 - Figure and scene IDs are UUIDs because there is no database identity column.
 
-A version 1 state file (personal/shared figures) is archived to
-`state.v1.json` and replaced with an empty version 2 document on first load. It
-is never published into the shared scenes.
-
-An early version 2 draft stored top-level `shared` and `personal` keys instead
-of `scenes` and `ui`. Such a file is archived to `state.v2-legacy.json` and
-replaced with an empty version 2 document on first load, so a container that
-was left on the abandoned schema still starts. Any scenes in the archive can be
-recreated by hand; they are not imported automatically.
+A version 2 state document is archived to `state.v2.json` and replaced with a
+fresh empty version 3 document on first load. No settings from the archive are
+imported into the shared scenes; they can only be recreated by hand.
 
 Write safety:
 
@@ -203,22 +194,21 @@ Scenes drawer:
   figures.
 - Its collapse state persists per token label.
 
-Figure settings drawer:
+Figure settings drawer (two sections):
 
-- `Title`, `Location` (including "All locations"), `Analyte`, and a
-  `24h`/`7d`/`30d` range.
-- Locations come from `GET /locations`; analytes come from
-  `GET /locations/{id}/series`, or `GET /series` for an un-scoped figure. Option
-  labels include the logger serial because a location can host more than one
-  instrument over time.
+- **Figure settings**: `Title`, `X-label`, and `Y-label`.
+- **Mappings**: `X-data` (`ts` site-local or `ts_utc`, default `ts`), `Y-data`
+  (`value`, `min_value`, `max_value`, or `n`, default `value`), and `Color`
+  (`none`, `location`, `series`, `serial`, `identification`, `unit`, `data_kind`,
+  or `channel`, default `identification`). Location, Analyte, and Range controls
+  are removed; the window is global via `DASHBOARD_DEFAULT_WINDOW_DAYS`.
 - Edits are held in a session-local draft. The form and that figure's chart show
   the draft immediately, and the figure card gets a yellow border (orange while
   selected) to mark it unpublished. The button reads `Publish` and is enabled
   while changes exist; it reads `Published` and is disabled when the figure
   matches the shared state. Reloading the page discards drafts.
-- `Publish` writes only the changed settings and rejects a blank title, a missing
-  analyte, a series that does not exist, and a location/series pair with no
-  readings together. If another session changed the same settings after the
+- `Publish` writes only the changed settings and rejects a blank title or an
+  unsupported mapping. If another session changed the same settings after the
   draft started, a modal offers **Overwrite** or **Revert to server state**;
   closing it keeps the draft.
 - `Delete figure` takes two clicks (delete, then confirm).
@@ -258,14 +248,18 @@ Scene canvas (right of the drawers):
 
 Charts:
 
-- Bokeh line charts for every configured figure in the selected scene, loaded
-  when the scene opens. Cards show a loading placeholder while the requests run.
-- Data comes from `GET /series/{id}/points` with the figure's optional
-  `location_id`, the site time zone, and `DASHBOARD_MAX_POINTS`. Hover shows the
-  site-local timestamp and value.
-- An unconfigured figure asks for a location and analyte; an empty range says no
-  data is available; a read API failure shows an inline error without breaking
-  the rest of the scene.
+- Bokeh line charts for every figure in the selected scene, loaded when the
+  scene opens. Cards show a loading placeholder while the requests run.
+- Data comes from `ReadClient.grouped_points(...)`, which calls `GET /points`
+  with the figure's color mapping as `group_by`, the global window from
+  `DASHBOARD_DEFAULT_WINDOW_DAYS`, the site time zone, and
+  `DASHBOARD_MAX_POINTS`. The mappings choose the x and y fields of the grouped
+  rows, and `x_label`/`y_label` are applied to the axes.
+- A color grouping draws one colored line per distinct group value (values
+  `a`/`b`/`c` produce three lines). The legend is shown when there is more than
+  one group. Hover shows the mapped x and y values.
+- An empty window says no data is available; a read API failure shows an inline
+  error without breaking the rest of the scene.
 
 ## 5. Read API additions
 
@@ -276,16 +270,19 @@ All additions are read-only and require no schema change:
 | `GET /whoami` | Returns the token label as `{"label": "..."}` |
 | `GET /series/{id}` | One series with reading count and first/last timestamps |
 | `GET /locations/{id}/series` | Series with readings recorded at one location, with location-scoped counts (404 when the location is unknown) |
-| `GET /series/{id}/points?start=&end=&points=&tz=&location_id=` | Server-side time buckets (`ts`, `ts_utc`, `value`, `min_value`, `max_value`, `n`) bounded by `points`; the optional `location_id` restricts buckets to readings recorded at that location |
+| `GET /points?start=&end=&points=&tz=&group_by=` | Buckets readings across all series; optional `group_by` (`location`, `series`, `serial`, `identification`, `unit`, `data_kind`, `channel`) adds a `group` field; optional filters restrict rows |
+| `GET /series/{id}/points?start=&end=&points=&tz=&location_id=` | Same bucketing for one series; kept for compatibility |
 
-`/points` uses `date_bin` with a width chosen so the inclusive window returns at
-most `points` rows. The existing `READ_MAX_WINDOW_DAYS` and `READ_MAX_ROWS`
-limits still apply.
+Both `/points` endpoints use `date_bin` with a width chosen so the inclusive
+window returns at most `points` rows; `/points` shares that budget across groups.
+Grouped rows carry `ts`, `ts_utc`, `value`, `min_value`, `max_value`, `n`,
+`group`, and series metadata. The existing `READ_MAX_WINDOW_DAYS` and
+`READ_MAX_ROWS` limits still apply.
 
-Location scoping matters because loggers move between wells: `series` carries no
-location, and a reading's location comes from its `import_file`. Both new
-queries filter through `v_reading`/`v_reading_utc`, so the read role needs no
-new table grants and an un-scoped request keeps returning the whole series.
+Location scoping and grouping matter because loggers move between wells:
+`series` carries no location, and a reading's location comes from its
+`import_file`. Both queries filter through `v_reading`/`v_reading_utc`, so the
+read role needs no new table grants.
 
 ## 6. Configuration
 
@@ -295,11 +292,11 @@ new table grants and an un-scoped request keeps returning the whole series.
 | `DASHBOARD_SECRET_KEY` | required | Signs the session cookie; at least 16 characters |
 | `DASHBOARD_STATE_DIR` | `/var/lib/transducer-dashboard` | State directory |
 | `DASHBOARD_SESSION_MAX_AGE` | `28800` | Session lifetime (seconds) |
-| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Range for new figures (`<=1` gives `24h`, `<=7` gives `7d`, otherwise `30d`) |
+| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Global chart window for every figure |
 | `DASHBOARD_MAX_POINTS` | `2000` | Chart point cap per figure |
 | `DASHBOARD_COOKIE_SECURE` | `true` | `false` only for local HTTP development |
 | `DASHBOARD_REQUEST_TIMEOUT` | `15` | Read API timeout (seconds) |
-| `SITE_TIMEZONE` | `America/New_York` | Range calculation and hover time zone |
+| `SITE_TIMEZONE` | `America/New_York` | Chart window calculation and hover time zone |
 
 ## 7. Operations
 
@@ -356,25 +353,15 @@ Restore:
 
 `scripts/restore.sh --dashboard-state BACKUP.tar.gz --force` automates these
 steps and restores ownership. `state.json.bak` holds the previous version. Atomic replace makes a live `cat`
-safe. A restored version 1 file is archived and replaced as described in
+safe. A restored version 2 file is archived and replaced as described in
 section 3.
 
 ### State load failures
 
-`StateError: state has unknown keys: personal, shared` means the volume holds
-the abandoned intermediate version 2 document. The current release archives it
-to `state.v2-legacy.json` and starts with an empty dashboard. If the image is
-older than that fix, stop the dashboard and move the file aside first:
-
-```bash
-docker compose stop dashboard
-docker compose run --rm --entrypoint sh dashboard -c \
-  'cd /var/lib/transducer-dashboard && mv state.json state.json.v2legacy && mv state.json.bak state.json.bak.v2legacy'
-docker compose up -d dashboard
-```
-
-Any other `StateError` means the file is genuinely malformed. Inspect
-`state.json.bak` and restore it as above rather than deleting the volume.
+A version 2 document is archived to `state.v2.json` on first load, and the
+dashboard starts with an empty version 3 document (section 3). Any other
+`StateError` means the file is genuinely malformed. Inspect `state.json.bak` and
+restore it as above rather than deleting the volume.
 
 ### Local development
 
@@ -403,22 +390,22 @@ with an empty dashboard instead of the demo scene. See
 
 ## 8. Verification
 
-Automated coverage in `dashboard/tests`:
+Automated coverage in `dashboard/tests` for the current design:
 
-- State v2 validation, round-trip, backup, v1 and legacy-v2 archive,
-  concurrent mutations.
+- State v3 validation, round-trip, backup, v2 archive, concurrent mutations.
 - Scene and figure operations, layout bounds, minimum size, selection cleanup.
 - FastAPI auth, health, security headers, the per-route CSP, Panel mount,
   self-hosted resources, and the absence of external CDN URLs.
 - Panel shell, grid, layout lock, canvas painting, settings-drawer callbacks,
-  and chart builder/windowing.
-- Read-client and settings behavior.
+  and chart builder/windowing with grouped rows and mappings.
+- `ReadClient.grouped_points(...)` and settings behavior.
 - Dev fixtures, the demo seed, and the prod-like login path.
 
-Latest local run: `244 passed`; `ruff check dashboard` and
-`mypy dashboard/transducer_dashboard` clean. Startup/restart scripts verified
-grid layout persistence, the lock toggle, the paint bridge, settings
-publish/reload, and Bokeh chart rendering into a document.
+Latest local run for the v3 redesign: 261 dashboard tests and 34 API tests
+passed; `ruff check dashboard api` and `mypy dashboard/transducer_dashboard` are
+clean. The prod-like dev server (`scripts/dev_dashboard.ps1 -Mode prod`) starts
+with fake fixtures and serves `/health` and `/login`. Browser verification
+remains in the checklist below.
 
 Manual browser checklist:
 
@@ -441,12 +428,13 @@ Manual browser checklist:
    reload; the settings drawer resets to open.
 7. Click a ribbon; the figure highlights and the settings drawer keeps its
    current open/closed state.
-8. Set title, location, analyte, and range without publishing; the figure card
-   gets a yellow border (orange while selected), the chart previews the draft,
-   and the button reads `Publish`. Reload; the draft is gone and the card is
-   unmarked.
+8. Set title, axis labels, and mappings without publishing; the figure card gets
+   a yellow border (orange while selected), the chart previews the draft with
+   the selected x/y fields and color grouping, and the button reads `Publish`.
+   Reload; the draft is gone and the card is unmarked.
 9. Publish; the button changes to `Published`, the border clears, the chart
-   renders for 24h/7d/30d, and the change survives a reload.
+   refreshes for the global window, and the change survives a reload. With a
+   color mapping, confirm one line per group and a legend when multiple groups.
 10. In a second session, edit the same setting and publish, then publish the first
     session's draft; the conflict modal appears. Overwrite keeps the first
     session's value; Revert restores the second session's value.

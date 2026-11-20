@@ -34,6 +34,17 @@ IMPORT_STATUSES = {
     "skipped_compensated",
 }
 INTERVALS = {"hour", "day"}
+# User-facing mapping names mapped to curated-view columns. Only these columns
+# can become a chart's Color mapping, so the value can never be raw SQL.
+GROUP_BY_COLUMNS = {
+    "location": "location",
+    "series": "series_id",
+    "serial": "serial_number",
+    "identification": "identification",
+    "unit": "unit",
+    "data_kind": "data_kind",
+    "channel": "channel_no",
+}
 
 
 def _jsonable(value: Any) -> Any:
@@ -565,6 +576,132 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
         return {
             "series_id": series_id,
             "location_id": location_id,
+            "points": points,
+            "bucket_seconds": width_seconds,
+            "tz": tz,
+            "data": _rows(rows),
+        }
+
+    @router.get("/points")
+    def grouped_points(
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        group_by: str | None = None,
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> dict[str, Any]:
+        """Bucket readings across series, optionally split by one category."""
+
+        if tz not in TZ_CHOICES:
+            raise HTTPException(status_code=400, detail="tz must be local or utc")
+        if group_by is not None and group_by not in GROUP_BY_COLUMNS:
+            allowed = ", ".join(GROUP_BY_COLUMNS)
+            raise HTTPException(
+                status_code=400, detail=f"group_by must be one of {allowed}"
+            )
+        points = _limit(points, settings.max_rows)
+        start_dt = _parse_local_bound(start, settings.site_timezone)
+        end_dt = _parse_local_bound(end, settings.site_timezone)
+        _window(start_dt, end_dt, settings.max_window_days)
+
+        clauses = ["ts >= %s", "ts <= %s"]
+        filter_params: list[Any] = [start_dt, end_dt]
+        for column, value in (
+            ("series_id", series_id),
+            ("serial_number", serial),
+            ("channel_no", channel),
+            ("identification", identification),
+            ("unit", unit),
+            ("location_id", location_id),
+            ("location", location),
+            ("data_kind", data_kind),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = %s")
+                filter_params.append(value)
+        where = " AND ".join(clauses)
+
+        group_column = GROUP_BY_COLUMNS.get(group_by) if group_by else None
+        with conn.cursor(row_factory=dict_row) as cur:
+            groups: list[str] = []
+            if group_column:
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT COALESCE({group_column}::text, '') AS grp
+                    FROM transducer.v_reading_utc
+                    WHERE {where}
+                    ORDER BY grp
+                    """,
+                    tuple(filter_params),
+                )
+                groups = [str(row["grp"]) for row in cur.fetchall()]
+
+        # Share the global row budget across categories so a Color mapping with
+        # many distinct values cannot multiply the response size without bound.
+        target = max(1, points // max(1, len(groups)))
+        span_seconds = (end_dt - start_dt).total_seconds()
+        if target == 1:
+            width_seconds = max(1, math.ceil(span_seconds))
+        else:
+            width_seconds = max(1, math.ceil(span_seconds / (target - 1)))
+        width = f"{width_seconds} seconds"
+
+        group_expr = (
+            "''::text"
+            if group_column is None
+            else f"COALESCE({group_column}::text, '')"
+        )
+        group_dims = "" if group_column is None else ", grp"
+        if tz == "utc":
+            origin = start_dt.replace(
+                tzinfo=ZoneInfo(settings.site_timezone)
+            ).astimezone(UTC)
+            params: tuple[Any, ...] = (width, origin, *filter_params)
+            bucket_expr = "date_bin(%s::interval, ts_utc, %s::timestamptz)"
+            ts_expr = "bucket AT TIME ZONE max(timezone)"
+            ts_utc_expr = "bucket"
+        else:
+            params = (width, start_dt, *filter_params)
+            bucket_expr = "date_bin(%s::interval, ts, %s::timestamp)"
+            ts_expr = "bucket"
+            ts_utc_expr = "bucket AT TIME ZONE max(timezone)"
+        sql = f"""
+            WITH bucketed AS (
+                SELECT
+                    {bucket_expr} AS bucket,
+                    {group_expr} AS grp,
+                    timezone,
+                    value
+                FROM transducer.v_reading_utc
+                WHERE {where}
+            )
+            SELECT
+                {ts_expr} AS ts,
+                {ts_utc_expr} AS ts_utc,
+                avg(value) AS value,
+                min(value) AS min_value,
+                max(value) AS max_value,
+                count(*) AS n,
+                grp AS "group"
+            FROM bucketed
+            GROUP BY bucket{group_dims}
+            ORDER BY bucket{group_dims}
+        """
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(sql, params)
+            rows = list(cur.fetchall())
+        return {
+            "group_by": group_by,
+            "groups": groups,
             "points": points,
             "bucket_seconds": width_seconds,
             "tz": tz,

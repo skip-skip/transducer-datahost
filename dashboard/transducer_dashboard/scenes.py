@@ -14,22 +14,23 @@ from typing import Any
 from .state import (
     DEFAULT_FIGURE_HEIGHT,
     DEFAULT_FIGURE_WIDTH,
-    DEFAULT_RANGE,
+    DEFAULT_MAPPINGS,
+    DEFAULT_X_LABEL,
+    DEFAULT_Y_LABEL,
     GRID_COLUMNS,
     GRID_ROWS,
     MIN_FIGURE_HEIGHT,
     MIN_FIGURE_WIDTH,
-    RANGES,
     UI_KEYS,
     StateError,
     default_ui,
     validate_layout,
+    validate_mappings,
     validate_ui,
 )
 
 DEFAULT_FIGURE_TITLE = "Untitled figure"
 DEFAULT_SCENE_PREFIX = "Scene"
-UNSET: object = object()
 
 
 class SceneError(RuntimeError):
@@ -59,14 +60,6 @@ def new_id() -> str:
 def _require_label(label: str) -> None:
     if not isinstance(label, str) or not label.strip():
         raise SceneError("token label must be a non-empty string")
-
-
-def _optional_int(value: Any, field: str) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise SceneError(f"{field} must be an integer or null")
-    return value
 
 
 def find_scene(state: dict[str, Any], scene_id: str) -> dict[str, Any] | None:
@@ -187,14 +180,10 @@ def add_figure(
     scene_id: str,
     x: int,
     y: int,
-    *,
-    range_key: str = DEFAULT_RANGE,
 ) -> dict[str, Any]:
     """Add a default-size figure at the cell, falling back to the first free slot."""
 
     scene = get_scene(state, scene_id)
-    if range_key not in RANGES:
-        raise SceneError(f"unknown range {range_key!r}")
     if isinstance(x, bool) or not isinstance(x, int) or x < 0:
         raise SceneError("x must be a non-negative integer")
     if isinstance(y, bool) or not isinstance(y, int) or y < 0:
@@ -215,7 +204,7 @@ def add_figure(
             raise SceneFull("the scene has no room for another figure")
         x, y = slot
 
-    return _append_figure(scene, x, y, width, height, range_key)
+    return _append_figure(scene, x, y, width, height)
 
 
 def add_figure_at(
@@ -225,14 +214,10 @@ def add_figure_at(
     y: int,
     width: int,
     height: int,
-    *,
-    range_key: str = DEFAULT_RANGE,
 ) -> dict[str, Any]:
     """Add a figure with the exact layout the user painted."""
 
     scene = get_scene(state, scene_id)
-    if range_key not in RANGES:
-        raise SceneError(f"unknown range {range_key!r}")
     if isinstance(x, bool) or not isinstance(x, int) or x < 0:
         raise SceneError("x must be a non-negative integer")
     if isinstance(y, bool) or not isinstance(y, int) or y < 0:
@@ -249,7 +234,7 @@ def add_figure_at(
     figures = scene.setdefault("figures", [])
     if not _cell_is_free(figures, x, y, width, height):
         raise SceneError("the selected cells are already occupied")
-    return _append_figure(scene, x, y, width, height, range_key)
+    return _append_figure(scene, x, y, width, height)
 
 
 def _append_figure(
@@ -258,15 +243,14 @@ def _append_figure(
     y: int,
     width: int,
     height: int,
-    range_key: str,
 ) -> dict[str, Any]:
     now = _now()
     figure = {
         "id": new_id(),
         "title": DEFAULT_FIGURE_TITLE,
-        "location_id": None,
-        "series_id": None,
-        "range": range_key,
+        "x_label": DEFAULT_X_LABEL,
+        "y_label": DEFAULT_Y_LABEL,
+        "mappings": dict(DEFAULT_MAPPINGS),
         "layout": {"x": x, "y": y, "w": width, "h": height},
         "created_at": now,
         "updated_at": now,
@@ -282,24 +266,22 @@ def update_figure(
     figure_id: str,
     *,
     title: str | None = None,
-    location_id: int | None | object = UNSET,
-    series_id: int | None | object = UNSET,
-    range: str | None = None,
+    x_label: str | None = None,
+    y_label: str | None = None,
+    mappings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     figure = get_figure(state, scene_id, figure_id)
 
-    if title is not None:
-        if not isinstance(title, str) or not title.strip():
-            raise SceneError("title must not be blank")
-        figure["title"] = title.strip()
-    if location_id is not UNSET:
-        figure["location_id"] = _optional_int(location_id, "location_id")
-    if series_id is not UNSET:
-        figure["series_id"] = _optional_int(series_id, "series_id")
-    if range is not None:
-        if range not in RANGES:
-            raise SceneError(f"range must be one of {', '.join(RANGES)}")
-        figure["range"] = range
+    for field, value in (("title", title), ("x_label", x_label), ("y_label", y_label)):
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise SceneError(f"{field} must not be blank")
+            figure[field] = value.strip()
+    if mappings is not None:
+        try:
+            figure["mappings"] = dict(validate_mappings(mappings))
+        except StateError as exc:
+            raise SceneError(str(exc)) from exc
 
     now = _now()
     figure["updated_at"] = now
