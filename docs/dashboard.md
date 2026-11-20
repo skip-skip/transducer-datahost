@@ -7,6 +7,12 @@ UI is a HoloViz Panel application mounted inside the FastAPI process
 the interaction and state design is in
 [dashboard-panel-design.md](dashboard-panel-design.md).
 
+> **Planned (Phase 10):** The v4 mappings and grouped logger points API described here
+> are unchanged for the current system. Phase 10 will add source-, parameter-,
+> fraction-, and detection-aware grouping through curated `observation.v_result` views;
+> it is **not implemented**. See
+> [roadmap.md](roadmap.md#phase-10--unified-results-schema-planned).
+
 Production URL: `https://<INGEST_HOSTNAME>:8443/dashboard/`.
 
 ## 1. Topology

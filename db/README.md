@@ -113,6 +113,61 @@ rejected; create a new numbered file instead.
 Compose runs `migrate` automatically on `docker compose up` and gates the application
 services on its successful completion.
 
+## Planned unified results schema (Phase 10)
+
+> **Status: planned; no SQL or code exists yet.** The implemented database remains the
+> `transducer` and `ingest` schemas described above. Everything in this section is a
+> design target for Phase 10; see
+> [`../docs/data-model.md`](../docs/data-model.md#11-planned-unified-results-schema-phase-10)
+> and [ADR-029](../docs/decisions.md#adr-029-unified-observation-results-schema-with-typed-provenance).
+
+A new canonical `observation` schema will hold one fact table, `observation.result`,
+with one row per measured or observed result. It replaces the narrow
+`transducer.series`/`transducer.reading` model for new data. `result` will be
+range-partitioned by `observed_at` (`timestamptz`), with a primary key that includes
+`observed_at`, and will carry `location_id`, `parameter_id`, `unit_id`, typed value
+columns, `source_id`, optional method/fraction/quality metadata, revision fields,
+`source_record_key`, and `extra jsonb`. Value typing will be enforced in PostgreSQL:
+`value_kind` will be `numeric`, `text`, `categorical`, or `nondetect`, with CHECK rules
+that allow only the matching typed column(s). Parameter/unit compatibility will use a
+composite foreign key to `observation.parameter_unit`.
+
+Provenance will move to `observation.source_event`, a supertype that renames the earlier
+proposed `source` table so it can represent both result sources and sample-collection
+sources. Its source type codes are `direct_observation`, `instrument_continuous`,
+`instrument_discrete`, `automated_sampler`, and `lab_order`. Matching subtype tables
+(`source_field`, `source_instrument`, `source_sampler`, `source_lab`) hold the details,
+and deferrable constraint triggers will enforce that every source has exactly one
+matching subtype, that the subtype matches the source type, and that results stay
+consistent with their source. Supporting tables include `location`, `instrument`,
+`instrument_channel`, `instrument_deployment`, `lab_order`, `lab_sample`, `laboratory`,
+`person`, `parameter`, `unit`, `parameter_unit`, `method`, `fraction_type`,
+`detection_flag`, `quality_flag`, `result_qualifier`, and `source_file`.
+
+### Planned files (not created)
+
+| File | Purpose | Status |
+|---|---|---|
+| `init/06_observations.sql` | Creates the `observation` schema for fresh volumes | Planned; not present |
+| `migrations/0002_observations.sql` | Adds the same schema to an existing volume | Planned; not present |
+
+`migrations/0001_ingest.sql` must not be edited: the migration runner tracks applied
+files by SHA-256 checksum, so changing an applied file is rejected.
+
+### Re-ingest strategy
+
+`transducer.logger`, `location`, `series`, `import_file`, and `reading` become legacy.
+Existing logger readings will be **re-ingested** into `observation.result` rather than
+migrated row by row; old data may be destroyed and re-integrated, so no row-by-row
+migration is required. `transducer` compatibility views will be kept only during
+cutover and then dropped with the old tables. Ingest jobs will reference the generic
+`observation.source_file` instead of only `transducer.import_file`, and duplicate
+detection will cover all source types. New timestamps will be `timestamptz`,
+superseding the naive-local-time convention for new data (ADR-005 remains historical).
+
+None of this changes the current init scripts, migration files, roles, grants, or ingest
+queue. Code and SQL are pending implementation.
+
 ## Re-initialization
 
 Postgres runs the init scripts **only when the data volume is empty**. After the first

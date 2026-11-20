@@ -89,7 +89,9 @@ and metadata disagree, metadata wins and the discrepancy is recorded.
 
 ## ADR-005: Store timestamps as naive local time
 
-**Status:** Accepted
+**Status:** Accepted (historical — remains accurate for the implemented `transducer`
+model; superseded for new data by
+[ADR-029](#adr-029-unified-observation-results-schema-with-typed-provenance))
 
 **Context:** `.xle` files contain no timezone offset. Storing `timestamptz` would require
 inventing an offset and could silently shift data across DST boundaries.
@@ -104,6 +106,13 @@ clock. Record the interpretation zone in `location.timezone` (default `SITE_TIME
 - The API must apply `AT TIME ZONE` for UTC output.
 - The DST fall-back hour is ambiguous; documented rather than corrected.
 - Consumers must specify or understand the zone for cross-site comparisons.
+
+**Future supersession (Phase 10):** The planned `observation` schema stores new result
+timestamps as `timestamptz`
+([ADR-029](#adr-029-unified-observation-results-schema-with-typed-provenance)). That
+supersedes this convention for new data only. It does not change the implemented
+`transducer.reading.ts` column, the API's `?tz=local|utc` behavior, or any existing rows.
+This ADR is retained as the historical decision for the current system.
 
 ---
 
@@ -688,3 +697,107 @@ The detailed component, state, interaction, and test design is in
 This ADR supersedes the UI stack and the personal/shared figure scoping in ADR-026. It
 retains ADR-026's JSON state and authentication boundaries. ADR-027's location-based
 figure selection was later superseded by the v4 mappings noted above.
+
+---
+
+## ADR-029: Unified observation results schema with typed provenance
+
+**Status:** Accepted; implementation pending (Phase 10)
+
+**Context:** The implemented model is logger-centric: `transducer.series` identifies a
+serial/channel/unit/data-kind combination and `transducer.reading` holds narrow
+timestamped values attributed to an `import_file`. That shape fits `.xle` exports but
+cannot represent other measurement sources without grafting new columns onto `reading`
+or `series`: manual field observations, instrument/deployment metadata, automated
+samplers with bottles, and lab orders/samples with their own collection lineage. Values
+are also uniformly numeric, and parameter/unit compatibility, detection limits, and
+result qualifiers have no first-class representation. Timestamps follow the naive-local
+time convention of ADR-005.
+
+**Decision:** Plan a new canonical `observation` schema. No part of this decision is
+implemented yet; the current v4 dashboard mappings and grouped logger points API remain
+in force.
+
+- `observation.result` will be the single fact table: one row per measured or observed
+  result. It will carry `location_id`, `observed_at timestamptz`, `parameter_id`, `unit_id`,
+  typed value columns, `source_id`, optional method/fraction/quality metadata, revision
+  fields, `source_record_key`, and `extra jsonb`. It is planned to be range-partitioned
+  by `observed_at`, and its primary key includes `observed_at`.
+- Value typing will be enforced in PostgreSQL. `value_kind` will be one of `numeric`,
+  `text`, `categorical`, or `nondetect`, with columns `value_num`, `value_text`,
+  `detection_flag_id`, and `reporting_limit`. CHECK rules will require `numeric` to use
+  `value_num` only, `text`/`categorical` to use `value_text` only, and `nondetect` to
+  carry a detection flag and reporting limit with no numeric or text value.
+- Parameter/unit compatibility will be enforced by a composite FK to
+  `observation.parameter_unit`.
+- Provenance will use `observation.source_event` as a supertype (renaming the earlier
+  proposed `source` table so it can represent both result sources and sample-collection
+  sources) with `source_type_id`, `source_key`, optional `source_file_id`, `event_at`,
+  `recorded_at`, notes, and `extra`. Source type codes will be `direct_observation`,
+  `instrument_continuous`, `instrument_discrete`, `automated_sampler`, and `lab_order`.
+- Subtype tables will hold source-specific detail: `source_field` (observer/person,
+  optional instrument, method), `source_instrument` (channel/deployment for logger and
+  discrete measurements), `source_sampler` (instrument/deployment/program/bottle for
+  automated samplers), and `source_lab` (lab order/sample/laboratory, analysis and report
+  times).
+- Typing and cross-table consistency will be enforced with deferrable constraint triggers:
+  a source must have a matching subtype; the subtype must match the source type; a
+  result must be consistent with its source; a lab result's location must match the lab
+  sample's location; and a lab result's `observed_at` should equal
+  `lab_sample.collected_at`.
+- Lab samples will be traceable to who or what collected them via
+  `lab_sample.collection_source_id` → `source_event`. Field staff will use a
+  `direct_observation` event with `source_field`; automated samplers will use an
+  `automated_sampler` event with `source_sampler`; several samples can share one
+  field-visit source event.
+- Supporting tables will be `location`, `instrument`, `instrument_channel`,
+  `instrument_deployment`, `lab_order`, `lab_sample`, `laboratory`, `person`,
+  `parameter`, `unit`, `parameter_unit`, `method`, `fraction_type`, `detection_flag`,
+  `quality_flag`, `result_qualifier`, and `source_file`.
+- The existing `transducer.logger`, `location`, `series`, `import_file`, and `reading`
+  tables will become legacy. Existing logger readings will be re-ingested into
+  `observation.result`; old data may be destroyed and re-integrated, so no row-by-row
+  migration is required. `transducer` compatibility views will be kept only during
+  cutover and then dropped with the old tables.
+- Planned migration files are `db/init/06_observations.sql` (fresh volumes) and
+  `db/migrations/0002_observations.sql` (existing volumes). They are not created by this
+  decision. `db/migrations/0001_ingest.sql` must not be edited because checksums track
+  applied migrations.
+- The ingest queue will be updated so jobs reference the generic
+  `observation.source_file` rather than only `transducer.import_file`; duplicate
+  detection will cover all source types. The API and dashboard will eventually read a
+  curated `observation.v_result` view. The current `/points` endpoint and v4 dashboard
+  remain unchanged until Phase 10.
+- New-schema timestamps will be `timestamptz`, superseding the naive-local-time convention
+  for new data. ADR-005 is retained as the historical decision for the implemented
+  model and is not retroactively changed.
+
+**Consequences:**
+
+- Results from very different sources will share one fact shape, so a single curated view
+  can serve the API and dashboard without source-specific endpoints.
+- PostgreSQL will reject invalid value combinations, parameter/unit pairs, and
+  source/subtype mismatches instead of relying on the loader.
+- Lab samples will keep explicit collection lineage, including multiple samples from one
+  field visit.
+- Deferrable triggers will add constraint-check work at commit time and need careful
+  ordering in loaders.
+- Re-ingestion avoids a fragile row-by-row migration but requires a cutover window in
+  which compatibility views mask the old tables.
+- Existing timestamps keep their naive-local meaning; only new `timestamptz` data uses
+  the new convention, so consumers must handle both during cutover.
+
+**Gaps / deferred work (all pending implementation):**
+
+- No `observation` schema, SQL files, tables, views, roles, grants, or triggers exist
+  yet. Nothing in this ADR is implemented.
+- Exact column names for revision fields and the quality metadata FKs are not fixed.
+- The precise shape of `observation.v_result`, the future results endpoint, and the
+  source-aware dashboard mappings are not designed here.
+- Role and grant design for the new schema, compatibility-view definitions, and the
+  sequence for dropping old tables remain open.
+- Constraint-trigger behavior has no tests or acceptance criteria yet.
+- See [data model](data-model.md#11-planned-unified-results-schema-phase-10),
+  [roadmap](roadmap.md#phase-10--unified-results-schema-planned), and
+  [ADR-005](#adr-005-store-timestamps-as-naive-local-time) for the historical timestamp
+  decision.

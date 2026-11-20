@@ -43,6 +43,12 @@ fields for compatibility, plus series metadata. `tz` selects the timestamp repre
 `/series/{id}/points` keeps the same bucketing for one series (with an optional
 `location_id` scope) and remains available for compatibility.
 
+> **Planned (Phase 10):** A future observation/results endpoint will read curated
+> `observation.v_result` views and expose source, parameter, fraction, and detection
+> metadata. It is **not implemented**; the current `/points` endpoint and the endpoints
+> above are unchanged. See
+> [Phase 10](../docs/roadmap.md#phase-10--unified-results-schema-planned).
+
 ## Example
 
 ```bash

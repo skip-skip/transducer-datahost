@@ -11,6 +11,12 @@ TLS-protected upload gateway, a read-only API, and a dashboard for internal anal
 > running the acceptance checks, and exercising the backup/alert/certificate runbook.
 > See [docs/roadmap.md](docs/roadmap.md).
 
+> **Roadmap note:** A unified `observation` results schema — typed values, generic
+> provenance, and lab/sampler collection lineage — is **planned for Phase 10** and is
+> not implemented. The current system remains the v4 dashboard mappings and grouped
+> logger points API over `transducer.reading`. See
+> [Phase 10](docs/roadmap.md#phase-10--unified-results-schema-planned).
+
 ## Why this exists
 
 Transducer exports currently arrive as individual Solinst `.xle` XML files (one file per

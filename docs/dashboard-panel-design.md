@@ -2,6 +2,12 @@
 
 **Status:** Accepted; v4 mappings implemented locally, browser verification pending ([ADR-028](decisions.md#adr-028-use-holoviz-panel-for-the-dashboard-frontend))
 
+> **Planned (Phase 10):** Source-aware mappings (source type, parameter, fraction, and
+> detection flag) over curated `observation` views are planned but **not implemented**.
+> The v4 data-column and grouping selectors below (`value` plus location/series/serial/
+> identification/unit/data_kind/channel) remain the current design. See
+> [roadmap.md](roadmap.md#phase-10--unified-results-schema-planned).
+
 This document defines the replacement dashboard frontend. It supersedes the
 FastAPI + Jinja2 + HTMX + Plotly UI described in [dashboard.md](dashboard.md)
 once the implementation lands.

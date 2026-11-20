@@ -7,6 +7,11 @@ token on every data request.
 
 Production URL: `https://<INGEST_HOSTNAME>:8443/dashboard/`.
 
+> **Planned (Phase 10):** Source-aware result mappings (source type, parameter,
+> fraction, and detection flag) over curated `observation` views are planned but
+> **not implemented**. The current v4 mappings below are unchanged. See
+> [Phase 10](../docs/roadmap.md#phase-10--unified-results-schema-planned).
+
 ## State
 
 Layout state is a single version 4 JSON file on the Compose volume `dashboard_state`,
