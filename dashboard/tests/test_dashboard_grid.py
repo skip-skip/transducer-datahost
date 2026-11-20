@@ -29,7 +29,12 @@ def make_figure(figure_id: str = "fig", title: str = "Untitled figure"):
         "title": title,
         "x_label": "Time",
         "y_label": "Value",
-        "mappings": {"x": "ts", "y": "value", "color": "identification"},
+        "mappings": {
+            "x": "ts",
+            "y": "value",
+            "aggregation": "mean",
+            "color": "identification",
+        },
         "layout": {"x": 0, "y": 0, "w": 3, "h": 2},
     }
 

@@ -7,8 +7,10 @@ atomically replaces ``state.json``.
 
 Version 1 documents (personal/shared figures) are archived to ``state.v1.json``.
 Version 2 documents (series-based figures) are archived to ``state.v2.json``.
-Either is replaced with a fresh version 3 document, whose figures describe their
-chart through labels and column mappings instead of a single series.
+Version 3 documents (mappings without an aggregation method) are archived to
+``state.v3.json``. Any of them is replaced with a fresh version 4 document, whose
+figures describe their chart through labels, column mappings, and an aggregation
+method instead of a single series.
 """
 
 from __future__ import annotations
@@ -23,11 +25,12 @@ from typing import Any
 
 from filelock import FileLock
 
-STATE_VERSION = 3
+STATE_VERSION = 4
 STATE_FILENAME = "state.json"
 BACKUP_FILENAME = "state.json.bak"
 ARCHIVE_V1_FILENAME = "state.v1.json"
 ARCHIVE_V2_FILENAME = "state.v2.json"
+ARCHIVE_V3_FILENAME = "state.v3.json"
 LOCK_FILENAME = ".state.lock"
 
 # Grid configuration for the MVP. Per-scene grids are a follow-up.
@@ -46,10 +49,11 @@ MIN_FIGURE_HEIGHT = 1
 DEFAULT_FIGURE_WIDTH = 3
 DEFAULT_FIGURE_HEIGHT = 2
 
-# Columns offered by the grouped points API. X is temporal, Y is numeric, and
-# Color is categorical: each distinct value becomes its own chart line.
+# Columns offered by the grouped points API. X is temporal, Y is a data column,
+# and Color is categorical: each distinct value becomes its own chart line.
 X_COLUMNS = ("ts", "ts_utc")
-Y_COLUMNS = ("value", "min_value", "max_value", "n")
+Y_COLUMNS = ("value",)
+AGGREGATIONS = ("mean", "min", "max", "count", "sum")
 COLOR_COLUMNS = (
     None,
     "location",
@@ -62,7 +66,12 @@ COLOR_COLUMNS = (
 )
 DEFAULT_X_LABEL = "Time"
 DEFAULT_Y_LABEL = "Value"
-DEFAULT_MAPPINGS = {"x": "ts", "y": "value", "color": "identification"}
+DEFAULT_MAPPINGS = {
+    "x": "ts",
+    "y": "value",
+    "aggregation": "mean",
+    "color": "identification",
+}
 
 STATE_KEYS = frozenset({"version", "scenes", "ui"})
 SCENE_KEYS = frozenset({"id", "name", "figures", "created_at", "updated_at"})
@@ -78,7 +87,7 @@ FIGURE_KEYS = frozenset(
         "updated_at",
     }
 )
-MAPPINGS_KEYS = frozenset({"x", "y", "color"})
+MAPPINGS_KEYS = frozenset({"x", "y", "aggregation", "color"})
 LAYOUT_KEYS = frozenset({"x", "y", "w", "h"})
 UI_KEYS = frozenset(
     {"selected_scene_id", "selected_figure_id", "scenes_tray_collapsed"}
@@ -174,6 +183,10 @@ def validate_mappings(mappings: Any, where: str = "mappings") -> dict[str, Any]:
         raise StateError(f"{where}.x must be one of {', '.join(X_COLUMNS)}")
     if mappings["y"] not in Y_COLUMNS:
         raise StateError(f"{where}.y must be one of {', '.join(Y_COLUMNS)}")
+    if mappings["aggregation"] not in AGGREGATIONS:
+        raise StateError(
+            f"{where}.aggregation must be one of {', '.join(AGGREGATIONS)}"
+        )
     if mappings["color"] not in COLOR_COLUMNS:
         allowed = ", ".join(str(value) for value in COLOR_COLUMNS)
         raise StateError(f"{where}.color must be one of {allowed}")
@@ -279,6 +292,7 @@ class StateStore:
         self.backup_path = self.directory / BACKUP_FILENAME
         self.archive_v1_path = self.directory / ARCHIVE_V1_FILENAME
         self.archive_v2_path = self.directory / ARCHIVE_V2_FILENAME
+        self.archive_v3_path = self.directory / ARCHIVE_V3_FILENAME
         self.lock_path = self.directory / LOCK_FILENAME
         self._lock = FileLock(str(self.lock_path))
         self._mutex = threading.RLock()
@@ -322,6 +336,11 @@ class StateStore:
                 return fresh
             if version == 2:
                 self._archive_unlocked(self.archive_v2_path, "version 2")
+                fresh = default_state()
+                self._write_unlocked(fresh)
+                return fresh
+            if version == 3:
+                self._archive_unlocked(self.archive_v3_path, "version 3")
                 fresh = default_state()
                 self._write_unlocked(fresh)
                 return fresh

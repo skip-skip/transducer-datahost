@@ -100,7 +100,7 @@ in PostgreSQL.
 
 ```json
 {
-  "version": 3,
+  "version": 4,
   "scenes": [
     {
       "id": "6b1e0c...",
@@ -111,7 +111,7 @@ in PostgreSQL.
           "title": "GC-1980 water level",
           "x_label": "Time",
           "y_label": "Level (m)",
-          "mappings": {"x": "ts", "y": "value", "color": "identification"},
+          "mappings": {"x": "ts", "y": "value", "aggregation": "mean", "color": "identification"},
           "layout": {"x": 0, "y": 0, "w": 3, "h": 2},
           "created_at": "2026-11-11T13:00:00Z",
           "updated_at": "2026-11-11T13:00:00Z"
@@ -135,10 +135,12 @@ Rules:
 
 - Scenes are shared between every valid read token; there are no personal
   scenes and no editor allowlist in the MVP.
-- A figure's `mappings` choose the x field, y field, and color grouping for its
-  chart. `x` is `ts` (site-local) or `ts_utc` (default `ts`); `y` is `value`,
-  `min_value`, `max_value`, or `n` (default `value`); `color` is `none`,
-  `location`, `series`, `serial`, `identification`, `unit`, `data_kind`, or
+- A figure's `mappings` choose the x field, the y data column, the aggregation, and
+  the color grouping for its chart. `x` is `ts` (site-local) or `ts_utc` (default
+  `ts`); `y` is a data-column selector with only one option, `value` (default);
+  `aggregation` is `mean` (default), `min`, `max`, `count`, or `sum` and reduces the
+  values in each bucket into the `value` field returned by the API; `color` is
+  `none`, `location`, `series`, `serial`, `identification`, `unit`, `data_kind`, or
   `channel` (default `identification`). `x_label` and `y_label` label the axes.
 - There are no per-figure location, analyte, or range settings. Every chart uses
   the global window from `DASHBOARD_DEFAULT_WINDOW_DAYS`.
@@ -147,9 +149,11 @@ Rules:
   figure drafts are session-only and are not persisted.
 - Figure and scene IDs are UUIDs because there is no database identity column.
 
-A version 2 state document is archived to `state.v2.json` and replaced with a
-fresh empty version 3 document on first load. No settings from the archive are
-imported into the shared scenes; they can only be recreated by hand.
+A version 3 state document is archived to `state.v3.json` and replaced with a
+fresh empty version 4 document on first load. Version 1 and version 2 documents are
+archived as `state.v1.json` and `state.v2.json`, respectively, under the same rule.
+No settings from any archive are imported into the shared scenes; they can only be
+recreated by hand.
 
 Write safety:
 
@@ -198,10 +202,13 @@ Figure settings drawer (two sections):
 
 - **Figure settings**: `Title`, `X-label`, and `Y-label`.
 - **Mappings**: `X-data` (`ts` site-local or `ts_utc`, default `ts`), `Y-data`
-  (`value`, `min_value`, `max_value`, or `n`, default `value`), and `Color`
-  (`none`, `location`, `series`, `serial`, `identification`, `unit`, `data_kind`,
-  or `channel`, default `identification`). Location, Analyte, and Range controls
-  are removed; the window is global via `DASHBOARD_DEFAULT_WINDOW_DAYS`.
+  (Value only, default `value`), `Aggregation method` (`mean` default, `min`, `max`,
+  `count`, or `sum`), and `Color` (`none`, `location`, `series`, `serial`,
+  `identification`, `unit`, `data_kind`, or `channel`, default `identification`).
+  Y-data now selects only the data column `value`; the former mean/min/max/count
+  choices are the separate Aggregation method setting. Location, Analyte, and Range
+  controls are removed; the window is global via
+  `DASHBOARD_DEFAULT_WINDOW_DAYS`.
 - Edits are held in a session-local draft. The form and that figure's chart show
   the draft immediately, and the figure card gets a yellow border (orange while
   selected) to mark it unpublished. The button reads `Publish` and is enabled
@@ -251,10 +258,14 @@ Charts:
 - Bokeh line charts for every figure in the selected scene, loaded when the
   scene opens. Cards show a loading placeholder while the requests run.
 - Data comes from `ReadClient.grouped_points(...)`, which calls `GET /points`
-  with the figure's color mapping as `group_by`, the global window from
+  with the figure's color mapping as `group_by` and forwards `y` (`value`) and
+  `aggregation` (default `mean`), along with the global window from
   `DASHBOARD_DEFAULT_WINDOW_DAYS`, the site time zone, and
-  `DASHBOARD_MAX_POINTS`. The mappings choose the x and y fields of the grouped
-  rows, and `x_label`/`y_label` are applied to the axes.
+  `DASHBOARD_MAX_POINTS`. The API computes the selected aggregation per bucket in
+  the `value` field and echoes `y` and `aggregation`; rows also keep `ts`,
+  `ts_utc`, `group`, and the existing compatibility fields. The mappings choose the
+  x field and the aggregation behind the plotted `value`, and `x_label`/`y_label`
+  are applied to the axes.
 - A color grouping draws one colored line per distinct group value (values
   `a`/`b`/`c` produce three lines). The legend is shown when there is more than
   one group. Hover shows the mapped x and y values.
@@ -270,13 +281,17 @@ All additions are read-only and require no schema change:
 | `GET /whoami` | Returns the token label as `{"label": "..."}` |
 | `GET /series/{id}` | One series with reading count and first/last timestamps |
 | `GET /locations/{id}/series` | Series with readings recorded at one location, with location-scoped counts (404 when the location is unknown) |
-| `GET /points?start=&end=&points=&tz=&group_by=` | Buckets readings across all series; optional `group_by` (`location`, `series`, `serial`, `identification`, `unit`, `data_kind`, `channel`) adds a `group` field; optional filters restrict rows |
+| `GET /points?start=&end=&points=&tz=&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum` | Buckets readings across all series; optional `group_by` (`location`, `series`, `serial`, `identification`, `unit`, `data_kind`, `channel`) adds a `group` field; `y` selects the data column and `aggregation` selects the per-bucket reducer; optional filters restrict rows |
 | `GET /series/{id}/points?start=&end=&points=&tz=&location_id=` | Same bucketing for one series; kept for compatibility |
 
 Both `/points` endpoints use `date_bin` with a width chosen so the inclusive
 window returns at most `points` rows; `/points` shares that budget across groups.
-Grouped rows carry `ts`, `ts_utc`, `value`, `min_value`, `max_value`, `n`,
-`group`, and series metadata. The existing `READ_MAX_WINDOW_DAYS` and
+On `/points`, `y` is whitelisted to `value` (the default) and `aggregation` is
+validated against `mean` (the default), `min`, `max`, `count`, and `sum`. The
+endpoint computes the selected aggregation per bucket and returns it in the `value`
+field; the response echoes `y` and `aggregation`. Grouped rows still carry `ts`,
+`ts_utc`, `group`, the existing `min_value`, `max_value`, and `n` fields for
+compatibility, and series metadata. The existing `READ_MAX_WINDOW_DAYS` and
 `READ_MAX_ROWS` limits still apply.
 
 Location scoping and grouping matter because loggers move between wells:
@@ -353,15 +368,16 @@ Restore:
 
 `scripts/restore.sh --dashboard-state BACKUP.tar.gz --force` automates these
 steps and restores ownership. `state.json.bak` holds the previous version. Atomic replace makes a live `cat`
-safe. A restored version 2 file is archived and replaced as described in
+safe. A restored older file is archived and replaced as described in
 section 3.
 
 ### State load failures
 
-A version 2 document is archived to `state.v2.json` on first load, and the
-dashboard starts with an empty version 3 document (section 3). Any other
-`StateError` means the file is genuinely malformed. Inspect `state.json.bak` and
-restore it as above rather than deleting the volume.
+A version 3 document is archived to `state.v3.json` on first load, and the
+dashboard starts with an empty version 4 document (section 3). Version 1 and
+version 2 documents are archived as `state.v1.json` and `state.v2.json` under the
+same rule. Any other `StateError` means the file is genuinely malformed. Inspect
+`state.json.bak` and restore it as above rather than deleting the volume.
 
 ### Local development
 
@@ -392,7 +408,8 @@ with an empty dashboard instead of the demo scene. See
 
 Automated coverage in `dashboard/tests` for the current design:
 
-- State v3 validation, round-trip, backup, v2 archive, concurrent mutations.
+- State v4 validation, round-trip, backup, v3 (and earlier) archive, concurrent
+  mutations.
 - Scene and figure operations, layout bounds, minimum size, selection cleanup.
 - FastAPI auth, health, security headers, the per-route CSP, Panel mount,
   self-hosted resources, and the absence of external CDN URLs.
@@ -401,10 +418,11 @@ Automated coverage in `dashboard/tests` for the current design:
 - `ReadClient.grouped_points(...)` and settings behavior.
 - Dev fixtures, the demo seed, and the prod-like login path.
 
-Latest local run for the v3 redesign: 261 dashboard tests and 34 API tests
-passed; `ruff check dashboard api` and `mypy dashboard/transducer_dashboard` are
-clean. The prod-like dev server (`scripts/dev_dashboard.ps1 -Mode prod`) starts
-with fake fixtures and serves `/health` and `/login`. Browser verification
+Latest local results for the v4 changes: `python -m pytest api/tests -q` passed
+41 tests, and `.venv\Scripts\python.exe -m pytest dashboard/tests -q` passed 269
+tests. `ruff check dashboard api` and `mypy dashboard/transducer_dashboard` are
+clean. The prod-like dev server (`scripts/dev_dashboard.ps1 -Mode prod`) starts with
+fake fixtures and returned `200` from `/health` and `/login`. Browser verification
 remains in the checklist below.
 
 Manual browser checklist:
@@ -430,8 +448,8 @@ Manual browser checklist:
    current open/closed state.
 8. Set title, axis labels, and mappings without publishing; the figure card gets
    a yellow border (orange while selected), the chart previews the draft with
-   the selected x/y fields and color grouping, and the button reads `Publish`.
-   Reload; the draft is gone and the card is unmarked.
+   the selected x/y fields, aggregation method, and color grouping, and the
+   button reads `Publish`. Reload; the draft is gone and the card is unmarked.
 9. Publish; the button changes to `Published`, the border clears, the chart
    refreshes for the global window, and the change survives a reload. With a
    color mapping, confirm one line per group and a legend when multiple groups.

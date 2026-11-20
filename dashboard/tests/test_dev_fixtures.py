@@ -37,7 +37,7 @@ def test_fake_points_stay_inside_the_requested_window() -> None:
     assert all(isinstance(row["value"], float) for row in rows)
 
 
-def test_fake_grouped_points_include_every_mapping_column() -> None:
+def test_fake_grouped_points_include_expected_columns() -> None:
     client = FakeReadClient()
     end = datetime(2026, 11, 18, 12, 0)
     start = end - timedelta(days=7)
@@ -58,6 +58,58 @@ def test_fake_grouped_points_include_every_mapping_column() -> None:
     assert all(row["ts_utc"].endswith("+00:00") for row in rows)
 
 
+def test_fake_grouped_points_applies_the_selected_aggregation() -> None:
+    client = FakeReadClient()
+    end = datetime(2026, 11, 18, 12, 0)
+    start = end - timedelta(days=7)
+
+    def level_values(aggregation: str) -> list[float]:
+        rows = client.grouped_points(
+            "dev",
+            start=start.isoformat(),
+            end=end.isoformat(),
+            points=12,
+            group_by="identification",
+            aggregation=aggregation,
+        )
+        return [row["value"] for row in rows if row["group"] == "LEVEL"]
+
+    means = level_values("mean")
+    minimums = level_values("min")
+    maximums = level_values("max")
+    sums = level_values("sum")
+    counts = level_values("count")
+
+    assert len(means) >= 2
+    assert counts == [2.0] * len(means)
+    assert all(
+        low <= mean <= high
+        for low, mean, high in zip(minimums, means, maximums, strict=True)
+    )
+    assert any(
+        low < high for low, high in zip(minimums, maximums, strict=True)
+    )
+    assert sums == pytest.approx([mean * 2 for mean in means], abs=1e-3)
+
+
+def test_fake_grouped_points_rejects_invalid_y_and_aggregation() -> None:
+    client = FakeReadClient()
+    start = "2026-11-11T12:00:00"
+    end = "2026-11-18T12:00:00"
+
+    with pytest.raises(ReadApiError) as excinfo:
+        client.grouped_points(
+            "dev", start=start, end=end, points=12, aggregation="median"
+        )
+    assert excinfo.value.status_code == 400
+    assert "aggregation" in str(excinfo.value)
+
+    with pytest.raises(ReadApiError) as excinfo:
+        client.grouped_points("dev", start=start, end=end, points=12, y="min_value")
+    assert excinfo.value.status_code == 400
+    assert "y" in str(excinfo.value)
+
+
 def test_build_shell_seeds_a_demo_scene(tmp_path) -> None:
     shell = build_shell(tmp_path, seed=True)
 
@@ -72,6 +124,7 @@ def test_build_shell_seeds_a_demo_scene(tmp_path) -> None:
     assert figure["mappings"] == {
         "x": "ts",
         "y": "value",
+        "aggregation": "mean",
         "color": "identification",
     }
 

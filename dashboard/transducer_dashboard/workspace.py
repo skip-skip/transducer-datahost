@@ -88,11 +88,13 @@ HEADER_RIGHT_STYLE = (
 MUTED_STYLE = "color:#5b6472;"
 
 X_DATA_OPTIONS = {"Time (site local)": "ts", "Time (UTC)": "ts_utc"}
-Y_DATA_OPTIONS = {
-    "Mean value": "value",
-    "Minimum value": "min_value",
-    "Maximum value": "max_value",
-    "Bucket count": "n",
+Y_DATA_OPTIONS = {"Value": "value"}
+AGGREGATION_OPTIONS = {
+    "Mean": "mean",
+    "Minimum": "min",
+    "Maximum": "max",
+    "Count": "count",
+    "Sum": "sum",
 }
 COLOR_OPTIONS = {
     "None": "",
@@ -303,6 +305,7 @@ class DashboardShell:
         self.settings_y_label: pn.widgets.TextInput | None = None
         self.settings_x_data: pn.widgets.Select | None = None
         self.settings_y_data: pn.widgets.Select | None = None
+        self.settings_aggregation: pn.widgets.Select | None = None
         self.settings_color: pn.widgets.Select | None = None
         self.settings_message: pn.pane.HTML | None = None
         self.settings_publish: pn.widgets.Button | None = None
@@ -762,6 +765,7 @@ class DashboardShell:
             figure["y_label"],
             mappings["x"],
             mappings["y"],
+            mappings["aggregation"],
             mappings["color"],
         )
 
@@ -1263,6 +1267,8 @@ class DashboardShell:
                 points=self.settings.max_points,
                 tz="local",
                 group_by=mappings["color"] or None,
+                y=mappings["y"],
+                aggregation=mappings["aggregation"],
             )
         except ReadApiError as exc:
             return chart_placeholder(
@@ -1315,6 +1321,7 @@ class DashboardShell:
             self.settings_y_label = None
             self.settings_x_data = None
             self.settings_y_data = None
+            self.settings_aggregation = None
             self.settings_color = None
             self.settings_message = None
             self.settings_publish = None
@@ -1368,6 +1375,14 @@ class DashboardShell:
             sizing_mode="stretch_width",
         )
         self.settings_y_data = y_data
+
+        aggregation = pn.widgets.Select(
+            label="Aggregation method",
+            options=AGGREGATION_OPTIONS,
+            value=self._option_value(AGGREGATION_OPTIONS, mappings["aggregation"]),
+            sizing_mode="stretch_width",
+        )
+        self.settings_aggregation = aggregation
 
         color = pn.widgets.Select(
             label="Color",
@@ -1435,6 +1450,9 @@ class DashboardShell:
         def on_y_data(event: Any, target: str = figure_id) -> None:
             self._on_settings_mapping_change(event, "y", target)
 
+        def on_aggregation(event: Any, target: str = figure_id) -> None:
+            self._on_settings_mapping_change(event, "aggregation", target)
+
         def on_color(event: Any, target: str = figure_id) -> None:
             self._on_settings_mapping_change(event, "color", target)
 
@@ -1445,6 +1463,7 @@ class DashboardShell:
         y_label.param.watch(on_y_label, "value")
         x_data.param.watch(on_x_data, "value")
         y_data.param.watch(on_y_data, "value")
+        aggregation.param.watch(on_aggregation, "value")
         color.param.watch(on_color, "value")
 
         self._update_publish_button()
@@ -1457,6 +1476,7 @@ class DashboardShell:
             self._settings_heading("Mappings"),
             x_data,
             y_data,
+            aggregation,
             color,
             publish,
             *delete_controls,
@@ -1622,13 +1642,21 @@ class DashboardShell:
 
             if not force:
                 current = self._settings_signature(figure)
-                labels = ("title", "X-label", "Y-label", "x-data", "y-data", "color")
+                labels = (
+                    "title",
+                    "X-label",
+                    "Y-label",
+                    "x-data",
+                    "y-data",
+                    "aggregation",
+                    "color",
+                )
                 changed: list[str] = []
                 for index, field in enumerate(("title", "x_label", "y_label")):
                     if field in fields and current[index] != baseline[index]:
                         changed.append(labels[index])
                 if "mappings" in fields:
-                    for index in range(3, 6):
+                    for index in range(3, 7):
                         if current[index] != baseline[index]:
                             changed.append(labels[index])
                 if changed:

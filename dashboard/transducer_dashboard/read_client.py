@@ -136,6 +136,8 @@ class ReadClient:
         points: int,
         tz: str = "local",
         group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
     ) -> list[dict[str, Any]]:
         """Bucket readings across series, split by one categorical column."""
 
@@ -144,6 +146,8 @@ class ReadClient:
             "end": end,
             "points": points,
             "tz": tz,
+            "y": y,
+            "aggregation": aggregation,
         }
         if group_by is not None:
             params["group_by"] = group_by

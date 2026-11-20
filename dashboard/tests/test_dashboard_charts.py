@@ -133,15 +133,15 @@ def test_build_chart_draws_one_line_per_color_group() -> None:
 
 def test_chart_groups_uses_selected_columns_and_sorts_groups() -> None:
     rows = [
-        {"ts_utc": "2026-11-10T05:00:00+00:00", "min_value": 2.0, "group": "b"},
-        {"ts_utc": "2026-11-10T06:00:00+00:00", "min_value": 1.0, "group": "a"},
+        {"ts_utc": "2026-11-10T05:00:00+00:00", "value": 2.0, "group": "b"},
+        {"ts_utc": "2026-11-10T06:00:00+00:00", "value": 1.0, "group": "a"},
     ]
 
     groups = charts.chart_groups(
         rows,
         site_timezone=SITE_TZ,
         x_column="ts_utc",
-        y_column="min_value",
+        y_column="value",
         color_column="unit",
     )
 
@@ -151,8 +151,16 @@ def test_chart_groups_uses_selected_columns_and_sorts_groups() -> None:
 
 
 def test_chart_groups_rejects_unknown_columns() -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+
+    assert charts.chart_groups(rows, site_timezone=SITE_TZ, x_column="bad") == []
     assert charts.chart_groups(
-        [{"ts": "2026-11-10T00:00:00", "value": 1.0}],
+        rows, site_timezone=SITE_TZ, y_column="min_value"
+    ) == []
+    assert charts.chart_groups(
+        rows,
         site_timezone=SITE_TZ,
-        x_column="bad",
+        x_column="ts",
+        y_column="value",
+        color_column="bad",
     ) == []

@@ -2,7 +2,7 @@
 
 The repository is currently at **Phase 4 (VM deployment) pending verification**. Phases 0–3
 and the application services are implemented and unit-tested locally; the Panel dashboard
-(Phase 9) is in place, including its v3 figure-settings redesign and grouped read API.
+(Phase 9) is in place, including its v4 figure-settings redesign and grouped read API.
 Browser verification remains. The Phase 1 SQL has
 been verified against an embedded PostgreSQL 16.2; Docker/Compose verification on the
 Linux VM, the TLS certificate, and the production backfill remain.
@@ -223,7 +223,13 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
   by the v3 work below).
 - [x] State version 3: figures store `title`, `x_label`, `y_label`, and `mappings`
   (`x`, `y`, `color`) instead of `location_id`, `series_id`, and `range`. A v2
-  `state.json` is archived as `state.v2.json` and replaced with a fresh empty v3 document.
+  `state.json` is archived as `state.v2.json` and replaced with a fresh empty v3
+  document (superseded by the v4 work below).
+- [x] State version 4: `mappings` gains `aggregation`, so figures store `x`, `y`,
+  `aggregation`, and `color`. `y` is a data-column selector with only `value`;
+  `aggregation` is `mean` (default), `min`, `max`, `count`, or `sum`. A v3
+  `state.json` is archived as `state.v3.json` and replaced with a fresh empty v4
+  document; v1 and v2 archives remain as `state.v1.json` and `state.v2.json`.
 - [x] Scene domain operations: create and delete scenes; per-user selected scene and
   scenes drawer collapse state.
 - [x] Left ribbon rail with full-height vertical tabs stacked left-to-right; the scenes
@@ -244,12 +250,19 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
   a session-local draft, a yellow/orange unpublished border, and overwrite/revert on a
   conflicting publish. Its collapse state is per session; only its tab toggles it.
 - [x] Settings drawer sections: Figure settings (Title, X-label, Y-label) and Mappings
-  (X-data `ts`/`ts_utc`, Y-data `value`/`min_value`/`max_value`/`n`, Color `none` or a
-  grouping field). Location, Analyte, and Range controls are removed; Publish and
-  Delete figure remain. The window is global via `DASHBOARD_DEFAULT_WINDOW_DAYS`.
+  (X-data `ts`/`ts_utc`, Y-data `value` only, Aggregation method `mean` default/`min`/
+  `max`/`count`/`sum`, Color `none` or a grouping field). Y-data now selects only
+  the data column `value`; the former mean/min/max/count choices are the separate
+  Aggregation method setting. Location, Analyte, and Range controls are removed;
+  Publish and Delete figure remain. The window is global via
+  `DASHBOARD_DEFAULT_WINDOW_DAYS`.
 - [x] Grouped read API `GET /points` plus `ReadClient.grouped_points(...)`. It buckets
   across series, shares the points budget across groups, and keeps
-  `GET /series/{id}/points` for compatibility.
+  `GET /series/{id}/points` for compatibility. `GET /points` accepts whitelisted/validated
+  `y=value` and `aggregation=mean|min|max|count|sum`, computes the selected aggregation
+  per bucket into the `value` field, echoes `y` and `aggregation`, and retains `ts`,
+  `ts_utc`, `group`, and the existing compatibility fields. `ReadClient.grouped_points(...)`
+  forwards `y` and `aggregation`.
 - [x] Bokeh time-series charts for every figure in the selected scene, built from grouped
   rows with the mapped x/y fields and axis labels. A color mapping draws one line per
   group with a legend when multiple groups exist. Loading and inline error states stay.
@@ -257,8 +270,9 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
   Content Security Policy for Bokeh/Panel, and self-hosted Panel resources.
 - [x] Tests for scene/figure operations and the Panel mount; scene-shell and grid
   (layout lock and canvas painting) callbacks remain covered.
-- [x] Tests for state v3 and the v2 archive, settings-drawer callbacks, the grouped
-  read-client call, and the chart builder with mappings and color groups.
+- [x] Tests for state v4 and the v3 (plus v1/v2) archive, settings-drawer callbacks,
+  the grouped read-client call with `y`/`aggregation`, and the chart builder with
+  mappings and color groups.
 
 **Exit criteria**
 
@@ -278,8 +292,10 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
 - [ ] No external CDN requests; the page works under the final CSP. (Asset URLs, the
   per-route CSP header, and the `unsafe-eval`/`blob:` allowances are automated; the
   in-browser load and grid interaction need the browser checklist.)
-- [x] `state.json` backup and restore tested, including the v2 archive.
-- [x] Python tests, ruff, and mypy pass for the v3 redesign.
+- [x] `state.json` backup and restore covered, including the v3 (and earlier)
+  archive.
+- [x] Python tests, ruff, and mypy checks for the v4 changes: 41 API tests and 269
+  dashboard tests pass; lint and type checks are clean.
 
 The remaining unchecked items are the manual browser checks in
 [dashboard.md](dashboard.md#8-verification).

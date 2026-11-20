@@ -1,4 +1,4 @@
-"""Shared scene and figure operations over the version 2 state document.
+"""Shared scene and figure operations over the current state document.
 
 The domain layer is plain Python so it can be tested without Panel. Every
 function mutates the state dictionary in place; persistence is the caller's job

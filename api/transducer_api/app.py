@@ -45,6 +45,16 @@ GROUP_BY_COLUMNS = {
     "data_kind": "data_kind",
     "channel": "channel_no",
 }
+# Y-data maps to curated-view columns; aggregation names map to SQL functions.
+# Both are whitelisted so neither setting can inject raw SQL.
+Y_COLUMNS = {"value": "value"}
+AGGREGATE_FUNCTIONS = {
+    "mean": "avg",
+    "min": "min",
+    "max": "max",
+    "count": "count",
+    "sum": "sum",
+}
 
 
 def _jsonable(value: Any) -> Any:
@@ -589,6 +599,8 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
         points: int = Query(2000),
         tz: str = "local",
         group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
         series_id: int | None = None,
         serial: str | None = None,
         channel: int | None = None,
@@ -607,6 +619,14 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             allowed = ", ".join(GROUP_BY_COLUMNS)
             raise HTTPException(
                 status_code=400, detail=f"group_by must be one of {allowed}"
+            )
+        if y not in Y_COLUMNS:
+            allowed = ", ".join(Y_COLUMNS)
+            raise HTTPException(status_code=400, detail=f"y must be one of {allowed}")
+        if aggregation not in AGGREGATE_FUNCTIONS:
+            allowed = ", ".join(AGGREGATE_FUNCTIONS)
+            raise HTTPException(
+                status_code=400, detail=f"aggregation must be one of {allowed}"
             )
         points = _limit(points, settings.max_rows)
         start_dt = _parse_local_bound(start, settings.site_timezone)
@@ -661,6 +681,13 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             else f"COALESCE({group_column}::text, '')"
         )
         group_dims = "" if group_column is None else ", grp"
+        value_column = Y_COLUMNS[y]
+        aggregate_function = AGGREGATE_FUNCTIONS[aggregation]
+        aggregate_expr = (
+            "count(*)"
+            if aggregate_function == "count"
+            else f"{aggregate_function}(value)"
+        )
         if tz == "utc":
             origin = start_dt.replace(
                 tzinfo=ZoneInfo(settings.site_timezone)
@@ -680,14 +707,14 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
                     {bucket_expr} AS bucket,
                     {group_expr} AS grp,
                     timezone,
-                    value
+                    {value_column} AS value
                 FROM transducer.v_reading_utc
                 WHERE {where}
             )
             SELECT
                 {ts_expr} AS ts,
                 {ts_utc_expr} AS ts_utc,
-                avg(value) AS value,
+                {aggregate_expr} AS value,
                 min(value) AS min_value,
                 max(value) AS max_value,
                 count(*) AS n,
@@ -702,6 +729,8 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
         return {
             "group_by": group_by,
             "groups": groups,
+            "y": y,
+            "aggregation": aggregation,
             "points": points,
             "bucket_seconds": width_seconds,
             "tz": tz,

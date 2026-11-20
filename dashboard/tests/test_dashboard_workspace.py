@@ -125,6 +125,8 @@ class FakeReadClient:
         points: int,
         tz: str = "local",
         group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
     ) -> list[dict]:
         self.grouped_calls.append(
             {
@@ -133,6 +135,8 @@ class FakeReadClient:
                 "points": points,
                 "tz": tz,
                 "group_by": group_by,
+                "y": y,
+                "aggregation": aggregation,
             }
         )
         return [dict(row) for row in POINTS]
@@ -1097,11 +1101,15 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
     assert option_values(shell.settings_x_data) == ["ts", "ts_utc"]
     assert shell.settings_y_data is not None
     assert shell.settings_y_data.value == "value"
-    assert option_values(shell.settings_y_data) == [
-        "value",
-        "min_value",
-        "max_value",
-        "n",
+    assert option_values(shell.settings_y_data) == ["value"]
+    assert shell.settings_aggregation is not None
+    assert shell.settings_aggregation.value == "mean"
+    assert option_values(shell.settings_aggregation) == [
+        "mean",
+        "min",
+        "max",
+        "count",
+        "sum",
     ]
     assert shell.settings_color is not None
     assert shell.settings_color.value == "identification"
@@ -1153,7 +1161,7 @@ def test_publishing_updates_the_figure_and_the_ribbon(tmp_path) -> None:
     shell.settings_x_label.value = "Local time"
     shell.settings_y_label.value = "Head (ft)"
     shell.settings_x_data.value = "ts_utc"
-    shell.settings_y_data.value = "min_value"
+    shell.settings_aggregation.value = "max"
     shell.settings_color.value = ""
     shell.settings_publish.clicks += 1
 
@@ -1161,7 +1169,12 @@ def test_publishing_updates_the_figure_and_the_ribbon(tmp_path) -> None:
     assert stored["title"] == "Well level"
     assert stored["x_label"] == "Local time"
     assert stored["y_label"] == "Head (ft)"
-    assert stored["mappings"] == {"x": "ts_utc", "y": "min_value", "color": None}
+    assert stored["mappings"] == {
+        "x": "ts_utc",
+        "y": "value",
+        "aggregation": "max",
+        "color": None,
+    }
     assert shell.figure_cards[figure["id"]].ribbon.label == "Well level"
     assert shell.has_unpublished_changes(figure["id"]) is False
     assert shell.settings_publish.label == "Published"
@@ -1248,7 +1261,14 @@ def test_publishing_a_mapping_change_writes_the_whole_mapping(
     shell.settings_publish.clicks += 1
 
     assert calls == [
-        {"mappings": {"x": "ts", "y": "value", "color": "unit"}}
+        {
+            "mappings": {
+                "x": "ts",
+                "y": "value",
+                "aggregation": "mean",
+                "color": "unit",
+            }
+        }
     ]
 
 
@@ -1288,13 +1308,13 @@ def test_changing_a_mapping_refreshes_the_chart(tmp_path) -> None:
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    shell.settings_y_data.value = "n"
+    shell.settings_aggregation.value = "sum"
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.Bokeh)
-    assert shell._drafts[figure["id"]]["mappings"]["y"] == "n"
+    assert shell._drafts[figure["id"]]["mappings"]["aggregation"] == "sum"
     stored = store.load()["scenes"][0]["figures"][0]
-    assert stored["mappings"]["y"] == "value"
+    assert stored["mappings"]["aggregation"] == "mean"
 
 
 def test_deleting_a_figure_requires_confirmation(tmp_path) -> None:
@@ -1357,6 +1377,8 @@ def test_a_chart_requests_the_configured_window_and_point_cap(
     assert last["points"] == 2000
     assert last["tz"] == "local"
     assert last["group_by"] == "identification"
+    assert last["y"] == "value"
+    assert last["aggregation"] == "mean"
     span = datetime.fromisoformat(last["end"]) - datetime.fromisoformat(
         last["start"]
     )
@@ -1370,7 +1392,7 @@ def test_a_figure_without_data_shows_an_inline_message(tmp_path, monkeypatch) ->
     assert figure is not None
 
     monkeypatch.setattr(shell.client, "grouped_points", lambda *args, **kwargs: [])
-    shell.settings_y_data.value = "n"
+    shell.settings_aggregation.value = "count"
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.HTML)
@@ -1387,7 +1409,7 @@ def test_a_failed_chart_load_does_not_break_the_scene(tmp_path, monkeypatch) -> 
         raise ReadApiError(502, "read API is unreachable")
 
     monkeypatch.setattr(shell.client, "grouped_points", fail)
-    shell.settings_y_data.value = "n"
+    shell.settings_aggregation.value = "count"
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.HTML)
@@ -1428,6 +1450,7 @@ def test_a_new_figure_renders_a_chart_with_the_default_mappings(tmp_path) -> Non
     assert figure["mappings"] == {
         "x": "ts",
         "y": "value",
+        "aggregation": "mean",
         "color": "identification",
     }
 
@@ -1482,6 +1505,7 @@ def test_selecting_a_figure_does_not_create_a_draft(tmp_path) -> None:
     # options is reset to None during that sync.
     _sync_widget_to_model(shell.settings_x_data)
     _sync_widget_to_model(shell.settings_y_data)
+    _sync_widget_to_model(shell.settings_aggregation)
     _sync_widget_to_model(shell.settings_color)
 
     assert shell.has_unpublished_changes(first["id"]) is False

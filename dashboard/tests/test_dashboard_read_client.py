@@ -144,12 +144,39 @@ def test_grouped_points_forwards_window_and_group() -> None:
         "end": "b",
         "points": "50",
         "tz": "local",
+        "y": "value",
+        "aggregation": "mean",
         "group_by": "identification",
     }
 
     seen.clear()
     client.grouped_points("t", start="a", end="b", points=50)
     assert "group_by" not in seen
+    assert seen["y"] == "value"
+    assert seen["aggregation"] == "mean"
+
+
+def test_grouped_points_forwards_y_and_aggregation() -> None:
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/points"
+        seen.update(request.url.params)
+        return httpx.Response(200, json={"data": []})
+
+    client = make_client(handler)
+
+    client.grouped_points(
+        "t",
+        start="a",
+        end="b",
+        points=50,
+        y="min_value",
+        aggregation="sum",
+    )
+
+    assert seen["y"] == "min_value"
+    assert seen["aggregation"] == "sum"
 
 
 def test_transport_failure_becomes_502() -> None:

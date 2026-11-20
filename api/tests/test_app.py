@@ -448,6 +448,8 @@ def test_grouped_points_shares_the_row_budget_across_groups() -> None:
     payload = response.json()
     assert payload["groups"] == ["LEVEL", "TEMPERATURE"]
     assert payload["group_by"] == "identification"
+    assert payload["y"] == "value"
+    assert payload["aggregation"] == "mean"
     # One day across 100 points and two groups => 50 buckets/group => 1764 s.
     assert payload["bucket_seconds"] == 1764
     assert params_log[1][0] == "1764 seconds"
@@ -496,4 +498,83 @@ def test_grouped_points_applies_optional_filters() -> None:
     assert "data_kind = %s" in statement
     assert response.json()["groups"] == []
     assert response.json()["group_by"] is None
+    assert response.json()["y"] == "value"
+    assert response.json()["aggregation"] == "mean"
+
+
+@pytest.mark.parametrize(
+    ("params", "detail_key"),
+    [
+        ({"y": "min_value"}, "y"),
+        ({"aggregation": "median"}, "aggregation"),
+    ],
+)
+def test_grouped_points_rejects_unknown_y_and_aggregation(
+    params: dict[str, str], detail_key: str
+) -> None:
+    client = TestClient(create_app(make_settings()))
+
+    response = client.get(
+        "/points",
+        params={
+            "start": "2026-01-01T00:00:00",
+            "end": "2026-01-02T00:00:00",
+            **params,
+        },
+        headers={"Authorization": "Bearer token"},
+    )
+
+    assert response.status_code == 400
+    assert detail_key in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("aggregation", "expression"),
+    [
+        ("mean", "avg(value)"),
+        ("min", "min(value)"),
+        ("max", "max(value)"),
+        ("count", "count(*)"),
+        ("sum", "sum(value)"),
+    ],
+)
+def test_grouped_points_uses_the_selected_aggregation(
+    aggregation: str, expression: str
+) -> None:
+    captured: dict[str, object] = {}
+
+    class CapturingCursor(FakeCursor):
+        def execute(self, statement, params=None):
+            captured["statement"] = statement
+
+    class CapturingConnection(FakeConnection):
+        def cursor(self, row_factory=None):
+            return CapturingCursor()
+
+    class CapturingDatabase:
+        def connect(self):
+            return CapturingConnection()
+
+    settings = ReadSettings(
+        database=CapturingDatabase(), tokens={"test": "token"}
+    )
+    client = TestClient(create_app(settings))
+
+    response = client.get(
+        "/points",
+        params={
+            "start": "2026-01-01T00:00:00",
+            "end": "2026-01-02T00:00:00",
+            "points": 100,
+            "y": "value",
+            "aggregation": aggregation,
+        },
+        headers={"Authorization": "Bearer token"},
+    )
+
+    assert response.status_code == 200
+    assert f"{expression} AS value" in str(captured["statement"])
+    payload = response.json()
+    assert payload["y"] == "value"
+    assert payload["aggregation"] == aggregation
 

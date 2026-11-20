@@ -16,7 +16,7 @@ Base URL in production: `https://<INGEST_HOSTNAME>:8443/api`.
 | GET | `/locations` | Locations and time zones |
 | GET | `/series?serial=&identification=&unit=&data_kind=` | Channel/series metadata |
 | GET | `/series/{id}` | One series with reading count and first/last timestamps |
-| GET | `/points?start=&end=&points=&tz=local\|utc&group_by=` | Bucketed points across all series, optionally grouped |
+| GET | `/points?start=&end=&points=&tz=local\|utc&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum` | Bucketed, aggregated points across all series, optionally grouped |
 | GET | `/series/{id}/points?start=&end=&points=&tz=local\|utc` | Bucketed points for one series; kept for compatibility |
 | GET | `/readings?start=&end=&serial=&channel=&identification=&unit=&location=&series_id=&data_kind=&tz=local\|utc` | Time-series data |
 | GET | `/readings/latest?serial=&channel=&data_kind=` | Most recent reading per series |
@@ -32,9 +32,13 @@ Base URL in production: `https://<INGEST_HOSTNAME>:8443/api`.
 `group_by` is one of `location`, `series`, `serial`, `identification`, `unit`,
 `data_kind`, or `channel`; omit it for ungrouped rows. Optional filters (for example
 `serial`, `identification`, `unit`, `location`, and `data_kind`) restrict rows before
-bucketing. Each row carries `ts`, `ts_utc`, `value`, `min_value`, `max_value`, `n`,
-`group`, and series metadata; `tz` selects the timestamp representation (`local` or
-`utc`). The usual `READ_MAX_WINDOW_DAYS` limit applies.
+bucketing. `y` is a data-column selector and accepts only `value` (the default);
+`aggregation` accepts `mean` (the default), `min`, `max`, `count`, or `sum`, and is
+whitelisted and validated. The endpoint computes the selected aggregation per bucket and
+returns it in the `value` field; the response also echoes `y` and `aggregation`. Each row
+still carries `ts`, `ts_utc`, `group`, and the existing `min_value`, `max_value`, and `n`
+fields for compatibility, plus series metadata. `tz` selects the timestamp representation
+(`local` or `utc`). The usual `READ_MAX_WINDOW_DAYS` limit applies.
 
 `/series/{id}/points` keeps the same bucketing for one series (with an optional
 `location_id` scope) and remains available for compatibility.

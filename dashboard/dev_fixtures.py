@@ -22,7 +22,7 @@ from transducer_dashboard.app import create_app
 from transducer_dashboard.auth import Session
 from transducer_dashboard.read_client import ReadApiError
 from transducer_dashboard.settings import DEFAULT_SITE_TIMEZONE, DashboardSettings
-from transducer_dashboard.state import StateStore
+from transducer_dashboard.state import AGGREGATIONS, StateStore
 from transducer_dashboard.workspace import DashboardShell
 
 DEV_TOKEN = "dev"
@@ -175,10 +175,17 @@ class FakeReadClient:
         points: int,
         tz: str = "local",
         group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
     ) -> list[dict[str, Any]]:
         """Deterministic stand-in for the grouped ``/points`` endpoint."""
 
         self._check(token)
+        if y != "value":
+            raise ReadApiError(400, "y must be one of value")
+        if aggregation not in AGGREGATIONS:
+            allowed = ", ".join(AGGREGATIONS)
+            raise ReadApiError(400, f"aggregation must be one of {allowed}")
         try:
             start_dt = datetime.fromisoformat(start)
             end_dt = datetime.fromisoformat(end)
@@ -199,15 +206,26 @@ class FakeReadClient:
         for label, members in grouped.items():
             for index in range(target):
                 timestamp = start_dt + step * index
-                series = members[index % len(members)]
-                series_id = series["series_id"]
-                base = 2.0 + (series_id % 7)
-                amplitude = 0.6 + (series_id % 5) * 0.2
-                value = (
-                    base
-                    + amplitude * math.sin(index / 6.0 + series_id * 0.7)
-                    + 0.15 * math.sin(index / 1.7 + series_id * 0.7)
-                )
+                samples: list[float] = []
+                for member in members:
+                    series_id = member["series_id"]
+                    base = 2.0 + (series_id % 7)
+                    amplitude = 0.6 + (series_id % 5) * 0.2
+                    samples.append(
+                        base
+                        + amplitude * math.sin(index / 6.0 + series_id * 0.7)
+                        + 0.15 * math.sin(index / 1.7 + series_id * 0.7)
+                    )
+                if aggregation == "count":
+                    value = float(len(samples))
+                elif aggregation == "min":
+                    value = min(samples)
+                elif aggregation == "max":
+                    value = max(samples)
+                elif aggregation == "sum":
+                    value = sum(samples)
+                else:
+                    value = sum(samples) / len(samples)
                 rows.append(
                     {
                         "ts": timestamp.replace(microsecond=0).isoformat(),
@@ -215,9 +233,9 @@ class FakeReadClient:
                             microsecond=0, tzinfo=UTC
                         ).isoformat(),
                         "value": round(value, 4),
-                        "min_value": round(value - 0.2, 4),
-                        "max_value": round(value + 0.2, 4),
-                        "n": index + 1,
+                        "min_value": round(min(samples), 4),
+                        "max_value": round(max(samples), 4),
+                        "n": len(samples),
                         "group": label,
                     }
                 )
@@ -292,7 +310,12 @@ def seed_state(store: StateStore, label: str = DEV_LABEL) -> None:
             title="Water level",
             x_label="Time",
             y_label="Water level (ft)",
-            mappings={"x": "ts", "y": "value", "color": "identification"},
+            mappings={
+                "x": "ts",
+                "y": "value",
+                "aggregation": "mean",
+                "color": "identification",
+            },
         )
         temperature = scenes.add_figure(data, scene["id"], 3, 0)
         scenes.update_figure(
@@ -302,7 +325,12 @@ def seed_state(store: StateStore, label: str = DEV_LABEL) -> None:
             title="Temperature",
             x_label="Time",
             y_label="Temperature (C)",
-            mappings={"x": "ts", "y": "value", "color": "identification"},
+            mappings={
+                "x": "ts",
+                "y": "value",
+                "aggregation": "mean",
+                "color": "identification",
+            },
         )
         scenes.set_ui(
             data,

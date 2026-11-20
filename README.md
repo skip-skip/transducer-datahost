@@ -90,7 +90,7 @@ dashboard signs in with a read API token and never receives a database credentia
 | `db/tests/` | Phase 1 acceptance checks | Implemented |
 | `ingest/` | `.xle` parser/loader plus the upload API, queue worker, uploader CLI, and migration runner | Implemented |
 | `api/` | Read-only FastAPI service | Implemented |
-| `dashboard/` | Dashboard service: read-token auth, JSON scene state, Panel/Bokeh figures with v3 column mappings | Implemented (browser verification pending) |
+| `dashboard/` | Dashboard service: read-token auth, JSON scene state, Panel/Bokeh figures with v4 mappings | Implemented (browser verification pending) |
 | `caddy/` | TLS reverse proxy configuration and image | Implemented |
 | `certs/` | Local TLS certificate instructions (certificates not committed) | Instructions |
 | `scripts/` | Manual upload, migration, backup, restore, and healthcheck helpers | Implemented |

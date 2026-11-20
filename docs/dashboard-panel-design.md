@@ -1,6 +1,6 @@
 # Panel dashboard design
 
-**Status:** Accepted; v3 redesign implemented locally, browser verification pending ([ADR-028](decisions.md#adr-028-use-holoviz-panel-for-the-dashboard-frontend))
+**Status:** Accepted; v4 mappings implemented locally, browser verification pending ([ADR-028](decisions.md#adr-028-use-holoviz-panel-for-the-dashboard-frontend))
 
 This document defines the replacement dashboard frontend. It supersedes the
 FastAPI + Jinja2 + HTMX + Plotly UI described in [dashboard.md](dashboard.md)
@@ -156,13 +156,13 @@ source-map fetches prompted by `//# sourceMappingURL=` comments inside the local
 served bundles, not code loads. They are expected and must not be "fixed" by adding
 the CDN to `connect-src`.
 
-## 4. State model (version 3)
+## 4. State model (version 4)
 
 State remains one JSON file on the `dashboard_state` volume.
 
 ```json
 {
-  "version": 3,
+  "version": 4,
   "scenes": [
     {
       "id": "7f3c2a...",
@@ -173,7 +173,7 @@ State remains one JSON file on the `dashboard_state` volume.
           "title": "GC-1980 water level",
           "x_label": "Time",
           "y_label": "Level (m)",
-          "mappings": {"x": "ts", "y": "value", "color": "identification"},
+          "mappings": {"x": "ts", "y": "value", "aggregation": "mean", "color": "identification"},
           "layout": { "x": 0, "y": 0, "w": 3, "h": 2 },
           "created_at": "2026-11-17T13:00:00Z",
           "updated_at": "2026-11-17T13:00:00Z"
@@ -195,15 +195,17 @@ State remains one JSON file on the `dashboard_state` volume.
 
 ### Invariants
 
-- `version` is `3`.
+- `version` is `4`.
 - `scenes` is a list. Scene IDs and figure IDs are unique non-empty strings.
 - Scene and figure names/titles are non-empty strings; `x_label` and `y_label`
   are strings.
-- `mappings` contains `x` (`ts` site-local or `ts_utc`), `y` (`value`,
-  `min_value`, `max_value`, or `n`), and `color` (`none`, `location`, `series`,
-  `serial`, `identification`, `unit`, `data_kind`, or `channel`). Defaults are
-  `ts`, `value`, and `identification`. There are no `location_id`, `series_id`,
-  or `range` fields.
+- `mappings` contains `x` (`ts` site-local or `ts_utc`), `y` (a data-column
+  selector with only `value`), `aggregation` (`mean`, `min`, `max`, `count`, or
+  `sum`), and `color` (`none`, `location`, `series`, `serial`, `identification`,
+  `unit`, `data_kind`, or `channel`). Defaults are `ts`, `value`, `mean`, and
+  `identification`, giving `{"x": "ts", "y": "value", "aggregation": "mean",
+  "color": "identification"}`. There are no `location_id`, `series_id`, or
+  `range` fields.
 - `layout` contains integer `x`, `y`, `w`, `h` with:
   - `x >= 0`, `y >= 0`
   - `w >= 1`, `h >= 1`
@@ -225,19 +227,21 @@ These are module constants for the MVP. The grid is a single static size:
 the browser; a viewport narrower than the canvas scrolls it horizontally.
 Per-scene grid configuration is a follow-up.
 
-Out-of-bounds layouts in a version 3 document are rejected; the fixed canvas is
+Out-of-bounds layouts in a version 4 document are rejected; the fixed canvas is
 not grown to fit them.
 
-### Version 2 state
+### Older state versions
 
-There is no automatic migration. On first load of a version 2 document:
+There is no automatic migration. On first load of an older document, the file is
+archived by its version and replaced with a fresh document:
 
-1. Copy `state.json` to `state.v2.json`.
-2. Write a fresh version 3 document with no scenes.
+1. Copy `state.json` to `state.v1.json`, `state.v2.json`, or `state.v3.json` for a
+   version 1, 2, or 3 document, respectively.
+2. Write a fresh version 4 document with no scenes.
 3. Leave the archived file on the volume for manual recovery.
 
 No saved figure settings are published into the shared scenes, so a container
-upgraded from v2 starts with an empty dashboard.
+upgraded from v1, v2, or v3 starts with an empty dashboard.
 
 ## 5. Domain operations
 
@@ -250,7 +254,8 @@ The domain layer is plain Python and is testable without Panel.
 - `add_figure(state, scene_id, x, y) -> figure`
   - Creates a default-size (3 x 2) figure at `(x, y)`.
   - Defaults: title `Untitled figure`, axis labels `Time` and `Value`, and
-    mappings `x = ts`, `y = value`, `color = identification`.
+    mappings `x = ts`, `y = value`, `aggregation = mean`, `color =
+    identification`.
 - `add_figure_at(state, scene_id, x, y, w, h) -> figure`
   - Creates a figure with the exact span painted on the canvas (1 x 1 or
     larger) and never falls back to another slot.
@@ -291,7 +296,8 @@ Shell (custom pn.Row / pn.Column with self-hosted CSS)
 │           │   └── Y-label
 │           ├── Mappings
 │           │   ├── X-data: ts (site-local) / ts_utc
-│           │   ├── Y-data: value / min_value / max_value / n
+│           │   ├── Y-data: value (only)
+│           │   ├── Aggregation method: mean / min / max / count / sum
 │           │   └── Color: none / location / series / serial /
 │           │       identification / unit / data_kind / channel
 │           ├── Publish (disabled and labeled "Published" when synced)
@@ -573,12 +579,18 @@ grid is discarded. The selected scene is stored in per-user UI state.
 
 - Bokeh `figure` wrapped in `pn.pane.Bokeh` with `sizing_mode="stretch_both"`.
 - Data comes from `ReadClient.grouped_points(...)`, which calls `GET /points`
-  with the figure's `mappings.color` as `group_by`, the global window from
+  with the figure's `mappings.color` as `group_by` and forwards `mappings.y`
+  (`value`) and `mappings.aggregation` (default `mean`), the global window from
   `DASHBOARD_DEFAULT_WINDOW_DAYS`, the site time zone, and
   `DASHBOARD_MAX_POINTS`. The points budget is shared across groups.
-- `mappings.x` and `mappings.y` choose the row fields used for the x and y
-  values; `x_label` and `y_label` are applied to the axes. A hover tooltip shows
-  the mapped x and y values.
+- `GET /points` whitelists `y=value` and validates `aggregation` against `mean`,
+  `min`, `max`, `count`, and `sum`; it computes the selected aggregation per
+  bucket into the `value` field and echoes `y` and `aggregation`, while keeping
+  `ts`, `ts_utc`, `group`, and the existing compatibility fields.
+- `mappings.x` chooses the row field used for the x value; `mappings.y` is `value`
+  and `mappings.aggregation` selects the reducer behind the plotted `value`.
+  `x_label` and `y_label` are applied to the axes. A hover tooltip shows the
+  mapped x and y values.
 - Color grouping draws one colored `line` glyph per distinct `group` value:
   group values `a`/`b`/`c` create three lines. The legend is shown when there is
   more than one group; `color = none` draws a single ungrouped line.
@@ -617,7 +629,8 @@ grid is discarded. The selected scene is stored in per-user UI state.
 
 Automated:
 
-- State v3 validation, round-trip, backup/restore, and the v2 archive behavior.
+- State v4 validation, round-trip, backup/restore, and the v3 (plus v1/v2)
+  archive behavior.
 - Scene and figure domain operations, layout bounds, minimum size, and UI
   selection cleanup.
 - FastAPI auth, health, security headers, Panel mount, and `root_path`.
@@ -659,8 +672,8 @@ asset.
 2. **Mount Panel:** upgrade to Panel >= 1.5, mount a placeholder app in FastAPI,
    remove Jinja/HTMX/vendor assets, verify `root_path`, cookie access, CSP, and
    local resources.
-3. **State v3 and domain:** schema, validation, v2 archive, scene/figure CRUD,
-   layout, tests.
+3. **State v4 and domain:** schema, validation, v3 (plus v1/v2) archive,
+   scene/figure CRUD, layout, tests.
 4. **Scene shell:** left ribbon rail with full-height vertical scenes and settings
    tabs whose bodies open to the right and push the next drawer, scene
    create/delete.
@@ -683,7 +696,8 @@ Acceptance criteria:
 - A figure cannot be published with a blank title or an unsupported mapping.
 - The dashboard container still has no database credentials.
 - No database schema, role, or read-API write route is added.
-- `state.json` v3 loads and validates; a v2 file is archived, not published.
+- `state.json` v4 loads and validates; a v3 (or v1/v2) file is archived, not
+  published.
 - The old Jinja/HTMX/Plotly assets and dependencies are removed.
 - Python tests, ruff, and mypy pass.
 

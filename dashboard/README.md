@@ -9,14 +9,14 @@ Production URL: `https://<INGEST_HOSTNAME>:8443/dashboard/`.
 
 ## State
 
-Layout state is a single version 3 JSON file on the Compose volume `dashboard_state`,
+Layout state is a single version 4 JSON file on the Compose volume `dashboard_state`,
 mounted at `/var/lib/transducer-dashboard/state.json`. It contains:
 
 - `scenes`: shared scenes visible to every read key. Each scene has a name and a
   list of figures.
 - Each figure stores `id`, `title`, `x_label`, `y_label`, `mappings` (`x`, `y`,
-  `color`), and a grid layout (`x`, `y`, `w`, `h`), with `created_at` and
-  `updated_at`. There are no per-figure location, analyte, or range fields.
+  `aggregation`, `color`), and a grid layout (`x`, `y`, `w`, `h`), with `created_at`
+  and `updated_at`. There are no per-figure location, analyte, or range fields.
 - `ui[<token label>]`: the selected scene, selected figure, and scenes drawer
   collapse state for each user. The settings drawer collapse state and
   unpublished figure drafts are per session and are not stored.
@@ -47,11 +47,13 @@ at once, and both span the full height below the header.
 
 The settings drawer has two sections. **Figure settings** holds Title, X-label, and
 Y-label. **Mappings** holds X-data (`ts` site-local or `ts_utc`, default `ts`),
-Y-data (`value`, `min_value`, `max_value`, or `n`, default `value`), and Color
-(`none`, `location`, `series`, `serial`, `identification`, `unit`, `data_kind`, or
-`channel`, default `identification`). Location, Analyte, and Range controls are gone;
-the window is global (`DASHBOARD_DEFAULT_WINDOW_DAYS`). Publish and Delete figure
-remain.
+Y-data (Value only, default `value`), Aggregation method (`mean` default, `min`,
+`max`, `count`, or `sum`), and Color (`none`, `location`, `series`, `serial`,
+`identification`, `unit`, `data_kind`, or `channel`, default `identification`).
+Y-data now selects only the data column `value`, while Aggregation method is the
+separate reducer (the former mean/min/max/count Y-data choices). Location, Analyte,
+and Range controls are gone; the window is global (`DASHBOARD_DEFAULT_WINDOW_DAYS`).
+Publish and Delete figure remain.
 
 Edits apply to a session-local draft first: the form and that figure's chart preview
 the change, and the figure card gets a yellow border (orange while selected) to show
@@ -69,21 +71,24 @@ then confirm).
 
 Every figure in the selected scene loads a Bokeh time-series chart. Charts use
 `ReadClient.grouped_points(...)`, which calls `GET /points` with the color mapping as
-`group_by`; the returned rows supply the mapped x and y fields. Color grouping draws
-one colored line per distinct group value (values `a`/`b`/`c` produce three lines) and
-shows a legend when there is more than one group. X- and Y-labels are applied to the
-axes. Charts start from a loading placeholder; an empty window says no data is
-available, and a read-API failure shows an inline error without breaking the rest of
-the scene. The global window uses `SITE_TIMEZONE`, and each request is capped at
-`DASHBOARD_MAX_POINTS`.
+`group_by` and forwards the mapped `y` (always `value`) and `aggregation` (default
+`mean`); the endpoint returns the selected aggregation per bucket in the `value` field
+and echoes `y` and `aggregation`, alongside `ts`, `ts_utc`, `group`, and the existing
+compatibility fields. Color grouping draws one colored line per distinct group value
+(values `a`/`b`/`c` produce three lines) and shows a legend when there is more than one
+group. X- and Y-labels are applied to the axes. Charts start from a loading placeholder;
+an empty window says no data is available, and a read-API failure shows an inline error
+without breaking the rest of the scene. The global window uses `SITE_TIMEZONE`, and each
+request is capped at `DASHBOARD_MAX_POINTS`.
 
 Writes take a process-wide lock plus a file lock, fsync a temporary file, copy
 the previous version to `state.json.bak`, and atomically replace `state.json`.
 The container runs one uvicorn worker.
 
-A version 2 state file is archived to `state.v2.json` and replaced with a fresh
-empty version 3 document on first load. It is never published into the shared
-scenes.
+A version 3 state file is archived to `state.v3.json` and replaced with a fresh
+empty version 4 document on first load. Version 1 and version 2 files continue to be
+archived as `state.v1.json` and `state.v2.json`, respectively. Archived files are never
+published into the shared scenes.
 
 The old `GET /series/{id}/points` endpoint is still available for compatibility,
 but the dashboard charts use the grouped `GET /points` endpoint.
@@ -112,8 +117,8 @@ docker compose exec dashboard cat /var/lib/transducer-dashboard/state.json \
 
 Restore by stopping the dashboard, replacing `state.json`, keeping ownership for
 the container user (uid 10001), and starting it again. `state.json.bak` holds the
-previous version. `state.v2.json` holds the archived version 2 document after a
-schema upgrade.
+previous version. `state.v3.json` holds the archived version 3 document after a schema
+upgrade; `state.v1.json` and `state.v2.json` hold older archives.
 
 ## Development
 

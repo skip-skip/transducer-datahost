@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 
 from transducer_dashboard.state import (
+    AGGREGATIONS,
     GRID_COLUMNS,
     GRID_ROWS,
     MIN_FIGURE_HEIGHT,
@@ -21,7 +22,12 @@ def make_figure(figure_id: str = "f1", **overrides: Any) -> dict[str, Any]:
         "title": "Figure",
         "x_label": "Time",
         "y_label": "Value",
-        "mappings": {"x": "ts", "y": "value", "color": "identification"},
+        "mappings": {
+            "x": "ts",
+            "y": "value",
+            "aggregation": "mean",
+            "color": "identification",
+        },
         "layout": {"x": 0, "y": 0, "w": MIN_FIGURE_WIDTH, "h": MIN_FIGURE_HEIGHT},
         "created_at": "2026-01-01T00:00:00Z",
         "updated_at": "2026-01-01T00:00:00Z",
@@ -49,21 +55,21 @@ def make_scene(
 def make_document(
     *scenes: dict[str, Any], ui: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    return {"version": 3, "scenes": list(scenes), "ui": ui or {}}
+    return {"version": 4, "scenes": list(scenes), "ui": ui or {}}
 
 
 def write_document(tmp_path, document: dict[str, Any]) -> None:
     (tmp_path / "state.json").write_text(json.dumps(document), encoding="utf-8")
 
 
-def test_ensure_creates_default_v3_state(tmp_path) -> None:
+def test_ensure_creates_default_v4_state(tmp_path) -> None:
     store = StateStore(tmp_path)
 
     store.ensure()
 
     assert (tmp_path / "state.json").exists()
     assert store.load() == default_state()
-    assert default_state()["version"] == 3
+    assert default_state()["version"] == 4
 
 
 def test_roundtrip_and_backup(tmp_path) -> None:
@@ -132,31 +138,35 @@ def test_rejects_duplicate_scene_and_figure_ids(tmp_path) -> None:
 def test_accepts_all_supported_mappings(tmp_path) -> None:
     store = StateStore(tmp_path)
     store.ensure()
-    write_document(
-        tmp_path,
-        make_document(
-            make_scene(
-                figures=[
-                    make_figure("f1"),
-                    make_figure(
-                        "f2",
-                        x_label="UTC",
-                        y_label="Count",
-                        mappings={"x": "ts_utc", "y": "n", "color": None},
-                    ),
-                ]
-            )
-        ),
+    figures = [make_figure("f1")]
+    figures.extend(
+        make_figure(
+            f"f{index}",
+            x_label="UTC",
+            y_label="Count",
+            mappings={
+                "x": "ts_utc",
+                "y": "value",
+                "aggregation": aggregation,
+                "color": None,
+            },
+        )
+        for index, aggregation in enumerate(AGGREGATIONS, start=2)
     )
+    write_document(tmp_path, make_document(make_scene(figures=figures)))
 
     state = store.load()
 
-    assert state["scenes"][0]["figures"][0]["mappings"]["color"] == "identification"
-    assert state["scenes"][0]["figures"][1]["mappings"] == {
-        "x": "ts_utc",
-        "y": "n",
-        "color": None,
+    assert state["scenes"][0]["figures"][0]["mappings"] == {
+        "x": "ts",
+        "y": "value",
+        "aggregation": "mean",
+        "color": "identification",
     }
+    assert [
+        figure["mappings"]["aggregation"]
+        for figure in state["scenes"][0]["figures"][1:]
+    ] == list(AGGREGATIONS)
 
 
 def test_a_single_cell_is_a_valid_figure_size(tmp_path) -> None:
@@ -181,9 +191,45 @@ def test_a_single_cell_is_a_valid_figure_size(tmp_path) -> None:
     ("overrides", "match"),
     [
         ({"x_label": ""}, "non-empty string"),
-        ({"mappings": {"x": "bad", "y": "value", "color": None}}, r"x must be one of"),
-        ({"mappings": {"x": "ts", "y": "bad", "color": None}}, r"y must be one of"),
-        ({"mappings": {"x": "ts", "y": "value", "color": "bad"}}, r"color must be one of"),
+        (
+            {"mappings": {"x": "bad", "y": "value", "aggregation": "mean", "color": None}},
+            r"x must be one of",
+        ),
+        (
+            {"mappings": {"x": "ts", "y": "bad", "aggregation": "mean", "color": None}},
+            r"y must be one of",
+        ),
+        (
+            {"mappings": {"x": "ts", "y": "value", "aggregation": "bad", "color": None}},
+            r"aggregation must be one of",
+        ),
+        (
+            {"mappings": {"x": "ts", "y": "value", "color": None}},
+            "missing keys",
+        ),
+        (
+            {
+                "mappings": {
+                    "x": "ts",
+                    "y": "value",
+                    "aggregation": "mean",
+                    "color": "bad",
+                }
+            },
+            r"color must be one of",
+        ),
+        (
+            {
+                "mappings": {
+                    "x": "ts",
+                    "y": "value",
+                    "aggregation": "mean",
+                    "color": None,
+                    "extra": 1,
+                }
+            },
+            "unknown keys",
+        ),
         ({"layout": {"x": 0, "y": 0, "w": 0, "h": 2}}, "at least 1"),
         ({"layout": {"x": 0, "y": 0, "w": 3, "h": 0}}, "at least 1"),
         ({"layout": {"x": 10, "y": 0, "w": 3, "h": 2}}, "fit within"),
@@ -319,7 +365,43 @@ def test_ensure_archives_a_version_2_document(tmp_path) -> None:
     assert store.load() == default_state()
 
 
-def test_ensure_rejects_an_invalid_v3_document(tmp_path) -> None:
+def test_version_3_document_is_archived_not_published(tmp_path) -> None:
+    legacy = make_document(
+        make_scene(
+            figures=[
+                make_figure(
+                    "f1",
+                    mappings={"x": "ts", "y": "value", "color": "identification"},
+                )
+            ]
+        )
+    )
+    legacy["version"] = 3
+    write_document(tmp_path, legacy)
+    store = StateStore(tmp_path)
+
+    state = store.load()
+
+    assert state == default_state()
+    archive = tmp_path / "state.v3.json"
+    assert archive.exists()
+    assert json.loads(archive.read_text(encoding="utf-8")) == legacy
+    assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) == state
+    assert json.loads((tmp_path / "state.json.bak").read_text(encoding="utf-8")) == legacy
+
+
+def test_ensure_archives_a_version_3_document(tmp_path) -> None:
+    legacy = {"version": 3, "scenes": [], "ui": {}}
+    write_document(tmp_path, legacy)
+    store = StateStore(tmp_path)
+
+    store.ensure()
+
+    assert (tmp_path / "state.v3.json").exists()
+    assert store.load() == default_state()
+
+
+def test_ensure_rejects_an_invalid_v4_document(tmp_path) -> None:
     write_document(tmp_path, make_document(make_scene(name="")))
     store = StateStore(tmp_path)
 
