@@ -58,6 +58,35 @@ def test_fake_grouped_points_include_expected_columns() -> None:
     assert all(row["ts_utc"].endswith("+00:00") for row in rows)
 
 
+@pytest.mark.parametrize(
+    ("group_by", "expected"),
+    [
+        ("source_type", {"logger", "lab"}),
+        ("parameter", {"water_level", "temperature"}),
+        ("fraction_type", {"total", "dissolved"}),
+        ("detection_flag", {"detected", "nondetect"}),
+        ("quality_flag", {"good", "review"}),
+        ("method", {"pressure_transducer", "thermistor", "grab_sample"}),
+    ],
+)
+def test_fake_grouped_points_supports_the_result_color_columns(
+    group_by: str, expected: set[str]
+) -> None:
+    client = FakeReadClient()
+    end = datetime(2026, 11, 18, 12, 0)
+    start = end - timedelta(days=7)
+
+    rows = client.grouped_points(
+        "dev",
+        start=start.isoformat(),
+        end=end.isoformat(),
+        points=12,
+        group_by=group_by,
+    )
+
+    assert {row["group"] for row in rows} == expected
+
+
 def test_fake_grouped_points_applies_the_selected_aggregation() -> None:
     client = FakeReadClient()
     end = datetime(2026, 11, 18, 12, 0)

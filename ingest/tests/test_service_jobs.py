@@ -37,6 +37,7 @@ def test_job_lifecycle() -> None:
             )
             assert created is True
             assert job["status"] == "queued"
+            assert job["source_type"] == "instrument_continuous"
 
             duplicate, created_again = jobs.enqueue_job(
                 conn,

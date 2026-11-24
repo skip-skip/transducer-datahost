@@ -2,7 +2,8 @@
 
 The worker claims one ``ingest.job`` at a time, loads the spooled file with the
 existing parser/validator/loader, and records the outcome. Parse/validation
-errors are terminal and still write an ``import_file`` audit row. Transient
+errors are terminal and still write a source-file audit row where available.
+Transient
 database errors are recorded only in ``ingest.job`` so a retry is possible.
 """
 
@@ -16,6 +17,9 @@ import time
 from typing import Any
 
 from ..load import load_one
+from ..observation import ObservationLoadError
+from ..observation_field import load_field_one
+from ..observation_lab import load_lab_one
 from ..validate import Status
 from . import jobs
 from .log import configure as configure_logging
@@ -96,19 +100,41 @@ class Worker:
     def process(self, job: dict[str, Any]) -> None:
         job_id = int(job["job_id"])
         sha256 = str(job["sha256"])
-        path = self.spool.path("queued", sha256)
+        path = self.spool.find_path("queued", sha256)
 
-        if not path.exists():
+        if path is None:
             self._handle_missing_file(job_id, sha256)
             return
 
+        source_type = str(job.get("source_type") or "instrument_continuous")
         try:
             with self.settings.database.connect() as conn:
-                result = load_one(
-                    conn,
-                    path,
-                    site_timezone=self.settings.site_timezone,
-                )
+                if source_type == "lab_order":
+                    result = load_lab_one(
+                        conn,
+                        path,
+                        site_timezone=self.settings.site_timezone,
+                        filename=str(job.get("filename") or path.name),
+                    )
+                elif source_type in {
+                    "direct_observation",
+                    "instrument_discrete",
+                    "automated_sampler",
+                }:
+                    result = load_field_one(
+                        conn,
+                        path,
+                        site_timezone=self.settings.site_timezone,
+                        source_type=source_type,
+                        filename=str(job.get("filename") or path.name),
+                    )
+                else:
+                    result = load_one(
+                        conn,
+                        path,
+                        site_timezone=self.settings.site_timezone,
+                        source_type=source_type,
+                    )
 
             destination = (
                 "failed" if result.status is Status.ERROR else "processed"
@@ -146,6 +172,22 @@ class Worker:
                     "status": result.status.value,
                 },
             )
+        except ObservationLoadError as exc:
+            # Deterministically bad source data will fail the same way on every
+            # retry. Keep the file for review but do not burn worker attempts.
+            self.spool.move(sha256, "queued", "failed")
+            with self.settings.database.connect() as conn:
+                jobs.fail_job(conn, job_id, error=str(exc)[:4000], retry=False)
+                conn.commit()
+            logger.error(
+                "job failed on invalid source data",
+                extra={
+                    "worker_id": self.worker_id,
+                    "job_id": job_id,
+                    "sha256": sha256,
+                    "status": "failed",
+                },
+            )
         except Exception as exc:  # noqa: BLE001 - classified and retried below
             attempt_count = int(job.get("attempt_count") or 1)
             retry = attempt_count < self.settings.worker_max_attempts
@@ -180,11 +222,11 @@ class Worker:
             )
 
     def _handle_missing_file(self, job_id: int, sha256: str) -> None:
-        processed = self.spool.path("processed", sha256)
-        failed = self.spool.path("failed", sha256)
+        processed = self.spool.find_path("processed", sha256)
+        failed = self.spool.find_path("failed", sha256)
 
         with self.settings.database.connect() as conn:
-            if processed.exists():
+            if processed is not None:
                 jobs.finish_job(
                     conn,
                     job_id,
@@ -198,7 +240,7 @@ class Worker:
                     job_id,
                     error=(
                         "file already present in failed spool"
-                        if failed.exists()
+                        if failed is not None
                         else "file missing from queued spool"
                     ),
                     retry=False,
@@ -225,7 +267,7 @@ class Worker:
                 sha256 = str(row["sha256"])
                 if sha256 in queued:
                     continue
-                if self.spool.path("processed", sha256).exists():
+                if self.spool.find_path("processed", sha256) is not None:
                     jobs.finish_job(
                         conn,
                         int(row["job_id"]),
@@ -242,7 +284,9 @@ class Worker:
                     )
 
             for sha256 in queued - tracked_shas:
-                path = self.spool.path("queued", sha256)
+                path = self.spool.find_path("queued", sha256)
+                if path is None:
+                    continue
                 try:
                     size = path.stat().st_size
                 except OSError:
@@ -254,6 +298,11 @@ class Worker:
                     byte_size=size,
                     source_client="recovered",
                     source_ip=None,
+                    source_type=(
+                        "instrument_continuous"
+                        if path.suffix.lower() == ".xle"
+                        else "direct_observation"
+                    ),
                 )
                 if not created and job.get("status") == "done":
                     self.spool.move(sha256, "queued", "processed")

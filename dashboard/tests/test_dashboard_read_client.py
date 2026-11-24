@@ -179,6 +179,69 @@ def test_grouped_points_forwards_y_and_aggregation() -> None:
     assert seen["aggregation"] == "sum"
 
 
+def test_result_points_forwards_window_filters_and_nondetects() -> None:
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/results/points"
+        seen.update(request.url.params)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "ts": "2026-11-10T00:00:00",
+                        "ts_utc": "2026-11-10T05:00:00+00:00",
+                        "value": 1.0,
+                        "group": "logger",
+                    }
+                ]
+            },
+        )
+
+    client = make_client(handler)
+
+    rows = client.result_points(
+        "t",
+        start="a",
+        end="b",
+        points=50,
+        tz="utc",
+        group_by="source_type",
+        y="value",
+        aggregation="max",
+        include_nondetects=True,
+        location_id=3,
+        parameter="water_level",
+        source_type="logger",
+        channel=1,
+        quality_flag="good",
+    )
+
+    assert rows[0]["group"] == "logger"
+    assert dict(seen) == {
+        "start": "a",
+        "end": "b",
+        "points": "50",
+        "tz": "utc",
+        "y": "value",
+        "aggregation": "max",
+        "include_nondetects": "true",
+        "group_by": "source_type",
+        "location_id": "3",
+        "parameter": "water_level",
+        "source_type": "logger",
+        "channel": "1",
+        "quality_flag": "good",
+    }
+
+    seen.clear()
+    client.result_points("t", start="a", end="b", points=50)
+    assert "group_by" not in seen
+    assert seen["include_nondetects"] == "false"
+    assert seen["aggregation"] == "mean"
+
+
 def test_transport_failure_becomes_502() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("down", request=request)

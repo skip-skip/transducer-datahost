@@ -45,6 +45,19 @@ GROUP_BY_COLUMNS = {
     "data_kind": "data_kind",
     "channel": "channel_no",
 }
+# Curated observation-view columns offered as result-chart Color mappings.
+RESULT_GROUP_BY_COLUMNS = {
+    "location": "location",
+    "parameter": "parameter_code",
+    "unit": "unit",
+    "source_type": "source_type",
+    "method": "method_code",
+    "fraction_type": "fraction_type",
+    "detection_flag": "detection_flag",
+    "quality_flag": "quality_flag",
+    "serial": "serial_number",
+    "channel": "channel_no",
+}
 # Y-data maps to curated-view columns; aggregation names map to SQL functions.
 # Both are whitelisted so neither setting can inject raw SQL.
 Y_COLUMNS = {"value": "value"}
@@ -709,6 +722,178 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
                     timezone,
                     {value_column} AS value
                 FROM transducer.v_reading_utc
+                WHERE {where}
+            )
+            SELECT
+                {ts_expr} AS ts,
+                {ts_utc_expr} AS ts_utc,
+                {aggregate_expr} AS value,
+                min(value) AS min_value,
+                max(value) AS max_value,
+                count(*) AS n,
+                grp AS "group"
+            FROM bucketed
+            GROUP BY bucket{group_dims}
+            ORDER BY bucket{group_dims}
+        """
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(sql, params)
+            rows = list(cur.fetchall())
+        return {
+            "group_by": group_by,
+            "groups": groups,
+            "y": y,
+            "aggregation": aggregation,
+            "points": points,
+            "bucket_seconds": width_seconds,
+            "tz": tz,
+            "data": _rows(rows),
+        }
+
+    @router.get("/results/points")
+    def result_points(
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
+        include_nondetects: bool = False,
+        location_id: int | None = None,
+        location: str | None = None,
+        parameter: str | None = None,
+        source_type: str | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        fraction_type: str | None = None,
+        detection_flag: str | None = None,
+        method: str | None = None,
+        quality_flag: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> dict[str, Any]:
+        """Bucket observation results, optionally split by one category."""
+
+        if tz not in TZ_CHOICES:
+            raise HTTPException(status_code=400, detail="tz must be local or utc")
+        if group_by is not None and group_by not in RESULT_GROUP_BY_COLUMNS:
+            allowed = ", ".join(RESULT_GROUP_BY_COLUMNS)
+            raise HTTPException(
+                status_code=400, detail=f"group_by must be one of {allowed}"
+            )
+        if y not in Y_COLUMNS:
+            allowed = ", ".join(Y_COLUMNS)
+            raise HTTPException(status_code=400, detail=f"y must be one of {allowed}")
+        if aggregation not in AGGREGATE_FUNCTIONS:
+            allowed = ", ".join(AGGREGATE_FUNCTIONS)
+            raise HTTPException(
+                status_code=400, detail=f"aggregation must be one of {allowed}"
+            )
+        points = _limit(points, settings.max_rows)
+        start_dt = _parse_local_bound(start, settings.site_timezone)
+        end_dt = _parse_local_bound(end, settings.site_timezone)
+        _window(start_dt, end_dt, settings.max_window_days)
+
+        # The observation view stores instants in observed_at and naive
+        # site-local times alongside them. The site timezone is bound like
+        # every other value; only whitelisted identifiers become SQL text.
+        site_timezone = settings.site_timezone
+        value_clause = (
+            "((value_kind = 'numeric' AND value_num IS NOT NULL) OR "
+            "(value_kind = 'nondetect' AND plot_value IS NOT NULL))"
+            if include_nondetects
+            else "(value_kind = 'numeric' AND value_num IS NOT NULL)"
+        )
+        clauses = [
+            "observed_at >= (%s AT TIME ZONE %s)",
+            "observed_at <= (%s AT TIME ZONE %s)",
+            value_clause,
+        ]
+        filter_params: list[Any] = [
+            start_dt,
+            site_timezone,
+            end_dt,
+            site_timezone,
+        ]
+        for column, value in (
+            ("location_id", location_id),
+            ("location", location),
+            ("parameter_code", parameter),
+            ("source_type", source_type),
+            ("serial_number", serial),
+            ("channel_no", channel),
+            ("fraction_type", fraction_type),
+            ("detection_flag", detection_flag),
+            ("method_code", method),
+            ("quality_flag", quality_flag),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = %s")
+                filter_params.append(value)
+        where = " AND ".join(clauses)
+
+        group_column = RESULT_GROUP_BY_COLUMNS.get(group_by) if group_by else None
+        with conn.cursor(row_factory=dict_row) as cur:
+            groups: list[str] = []
+            if group_column:
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT COALESCE({group_column}::text, '') AS grp
+                    FROM observation.v_result
+                    WHERE {where}
+                    ORDER BY grp
+                    """,
+                    tuple(filter_params),
+                )
+                groups = [str(row["grp"]) for row in cur.fetchall()]
+
+        # Share the global row budget across categories so a Color mapping with
+        # many distinct values cannot multiply the response size without bound.
+        target = max(1, points // max(1, len(groups)))
+        span_seconds = (end_dt - start_dt).total_seconds()
+        if target == 1:
+            width_seconds = max(1, math.ceil(span_seconds))
+        else:
+            width_seconds = max(1, math.ceil(span_seconds / (target - 1)))
+        width = f"{width_seconds} seconds"
+
+        group_expr = (
+            "''::text"
+            if group_column is None
+            else f"COALESCE({group_column}::text, '')"
+        )
+        group_dims = "" if group_column is None else ", grp"
+        value_column = "plot_value" if include_nondetects else "value_num"
+        aggregate_function = AGGREGATE_FUNCTIONS[aggregation]
+        aggregate_expr = (
+            "count(*)"
+            if aggregate_function == "count"
+            else f"{aggregate_function}(value)"
+        )
+        if tz == "utc":
+            origin = start_dt.replace(
+                tzinfo=ZoneInfo(site_timezone)
+            ).astimezone(UTC)
+            # Placeholders are numbered by their order in the final SQL text:
+            # the SELECT timezone conversion appears before the CTE bucket.
+            params: tuple[Any, ...] = (site_timezone, width, origin, *filter_params)
+            bucket_expr = "date_bin(%s::interval, observed_at, %s::timestamptz)"
+            ts_expr = "bucket AT TIME ZONE %s"
+            ts_utc_expr = "bucket"
+        else:
+            params = (site_timezone, width, site_timezone, start_dt, *filter_params)
+            bucket_expr = (
+                "date_bin(%s::interval, observed_at AT TIME ZONE %s, %s::timestamp)"
+            )
+            ts_expr = "bucket"
+            ts_utc_expr = "bucket AT TIME ZONE %s"
+        sql = f"""
+            WITH bucketed AS (
+                SELECT
+                    {bucket_expr} AS bucket,
+                    {group_expr} AS grp,
+                    {value_column} AS value
+                FROM observation.v_result
                 WHERE {where}
             )
             SELECT

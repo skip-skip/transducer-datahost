@@ -1,8 +1,9 @@
 # Data Model
 
-> **Status:** Sections 1–10 describe the **current, implemented** `transducer` model,
-> the `ingest` queue, and the v4 dashboard state. Section 11 describes a **planned**
-> unified `observation` results schema (Phase 10); none of it is implemented. See
+> **Status:** Sections 1–10 describe the implemented `transducer` model, the `ingest`
+> queue, and the v4 dashboard state. Section 11 describes the Phase 10 `observation`
+> results schema, which is **implemented locally (uncommitted)** but not yet verified
+> on the VM or cut over from the legacy tables. See
 > [ADR-029](decisions.md#adr-029-unified-observation-results-schema-with-typed-provenance).
 
 ## 1. Entity relationships
@@ -133,9 +134,10 @@ Durable queue for uploaded files. The upload API inserts a row; the worker claim
 | `byte_size` | `bigint` | Bytes written to the spool |
 | `source_client` | `text` | Bearer-token label (or `recovered`) |
 | `source_ip` | `inet` | Client address, when available |
+| `source_type` | `text` | One of five observation source codes; defaults to `instrument_continuous` |
 | `status` | `text` | `queued`, `processing`, `done`, `failed` |
-| `import_status` | `text` | Final `import_file.status`, when done |
-| `file_id` | `bigint` FK → `import_file` | Set when the loader writes an audit row |
+| `import_status` | `text` | Final source-file status, when done |
+| `file_id` | `bigint` FK → `observation.source_file` | Set when the loader writes an audit row |
 | `attempt_count` | `integer` | Incremented on each claim |
 | `next_attempt_at` | `timestamptz` | Backoff gate for retries |
 | `locked_at` | `timestamptz` | Claim time; stale locks are requeued |
@@ -307,45 +309,45 @@ published into the shared scenes. See
 the document shape, atomic-write behavior, and backup procedure. Migrating this state
 into PostgreSQL later would not change the timeseries schema.
 
-## 11. Planned unified results schema (Phase 10)
+## 11. Unified results schema (Phase 10)
 
-> **Status: planned / pending implementation.** Everything in this section is a future
-> design target. The implemented model remains sections 1–10: `transducer.reading` with
-> `transducer.v_reading`/`v_reading_utc`, the v4 dashboard mappings, and the grouped
-> logger points API. No `observation` schema, table, view, role, or grant exists yet. See
+> **Status: implemented locally (uncommitted).** The `observation` schema, loaders,
+> ingest-queue integration, curated view, and `/results/points` endpoint exist in the
+> working tree. Sections 1–10 still describe the legacy `transducer` model used by the
+> current dashboard. VM verification, production re-ingest/cutover, and source-aware
+> dashboard charts remain pending. See
 > [ADR-029](decisions.md#adr-029-unified-observation-results-schema-with-typed-provenance)
-> and [Phase 10](roadmap.md#phase-10--unified-results-schema-planned).
+> and [Phase 10](roadmap.md#phase-10--unified-results-schema).
 
-### 11.1 Planned ERD
+### 11.1 ERD
 
 ```
-  +------------+       +---------------------+       +-------------------+
-  |  location  | 1   * | observation.result  | *   1 | parameter_unit    |
-  |------------|-------|---------------------|-------|-------------------|
-  | location_id|       | result_id (PK part) |       | parameter_id (PK) |
-  | name       |       | observed_at (PK)    |       | unit_id (PK)      |
-  +------------+       | location_id FK      |       +---------+---------+
-                       | parameter_id FK ----+                 |
-                       | unit_id FK ---------+-----------------+
-                       | value_kind          |
-                       | value_num           |
-                       | value_text          |
-                       | detection_flag_id   |
-                       | reporting_limit     |
-                       | source_id FK        |
-                       | revision fields     |
-                       | source_record_key   |
-                       | extra jsonb         |
-                       +----------+----------+
-                                  | *  (one source event per result)
+  +------------+       +-----------------------+       +-------------------+
+  |  location  | 1   * | observation.result    | *   1 | parameter_unit    |
+  |------------|-------|-----------------------|-------|-------------------|
+  | location_id|       | result_id (PK part)   |       | parameter_id (PK) |
+  | name       |       | observed_at (PK/key)  |       | unit_id (PK)      |
+  +------------+       | location_id FK        |       +---------+---------+
+                       | parameter_id/unit_id  +-----------------+
+                       | typed value columns   |
+                       | detection_flag_id     |
+                       | reporting_limit       |
+                       | source_event_id FK    |
+                       | source_file_id FK     |
+                       | observation_key       |
+                       | revision fields       |
+                       | source_record_key     |
+                       | extra jsonb           |
+                       +----------+------------+
+                                  | *
                                   | 1
-                       +----------+-----------+
-                       | observation.source_event |  (supertype: result
-                       |--------------------------|   sources and sample-collection
-                       | source_event_id PK       |   sources)
+                       +----------+------------+
+                       | observation.source_event |  (supertype)
+                       |--------------------------|
+                       | source_event_id PK       |
                        | source_type_id FK        |
                        | source_key               |
-                       | source_file_id FK?       |
+                       | source_file_id FK        |
                        | event_at / recorded_at   |
                        | notes / extra            |
                        +--+-----+------+-----+
@@ -354,17 +356,17 @@ into PostgreSQL later would not change the timeseries schema.
              |                  |      |                 |
       +------+-----+   +--------+--+  +-+-------+   +-----+------+
       |source_field |  |source_instr|  |source_  |   |source_lab  |
-      |             |  |            |  |sampler  |   |            |
       +-------------+  +------------+  +---------+   +------------+
 ```
 
 ### 11.2 Table list
 
-All of these are planned tables in the `observation` schema and do not exist today:
+These tables exist in `db/init/06_observations.sql` and `db/migrations/0002_observations.sql`:
 
-| Table | Planned role |
+| Table | Role |
 |---|---|
 | `result` | Single fact table; one row per measured or observed result |
+| `source_type` | Source code directory (`direct_observation`, `instrument_continuous`, `instrument_discrete`, `automated_sampler`, `lab_order`) |
 | `source_event` | Provenance supertype for result sources and sample-collection sources |
 | `source_field` | Subtype: observer/person, optional instrument, method |
 | `source_instrument` | Subtype: channel/deployment for logger and discrete measurements |
@@ -385,37 +387,42 @@ All of these are planned tables in the `observation` schema and do not exist tod
 | `fraction_type` | Fraction (for example total or dissolved) |
 | `detection_flag` | Detection flags for nondetect results |
 | `quality_flag` | Quality flags |
+| `qualifier` | Qualifier catalog |
 | `result_qualifier` | Qualifiers attached to results |
 | `source_file` | Generic source file for all source types |
 
 ### 11.3 `observation.result`
 
-Planned single fact table: one row per measured or observed result. It is planned to be
-range-partitioned by `observed_at`, and its primary key includes `observed_at`.
+Single fact table: one row per measured or observed result. It is range-partitioned by
+`observed_at` (yearly partitions 2015–2030 plus `result_default`), with primary key
+`(result_id, observed_at)`.
 
-| Column | Planned notes |
+| Column | Notes |
 |---|---|
 | `result_id` | Identity key; part of the primary key |
 | `location_id` | FK → `location` |
 | `observed_at` | `timestamptz`; part of the primary key and the partition key |
 | `parameter_id` | FK → `parameter` |
-| `unit_id` | FK → `unit`; paired with `parameter_id` by a composite FK → `parameter_unit` |
-| `value_kind` | `numeric`, `text`, `categorical`, or `nondetect` |
+| `unit_id` | FK → `unit`; paired with `parameter_id` by composite FK `result_unit_allowed` → `parameter_unit` |
+| `value_kind` | `numeric`, `text`, `categorical`, or `nondetect`; CHECK `result_value_shape` |
 | `value_num` | Numeric value; only for `numeric` |
 | `value_text` | Text or category value; only for `text` / `categorical` |
 | `detection_flag_id` | FK → `detection_flag`; required for `nondetect` |
 | `reporting_limit` | `numeric`; required for `nondetect` |
-| `source_id` | FK → `source_event` |
-| method / fraction / quality metadata | Optional FK columns to `method`, `fraction_type`, and `quality_flag` |
-| revision fields | Planned revision tracking (exact column names TBD) |
+| `method_id` / `fraction_type_id` / `quality_flag_id` | Optional FK columns |
+| `source_event_id` | FK → `source_event` |
+| `source_file_id` | FK → `source_file` |
+| `observation_key` | Logical identity of the observation |
+| `replicate_no` / `revision_no` / `is_current` / `supersedes_result_id` | Revision tracking; one current row per `(observation_key, replicate_no)` |
 | `source_record_key` | Stable key from the upstream record |
 | `extra` | `jsonb` for unmapped source attributes |
+| `created_at` | Insert timestamp |
 
 ### 11.4 Value typing in PostgreSQL
 
-Value typing will be enforced by the database, not by application code. `value_kind` will
-be one of `numeric`, `text`, `categorical`, or `nondetect`, and a CHECK constraint will
-restrict the typed columns:
+Value typing is enforced by the database, not only by application code. `value_kind` is
+one of `numeric`, `text`, `categorical`, or `nondetect`, and CHECK constraint
+`result_value_shape` restricts the typed columns:
 
 - `numeric`: `value_num` only — no `value_text`, detection flag, or reporting limit.
 - `text` and `categorical`: `value_text` only — no numeric value, detection flag, or
@@ -424,43 +431,48 @@ restrict the typed columns:
 
 ### 11.5 Provenance: `source_event` and subtypes
 
-`observation.source_event` is planned as the provenance supertype. It renames the earlier
-proposed `source` table so it can represent both result sources and sample-collection
-sources. Planned columns: `source_event_id`, `source_type_id`, `source_key`, optional
-`source_file_id`, `event_at`, `recorded_at`, `notes`, and `extra`. The source type codes
-will be `direct_observation`, `instrument_continuous`, `instrument_discrete`,
-`automated_sampler`, and `lab_order`.
+`observation.source_event` is the provenance supertype. It renames the earlier proposed
+`source` table so it can represent both result sources and sample-collection sources.
+Columns: `source_event_id`, `source_type_id`, `source_key`, `location_id`, `source_file_id`,
+`event_at`, `recorded_at`, `notes`, and `extra`. The seeded source type codes are
+`direct_observation`, `instrument_continuous`, `instrument_discrete`, `automated_sampler`,
+and `lab_order`.
 
-Matching subtype tables will carry the details:
+Matching subtype tables carry the details:
 
 - `source_field` — observer/person, optional instrument, and method.
-- `source_instrument` — channel and deployment, for logger and discrete measurements.
+- `source_instrument` — instrument and channel/deployment, with `acquisition_mode`
+  `continuous` or `discrete`.
 - `source_sampler` — instrument, deployment, program, and bottle, for automated samplers.
 - `source_lab` — lab order, sample, and laboratory, with analysis and report times.
 
 ### 11.6 Enforcement rules
 
-- CHECK constraints will implement the value-typing rules in section 11.4.
-- A composite FK `(parameter_id, unit_id)` → `parameter_unit` will enforce parameter/unit
-  compatibility.
-- Deferrable constraint triggers will enforce the cross-table rules so loaders may insert a
+- CHECK constraint `result_value_shape` implements the value-typing rules in section 11.4.
+- Composite FK `result_unit_allowed` on `(parameter_id, unit_id)` → `parameter_unit`
+  enforces parameter/unit compatibility.
+- Deferrable constraint triggers enforce the cross-table rules so loaders may insert a
   source and its subtype in either order within a transaction:
-  - a source must have a matching subtype;
-  - the subtype must match the source type;
-  - a result must be consistent with its source;
-  - a lab result's location must match the lab sample's location;
-  - a lab result's `observed_at` should equal `lab_sample.collected_at`.
+  - `source_event_subtype_required`: a source must have a matching subtype;
+  - `source_field_type_matches`, `source_instrument_type_matches`,
+    `source_sampler_type_matches`, `source_lab_type_matches`: the subtype must match the
+    source type, with delete triggers keeping that invariant;
+  - `result_source_consistent`: a result must be consistent with its source;
+  - `lab_sample_collection_source_typed`: a lab sample's collection source has the right
+    subtype;
+  - `result_current_unique`: one current row per `(observation_key, replicate_no)`.
+- Non-deferred triggers `source_event_immutable` and `lab_sample_immutable` protect keys.
 
 ### 11.7 Lab sample collection lineage
 
-Lab samples will be traceable to who or what collected them via
-`lab_sample.collection_source_id` → `source_event`. Field staff will use a
-`direct_observation` source event with a `source_field` subtype; automated samplers will
-use an `automated_sampler` source event with a `source_sampler` subtype. Several samples
-can share one field-visit source event. For results from a `lab_order` source, `source_lab`
-will link the result to the lab order, sample, and laboratory and carry the analysis and
-report times; the constraint triggers will check the location and `observed_at` rules
-above.
+Lab samples are traceable to who or what collected them via
+`lab_sample.collection_source_id` → `source_event`. Field staff use a
+`direct_observation` source event with a `source_field` subtype; automated samplers use an
+`automated_sampler` source event with a `source_sampler` subtype. Several samples can share
+one field-visit source event. For results from a `lab_order` source, `source_lab` links the
+result to the lab order, sample, and laboratory and carries the analysis and report times.
+`result_source_consistent` requires a lab result's `location_id` to match the sample and
+its `observed_at` to equal `lab_sample.collected_at`.
 
 ### 11.8 Migration and cutover strategy
 
@@ -470,21 +482,29 @@ tables will become legacy. Existing logger readings will be **re-ingested** into
 migration is required. `transducer` compatibility views will be kept only during
 cutover and then dropped along with the old tables.
 
-The planned SQL files are `db/init/06_observations.sql` for fresh volumes and
-`db/migrations/0002_observations.sql` for existing volumes. They are described here but
-not created. `db/migrations/0001_ingest.sql` must not be edited because the migration
-runner tracks applied files by checksum.
+The SQL files `db/init/06_observations.sql` for fresh volumes and
+`db/migrations/0002_observations.sql` for existing volumes now exist in the working tree.
+The init copy uses `ON_ERROR_STOP` and an explicit transaction; the migration copy relies
+on the runner's transaction. Applying them on fresh and existing volumes still needs VM
+verification. `db/migrations/0001_ingest.sql` must not be edited because the migration
+runner tracks applied files by checksum. The migration clears legacy `ingest.job.file_id`
+values before repointing the FK to `observation.source_file`; it deliberately does **not**
+create placeholder `source_file` rows from `transducer.import_file`, because those rows
+would make the subsequent file re-ingest look like a duplicate and leave `observation.result`
+empty. The SHA remains the stable cross-schema link through `ingest.file_known()`.
 
 ### 11.9 Ingest queue, API, and dashboard
 
-The ingest queue will be updated so jobs reference the generic `observation.source_file`
-instead of only `transducer.import_file`, and duplicate detection will cover all source
-types. The API and dashboard will eventually read a curated `observation.v_result` view.
-Until Phase 10, the current `/points` endpoint and the v4 dashboard are unchanged.
+`ingest.job.source_type` now records one of the five source codes, `ingest.job.file_id`
+references `observation.source_file`, and `ingest.file_known()` checks `ingest.job`,
+`observation.source_file`, and `transducer.import_file`. The curated `observation.v_result`
+view and `GET /api/results/points` exist. The dashboard client has a `result_points()`
+method and extra color options, but charts still call `/points`; source-aware chart wiring
+is pending.
 
 ### 11.10 Timestamps
 
-New-schema timestamps will be `timestamptz`, superseding the old naive-local-time
-convention for new data. ADR-005 remains the historical record for the implemented
-`transducer.reading.ts` convention and the API's local/UTC conversion; it is not
-retroactively changed by this plan.
+New-schema timestamps are `timestamptz`, superseding the old naive-local-time convention
+for new data. The loader rejects ambiguous or nonexistent local times explicitly instead
+of relying on PostgreSQL's conversion rules. ADR-005 remains the historical record for
+`transducer.reading.ts` and the API's local/UTC conversion; it is not retroactively changed.

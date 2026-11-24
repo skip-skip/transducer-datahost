@@ -1,8 +1,8 @@
 # Read API
 
 Read-only FastAPI service over the `transducer_read` role. It exposes the `transducer`
-schema to internal dashboards and analysts without distributing database credentials and
-without publishing PostgreSQL.
+schema and curated `observation.v_result` data to internal dashboards and analysts without
+distributing database credentials and without publishing PostgreSQL.
 
 ## Endpoints
 
@@ -22,9 +22,10 @@ Base URL in production: `https://<INGEST_HOSTNAME>:8443/api`.
 | GET | `/readings/latest?serial=&channel=&data_kind=` | Most recent reading per series |
 | GET | `/imports?status=&serial=&location=&start=&end=` | Ingest audit trail |
 | GET | `/series/{id}/summary?start=&end=&interval=hour\|day&tz=local\|utc` | Aggregation |
+| GET | `/results/points?start=&end=&points=&tz=local\|utc&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum&include_nondetects=false&...` | Bucketed observation results from `observation.v_result` |
 
-`start` and `end` are required for `/readings`, `/points`, `/series/{id}/points`, and
-`/series/{id}/summary`. All endpoints except `/health` require
+`start` and `end` are required for `/readings`, `/points`, `/series/{id}/points`,
+`/series/{id}/summary`, and `/results/points`. All endpoints except `/health` require
 `Authorization: Bearer <token>`.
 
 `/points` buckets readings with `date_bin` across all series into at most `points` rows
@@ -43,11 +44,43 @@ fields for compatibility, plus series metadata. `tz` selects the timestamp repre
 `/series/{id}/points` keeps the same bucketing for one series (with an optional
 `location_id` scope) and remains available for compatibility.
 
-> **Planned (Phase 10):** A future observation/results endpoint will read curated
-> `observation.v_result` views and expose source, parameter, fraction, and detection
-> metadata. It is **not implemented**; the current `/points` endpoint and the endpoints
-> above are unchanged. See
-> [Phase 10](../docs/roadmap.md#phase-10--unified-results-schema-planned).
+> **Phase 10 (implemented locally):** `GET /results/points` reads `observation.v_result`
+> and exposes source, parameter, fraction, and detection metadata. The dashboard client
+> has a matching method and extra color options, but charts still call `/points`; source-
+> aware chart wiring is pending. See
+> [Phase 10](../docs/roadmap.md#phase-10--unified-results-schema).
+
+`/results/points` uses the same bucketing, point budget, and local/UTC handling as
+`/points`, but `group_by` is one of `location`, `parameter`, `unit`, `source_type`,
+`method`, `fraction_type`, `detection_flag`, `quality_flag`, `serial`, or `channel`.
+Optional filters are `location_id`, `location`, `parameter`, `source_type`, `serial`,
+`channel`, `fraction_type`, `detection_flag`, `method`, and `quality_flag`.
+`include_nondetects=true` adds nondetects using `plot_value` (reporting limit); by default
+only numeric values are included. Invalid whitelisted parameters return HTTP 400. The
+response echoes the request and returns bucketed rows:
+
+```json
+{
+  "group_by": "source_type",
+  "groups": ["logger", "lab"],
+  "y": "value",
+  "aggregation": "mean",
+  "points": 100,
+  "bucket_seconds": 1764,
+  "tz": "utc",
+  "data": [
+    {
+      "ts": "2026-01-01T00:00:00",
+      "ts_utc": "2026-01-01T05:00:00+00:00",
+      "value": 1.5,
+      "min_value": 1.0,
+      "max_value": 2.0,
+      "n": 2,
+      "group": "logger"
+    }
+  ]
+}
+```
 
 ## Example
 
@@ -71,7 +104,8 @@ curl -H "Authorization: Bearer $READ_API_TOKEN" \
 
 ## Security and constraints
 
-- Uses only the `transducer_read` role; no write or DDL capability.
+- Uses only the `transducer_read` role; no write or DDL capability. It can read
+  `observation` reference tables and `v_result`, but not base `observation.result`.
 - Bearer authentication is applied at the router level, before any database connection.
 - Parameterized queries; no string interpolation.
 - Pagination and maximum time-window limits enforced.

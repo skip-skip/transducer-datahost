@@ -34,6 +34,7 @@ class UploadOptions:
     source: Path
     api: str
     token: str
+    source_type: str = "instrument_continuous"
     ca: str | None = None
     settle_seconds: int = 120
     wait: bool = True
@@ -49,6 +50,7 @@ class UploadOutcome:
     filename: str
     sha256: str
     action: str
+    source_type: str | None = None
     status: str | None = None
     import_status: str | None = None
     job_id: int | None = None
@@ -72,6 +74,12 @@ class UploadSummary:
 
 
 def is_complete(path: Path) -> bool:
+    if path.suffix.lower() == ".json":
+        try:
+            document = json.loads(path.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return isinstance(document, dict)
     try:
         size = path.stat().st_size
         with path.open("rb") as handle:
@@ -178,7 +186,7 @@ def upload(
     base = api_base(options.api)
     headers = {"Authorization": f"Bearer {options.token}"}
     summary = UploadSummary(source=str(source), api=base)
-    paths = scan(source)
+    paths = scan(source, suffixes=(".xle", ".json"))
     summary.files_seen = len(paths)
     client_name = options.client_name or socket.gethostname()
     now = time.time()
@@ -190,6 +198,15 @@ def upload(
         follow_redirects=False,
     ) as client:
         for path in paths:
+            upload_source_type = (
+                "instrument_continuous"
+                if path.suffix.lower() == ".xle"
+                else (
+                    options.source_type
+                    if options.source_type != "instrument_continuous"
+                    else "direct_observation"
+                )
+            )
             try:
                 stat = path.stat()
             except OSError as exc:
@@ -199,6 +216,7 @@ def upload(
                         filename=path.name,
                         sha256="",
                         action="failed",
+                        source_type=upload_source_type,
                         error=f"cannot stat file: {exc}",
                     )
                 )
@@ -211,6 +229,7 @@ def upload(
                         filename=path.name,
                         sha256="",
                         action="skipped_settle",
+                        source_type=upload_source_type,
                         error="file is newer than the settle window",
                     )
                 )
@@ -223,7 +242,8 @@ def upload(
                         filename=path.name,
                         sha256="",
                         action="skipped_incomplete",
-                        error="final content is not </Body_xle>",
+                        source_type=upload_source_type,
+                        error="file is not a complete .xle or .json observation file",
                     )
                 )
                 continue
@@ -237,6 +257,7 @@ def upload(
                         filename=path.name,
                         sha256="",
                         action="failed",
+                        source_type=upload_source_type,
                         error=f"cannot read file: {exc}",
                     )
                 )
@@ -258,6 +279,7 @@ def upload(
                         filename=path.name,
                         sha256=digest,
                         action="skipped_known",
+                        source_type=upload_source_type,
                         status="known",
                     )
                 )
@@ -279,11 +301,14 @@ def upload(
                     f"{base}/v1/uploads",
                     retries=options.retries,
                     headers=upload_headers,
+                    data={"source_type": upload_source_type},
                     files={
                         "file": (
                             path.name,
                             payload,
-                            "application/xml",
+                            "application/json"
+                            if path.suffix.lower() == ".json"
+                            else "application/xml",
                         )
                     },
                 )
@@ -294,6 +319,7 @@ def upload(
                         filename=path.name,
                         sha256=digest,
                         action="failed",
+                        source_type=upload_source_type,
                         error=str(exc),
                     )
                 )
@@ -308,6 +334,7 @@ def upload(
                         filename=path.name,
                         sha256=digest,
                         action="failed",
+                        source_type=upload_source_type,
                         error=f"HTTP {response.status_code}: {response.text[:500]}",
                     )
                 )
@@ -325,6 +352,7 @@ def upload(
                 filename=path.name,
                 sha256=digest,
                 action="duplicate" if duplicate else "uploaded",
+                source_type=str(job.get("source_type") or upload_source_type),
                 status=job.get("status"),
                 import_status=job.get("import_status"),
                 job_id=job_id,
@@ -381,6 +409,7 @@ def render(summary: UploadSummary, console: Console, *, show_all: bool) -> None:
         console.print()
         files = Table(title="Files", show_header=True, header_style="bold")
         files.add_column("File")
+        files.add_column("Source type")
         files.add_column("Action")
         files.add_column("Job", justify="right")
         files.add_column("Import status")
@@ -388,6 +417,7 @@ def render(summary: UploadSummary, console: Console, *, show_all: bool) -> None:
         for outcome in summary.results:
             files.add_row(
                 outcome.filename,
+                outcome.source_type or "",
                 outcome.action,
                 "" if outcome.job_id is None else str(outcome.job_id),
                 outcome.import_status or outcome.status or "",

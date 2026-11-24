@@ -88,7 +88,8 @@ scripts/backup.sh
 What is **not** in the backup:
 
 - Database roles and passwords. They live in `db/init`, `db/migrations`, and
-  `.env`; run the `migrate` service when restoring onto a fresh cluster.
+  `.env`; run the `migrate` service when restoring onto a fresh cluster. The observation
+  schema is defined in `init/06_observations.sql` and `migrations/0002_observations.sql`.
 - The spool volume. It holds uploaded files for queued jobs. Drain the queue
   before a backup if a restore must be able to finish in-flight jobs:
 
@@ -137,7 +138,16 @@ docker compose exec -T db psql -U transducer_admin -d transducer_restore -c \
   "SELECT count(*) AS readings, min(ts), max(ts) FROM transducer.reading;"
 docker compose exec -T db psql -U transducer_admin -d transducer_restore -c \
   "SELECT status, count(*) FROM ingest.job GROUP BY status ORDER BY status;"
+docker compose exec -T db psql -U transducer_admin -d transducer_restore -c \
+  "SELECT status, count(*) FROM observation.source_file GROUP BY status ORDER BY status;"
+docker compose exec -T db psql -U transducer_admin -d transducer_restore -c \
+  "SELECT count(*) AS results FROM observation.result;"
 ```
+
+After a restore or schema change, also run `db/tests/verify_observations.sh` (or
+`db/tests/run_phase1.sh`, which includes it) against a disposable database to recheck
+partitioning, value typing, provenance triggers, `v_result`, role boundaries, and hash
+coverage. Those checks are implemented locally but still need a VM run.
 
 Run this drill at least quarterly and after any schema or loader change. Drop
 the scratch database when finished:

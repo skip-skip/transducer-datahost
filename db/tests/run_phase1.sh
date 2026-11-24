@@ -33,6 +33,10 @@ if ! docker compose ps --services --filter status=running 2>/dev/null | grep -qx
     exit 2
 fi
 
-exec docker compose exec -T \
+docker compose exec -T \
     -e ALLOW_NON_TEST_DB="${ALLOW_NON_TEST_DB:-1}" \
     "$SERVICE" bash -s < "$SCRIPT_DIR/verify_phase1.sh"
+
+docker compose exec -T \
+    -e ALLOW_NON_TEST_DB="${ALLOW_NON_TEST_DB:-1}" \
+    "$SERVICE" bash -s < "$SCRIPT_DIR/verify_observations.sh"

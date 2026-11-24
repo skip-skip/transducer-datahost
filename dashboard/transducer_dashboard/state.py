@@ -63,6 +63,12 @@ COLOR_COLUMNS = (
     "unit",
     "data_kind",
     "channel",
+    "source_type",
+    "parameter",
+    "fraction_type",
+    "detection_flag",
+    "quality_flag",
+    "method",
 )
 DEFAULT_X_LABEL = "Time"
 DEFAULT_Y_LABEL = "Value"

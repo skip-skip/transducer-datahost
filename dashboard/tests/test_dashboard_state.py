@@ -169,6 +169,25 @@ def test_accepts_all_supported_mappings(tmp_path) -> None:
     ] == list(AGGREGATIONS)
 
 
+@pytest.mark.parametrize(
+    "color",
+    [
+        "source_type",
+        "parameter",
+        "fraction_type",
+        "detection_flag",
+        "quality_flag",
+        "method",
+    ],
+)
+def test_result_color_columns_are_valid_mappings(color: str) -> None:
+    from transducer_dashboard.state import validate_mappings
+
+    mappings = {"x": "ts", "y": "value", "aggregation": "mean", "color": color}
+
+    assert validate_mappings(mappings)["color"] == color
+
+
 def test_a_single_cell_is_a_valid_figure_size(tmp_path) -> None:
     store = StateStore(tmp_path)
     store.ensure()

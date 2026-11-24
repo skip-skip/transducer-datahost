@@ -5,9 +5,11 @@ and the application services are implemented and unit-tested locally; the Panel 
 (Phase 9) is in place, including its v4 figure-settings redesign and grouped read API.
 Browser verification remains. The Phase 1 SQL has
 been verified against an embedded PostgreSQL 16.2; Docker/Compose verification on the
-Linux VM, the TLS certificate, and the production backfill remain. The unified results
-schema in [Phase 10](#phase-10--unified-results-schema-planned) is **planned only**; none
-of it is implemented.
+Linux VM, the TLS certificate, and the production backfill remain. Phase 10 is
+**implemented locally (uncommitted)** through the observation schema, loaders, queue
+integration, `/results/points`, and verification script. VM verification, production
+re-ingest/cutover, and dashboard chart wiring remain. See
+[Phase 10](#phase-10--unified-results-schema).
 
 ## Phase 0 — Documentation and skeleton (complete)
 
@@ -302,70 +304,67 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
 The remaining unchecked items are the manual browser checks in
 [dashboard.md](dashboard.md#8-verification).
 
-## Phase 10 — Unified results schema (planned)
+<a id="phase-10--unified-results-schema-planned"></a>
 
-> **Status: planned; no implementation.** The current system stays on the `transducer`
-> logger model, the v4 dashboard mappings, and the grouped `/points` API until this phase
-> is built. See
+## Phase 10 — Unified results schema
+
+> **Status: implemented locally (uncommitted); verification and cutover pending.** The
+> legacy `transducer` model, v4 dashboard mappings, and grouped `/points` API remain in
+> force until VM verification and production cutover. See
 > [ADR-029](decisions.md#adr-029-unified-observation-results-schema-with-typed-provenance)
-> and [data model](data-model.md#11-planned-unified-results-schema-phase-10).
+> and [data model](data-model.md#11-unified-results-schema-phase-10).
 
 **Deliverables**
 
-- [ ] Canonical `observation` schema with `observation.result` as the single fact table:
-  one row per measured or observed result carrying `location_id`, `observed_at`,
-  `parameter_id`, `unit_id`, typed value columns, `source_id`, optional
-  method/fraction/quality metadata, revision fields, `source_record_key`, and `extra`;
-  `observed_at` is `timestamptz`, the table is range-partitioned by it, and it is in the
-  PK.
-- [ ] PostgreSQL value typing: `value_kind` in (`numeric`, `text`, `categorical`,
-  `nondetect`) with CHECK constraints over `value_num`, `value_text`,
-  `detection_flag_id`, and `reporting_limit` (numeric => value_num only;
-  text/categorical => value_text only; nondetect => flag + reporting limit, no numeric
-  or text value).
-- [ ] Composite FK from `(parameter_id, unit_id)` to `observation.parameter_unit`.
-- [ ] Provenance supertype `observation.source_event` (renamed from the earlier proposed
-  `source`) with `source_type_id`, `source_key`, optional `source_file_id`, `event_at`,
-  `recorded_at`, notes, and `extra`; source codes `direct_observation`,
-  `instrument_continuous`, `instrument_discrete`, `automated_sampler`, and `lab_order`.
-- [ ] Subtype tables `source_field`, `source_instrument`, `source_sampler`, and
-  `source_lab` with their observer, channel/deployment, sampler, and lab fields.
-- [ ] Deferrable constraint triggers: source has a matching subtype; subtype matches
-  source type; result/source consistency; lab result location matches lab sample
-  location; lab result `observed_at` matches `lab_sample.collected_at`.
-- [ ] Supporting tables: `location`, `instrument`, `instrument_channel`,
-  `instrument_deployment`, `lab_order`, `lab_sample`, `laboratory`, `person`,
-  `parameter`, `unit`, `parameter_unit`, `method`, `fraction_type`, `detection_flag`,
-  `quality_flag`, `result_qualifier`, and `source_file`.
-- [ ] Lab sample collection lineage: `lab_sample.collection_source_id` → `source_event`,
-  with `direct_observation`/`source_field` for field staff,
-  `automated_sampler`/`source_sampler` for samplers, and one field-visit event shared by
-  several samples.
-- [ ] `db/init/06_observations.sql` for fresh volumes and
-  `db/migrations/0002_observations.sql` for existing volumes (files are not created
-  yet). Leave `db/migrations/0001_ingest.sql` untouched because checksums track it.
-- [ ] Re-ingest existing logger readings into `observation.result`; no row-by-row
-  migration is required. Keep `transducer` compatibility views only during cutover, then
-  drop the old tables.
-- [ ] Update the ingest queue so jobs reference `observation.source_file` instead of
-  only `transducer.import_file`; duplicate detection covers all source types.
-- [ ] Curated `observation.v_result` view; API and dashboard move to source/parameter/
-  fraction/detection grouping only in this phase. `timestamptz` supersedes the naive
+- [x] Canonical `observation` schema with `observation.result` as the single fact table:
+  `location_id`, `observed_at timestamptz`, `parameter_id`, `unit_id`, typed value columns,
+  `source_event_id`, `source_file_id`, `observation_key`, revision fields,
+  `source_record_key`, and `extra`. The table is range-partitioned by `observed_at`, and
+  the PK is `(result_id, observed_at)`.
+- [x] PostgreSQL value typing: `value_kind` in (`numeric`, `text`, `categorical`,
+  `nondetect`) with CHECK `result_value_shape` over `value_num`, `value_text`,
+  `detection_flag_id`, and `reporting_limit`.
+- [x] Composite FK `result_unit_allowed` from `(parameter_id, unit_id)` to
+  `observation.parameter_unit`.
+- [x] Provenance supertype `observation.source_event` with `source_type_id`, `source_key`,
+  `location_id`, `source_file_id`, `event_at`, `recorded_at`, notes, and `extra`; source
+  codes `direct_observation`, `instrument_continuous`, `instrument_discrete`,
+  `automated_sampler`, and `lab_order`.
+- [x] Subtype tables `source_field`, `source_instrument`, `source_sampler`, and
+  `source_lab`, with their observer, channel/deployment, sampler, and lab fields.
+- [x] Deferrable constraint triggers for subtype presence/match, result/source
+  consistency, lab sample collection typing, lab result location/time consistency, and
+  current-row uniqueness.
+- [x] Supporting tables including `source_type`, `qualifier`, `result_qualifier`,
+  `location`, `instrument`, `lab_order`, `lab_sample`, `parameter`, `unit`, and
+  `parameter_unit`.
+- [x] Lab sample collection lineage via `lab_sample.collection_source_id`.
+- [x] `db/init/06_observations.sql`, `db/migrations/0002_observations.sql`, and
+  `db/tests/verify_observations.sh`. `db/migrations/0001_ingest.sql` is untouched.
+- [x] Ingest queue integration: `ingest.job.source_type`, `file_id` →
+  `observation.source_file`, and `file_known()` covering all source types.
+- [x] Field/discrete/sampler and lab JSON loaders, multipart `source_type` validation,
+  worker dispatch by source type, and documented JSON contracts.
+- [x] Curated `observation.v_result` view and `GET /api/results/points`, with source,
+  parameter, fraction, and detection filters. `timestamptz` supersedes the naive
   local-time convention for new data; ADR-005 stays historical.
 
 **Exit criteria**
 
-- [ ] All planned SQL files apply on both fresh and existing volumes.
-- [ ] Value typing, parameter/unit compatibility, and each deferrable trigger verified
-  by tests.
+- [x] Value typing, parameter/unit compatibility, provenance rules, curated view, role
+  boundaries, and `file_known()` are covered by `db/tests/verify_observations.sh`, wired
+  into `db/tests/run_phase1.sh`.
+- [ ] All SQL applies on both fresh and existing volumes on the VM.
 - [ ] Re-ingested logger readings cover the expected logger source records before the
   old tables are dropped.
-- [ ] Ingest queue and duplicate detection work for all source types.
-- [ ] API and dashboard read curated views with no dependence on dropped `transducer`
-  tables.
+- [ ] Dashboard charts read `observation.v_result` through `/results/points` instead of
+  `/points`, and browser checks pass.
 
-Every item above is unchecked: this phase is documentation only, with no schema, code,
-or tests implemented.
+**Remainder of Phase 10**
+
+Re-ingest production logger files and cut over from `transducer` compatibility views,
+verify the migration on the VM, define the compatibility-view/drop sequence, and wire and
+browser-verify source-aware dashboard charts.
 
 ## Global acceptance criteria (v1)
 

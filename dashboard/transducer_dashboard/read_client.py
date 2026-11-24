@@ -154,3 +154,57 @@ class ReadClient:
         payload = self._get(token, "/points", params=params)
         data = payload.get("data") if isinstance(payload, dict) else None
         return data if isinstance(data, list) else []
+
+    def result_points(
+        self,
+        token: str,
+        *,
+        start: str,
+        end: str,
+        points: int,
+        tz: str = "local",
+        group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
+        include_nondetects: bool = False,
+        location_id: int | None = None,
+        location: str | None = None,
+        parameter: str | None = None,
+        source_type: str | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        fraction_type: str | None = None,
+        detection_flag: str | None = None,
+        method: str | None = None,
+        quality_flag: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Bucket curated observation results, split by one category."""
+
+        params: dict[str, Any] = {
+            "start": start,
+            "end": end,
+            "points": points,
+            "tz": tz,
+            "y": y,
+            "aggregation": aggregation,
+            "include_nondetects": include_nondetects,
+        }
+        if group_by is not None:
+            params["group_by"] = group_by
+        for key, value in (
+            ("location_id", location_id),
+            ("location", location),
+            ("parameter", parameter),
+            ("source_type", source_type),
+            ("serial", serial),
+            ("channel", channel),
+            ("fraction_type", fraction_type),
+            ("detection_flag", detection_flag),
+            ("method", method),
+            ("quality_flag", quality_flag),
+        ):
+            if value is not None:
+                params[key] = value
+        payload = self._get(token, "/results/points", params=params)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return data if isinstance(data, list) else []

@@ -47,6 +47,12 @@ SERIES = [
         "identification": "LEVEL",
         "unit": "ft",
         "data_kind": "level",
+        "source_type": "logger",
+        "parameter": "water_level",
+        "fraction_type": "total",
+        "detection_flag": "detected",
+        "quality_flag": "good",
+        "method": "pressure_transducer",
     },
     {
         "series_id": 11,
@@ -55,6 +61,12 @@ SERIES = [
         "identification": "TEMPERATURE",
         "unit": "C",
         "data_kind": "temperature",
+        "source_type": "logger",
+        "parameter": "temperature",
+        "fraction_type": "total",
+        "detection_flag": "detected",
+        "quality_flag": "review",
+        "method": "thermistor",
     },
     {
         "series_id": 12,
@@ -63,6 +75,12 @@ SERIES = [
         "identification": "LEVEL",
         "unit": "ft",
         "data_kind": "level",
+        "source_type": "lab",
+        "parameter": "water_level",
+        "fraction_type": "dissolved",
+        "detection_flag": "nondetect",
+        "quality_flag": "good",
+        "method": "grab_sample",
     },
 ]
 SERIES_BY_LOCATION = {1: [10, 11], 2: [12], 3: []}
@@ -253,6 +271,12 @@ class FakeReadClient:
             "unit": "unit",
             "data_kind": "data_kind",
             "channel": "channel_no",
+            "source_type": "source_type",
+            "parameter": "parameter",
+            "fraction_type": "fraction_type",
+            "detection_flag": "detection_flag",
+            "quality_flag": "quality_flag",
+            "method": "method",
         }
         column = columns.get(group_by)
         if column is None:

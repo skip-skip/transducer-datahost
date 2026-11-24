@@ -86,13 +86,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     upload = subparsers.add_parser(
         "upload",
-        help="Upload .xle files to the VM-hosted ingest API (HTTPS)",
+        help="Upload .xle or observation .json files to the VM-hosted ingest API (HTTPS)",
     )
     upload.add_argument(
         "--source",
         type=Path,
         required=True,
-        help="Folder to scan recursively for .xle files",
+        help="Folder to scan recursively for .xle and .json files",
+    )
+    upload.add_argument(
+        "--source-type",
+        choices=(
+            "instrument_continuous",
+            "instrument_discrete",
+            "direct_observation",
+            "automated_sampler",
+            "lab_order",
+        ),
+        default="instrument_continuous",
+        help="Provenance source type for uploaded files",
     )
     upload.add_argument(
         "--api",
@@ -204,6 +216,7 @@ def _run_upload(args: argparse.Namespace) -> int:
         source=args.source,
         api=args.api,
         token=token,
+        source_type=args.source_type,
         ca=args.ca,
         settle_seconds=settle_seconds,
         wait=args.wait,
@@ -220,16 +233,15 @@ def _run_ingest(args: argparse.Namespace) -> int:
         print(f"source folder not found: {args.source}", file=sys.stderr)
         return 2
 
-    from .load import parse_since
+    from .db import connect, site_timezone
+    from .load import load_export, parse_since, prepare_files
 
     try:
-        since = parse_since(args.since)
+        since = parse_since(args.since, site_timezone=site_timezone())
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
-    from .db import connect, site_timezone
-    from .load import load_export, prepare_files
 
     prepared = prepare_files(scan(args.source), since=since)
 

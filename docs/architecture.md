@@ -8,15 +8,18 @@ logger exports, and a read-only interface for internal dashboards and analysts.
 The source of truth remains the OneDrive export folder. The database is a derived,
 queryable copy with provenance back to the originating `.xle` file.
 
-**Current status:** the schema, parser, loader, VM-hosted ingest gateway, read API, and
-dashboard service are implemented. Unit tests pass locally; Docker/Compose verification and
-the production backfill are pending on the Linux VM. See [docs/roadmap.md](roadmap.md).
+**Current status:** the legacy schema, parser, loader, VM-hosted ingest gateway, read API,
+and dashboard service are implemented. The Phase 10 `observation` schema, typed JSON
+loaders, queue integration, and `/results/points` endpoint are implemented locally
+(uncommitted). Unit tests pass locally; Docker/Compose verification, VM SQL application,
+production backfill, and legacy cutover remain. See [docs/roadmap.md](roadmap.md).
 
 ## 2. Scope
 
 ### In scope (v1)
 
-- Accept all uncompensated `.xle` files from the export folder via manual HTTPS upload.
+- Accept all uncompensated `.xle` files and typed observation `.json` files from the
+  export folder via manual HTTPS upload.
 - Parse, validate, deduplicate, and load on the VM next to PostgreSQL.
 - Preserve native timestamps and sample intervals.
 - Deduplicate repeated files and overlapping logger downloads.
@@ -85,52 +88,55 @@ attached only to internal networks.
 
 | Component | Responsibility | Runtime |
 |---|---|---|
-| Source export | Authoritative `.xle` files delivered via OneDrive | Windows host |
-| Uploader CLI | Scan, settle-check, hash, `HEAD`, and `POST` files; poll jobs | Windows host |
+| Source export | Authoritative `.xle` and observation `.json` files delivered via OneDrive | Windows host |
+| Uploader CLI | Scan, settle-check, hash, `HEAD`, and `POST` files with `source_type`; poll jobs | Windows host |
 | Caddy | Terminate TLS and route `/ingest/*` and `/api/*` | Linux VM, Docker |
 | Ingest API | Authenticate uploads, stream to spool, enqueue `ingest.job` | Linux VM, Docker |
 | Ingest worker | Claim jobs, parse/validate/load, update job and spool | Linux VM, Docker |
 | Migrate | Create/update roles and apply `db/migrations` | Linux VM, Docker (one-shot) |
 | PostgreSQL | Durable store, deduplication keys, queue, audit trail | Linux VM, Docker |
-| Read API | Read-only REST access with local/UTC time handling | Linux VM, Docker |
+| Read API | Read-only REST access with local/UTC handling and curated observation results | Linux VM, Docker |
 | Dashboard | Panel scene workspace over the read API; shared JSON state | Linux VM, Docker |
 | Consumers | Analysts using the read API or the dashboard | Internal network |
 
 ## 5. Data flow
 
-1. A new `.xle` export lands in the OneDrive folder on Windows.
-2. An operator runs the uploader, which scans for files that are complete, past the settle
-   window, and not already known by SHA-256.
-3. The uploader sends `POST /ingest/v1/uploads` with a bearer token. The ingest API
-   streams the body into a spool volume, enforces the size limit and the
-   `</Body_xle>` completeness marker, and inserts a row in `ingest.job`.
-4. The single worker claims a queued job with `SELECT ... FOR UPDATE SKIP LOCKED`, reads
-   the spooled file, and runs the existing parser/validator/loader.
-5. Each file is parsed into logger metadata, channel metadata, and timestamped readings.
-6. Validation classifies the file as imported, warning, empty, error, or
-   skipped_compensated (compensated files are audited but contribute no readings).
-7. The `import_file` audit row is inserted first, then readings are staged and upserted
-   into `transducer.reading`, keyed by `(series_id, ts)`. Overlapping downloads are
-   resolved in favor of the newest download.
+1. A new `.xle` export or observation `.json` file lands in the OneDrive folder.
+2. An operator runs the uploader, which scans for eligible files past the settle window
+   and not already known by SHA-256.
+3. The uploader sends `POST /ingest/v1/uploads` with a bearer token and `source_type`.
+   The ingest API streams the body into a spool volume, enforces the size limit and
+   extension/type pairing, validates JSON or the `</Body_xle>` marker for `.xle`, and
+   inserts an `ingest.job` with `source_type`.
+4. The single worker claims a queued job with `SELECT ... FOR UPDATE SKIP LOCKED` and
+   dispatches by source type to the `.xle`, field/sampler JSON, or lab JSON loader.
+5. Loaders create `observation.source_file` plus typed `source_event` provenance and
+   results; `.xle` files also create instrument/channel metadata.
+6. Validation classifies files as imported, warning, empty, error, duplicate, or
+   skipped_compensated (compensated `.xle` files are audited but contribute no results).
+7. New results are revisioned by `observation_key`/`replicate_no`; a newer source record
+   retires the current row and inserts a new one instead of overwriting it.
 8. The job records the final status and `file_id`; the spool file moves to
    `processed/` or `failed/`.
-9. Consumers read through the read API with their own bearer token.
+9. Consumers read legacy endpoints or `/results/points` over `v_result` with their own
+   bearer token.
 
 ## 6. Deployment topology
 
 ### Linux VM
 
 - Docker Engine + Compose.
-- `db`: PostgreSQL 16 with a named volume. `db/init` creates the schema, roles, views,
-  grants, and `ingest` queue on first start. Authentication is SCRAM-only. No published
-  port.
+- `db`: PostgreSQL 16 with a named volume. `db/init` creates the legacy and observation
+  schemas, roles, views, grants, and `ingest` queue on first start. Authentication is
+  SCRAM-only. No published port.
 - `migrate`: one-shot runner that creates/updates application roles and applies
   `db/migrations`. It runs on every `up` and is idempotent.
 - `ingest-api`: FastAPI upload endpoint using `transducer_upload`; reads and writes only
   `ingest.job` and `ingest.worker_heartbeat`.
 - `ingest-worker`: single-writer queue worker using `transducer_ingest`; reuses
-  `parse_xle`, `validate`, and `load`.
-- `read-api`: FastAPI read-only service using `transducer_read`.
+  `parse_xle`, `validate`, `load`, and dispatches to the observation JSON loaders.
+- `read-api`: FastAPI read-only service using `transducer_read`, including
+  `/results/points` over `observation.v_result`.
 - `dashboard`: FastAPI + HoloViz Panel + Bokeh service with no database role. It
   forwards the browser's read token to `read-api` and persists shared scenes and per-user
   UI state in `state.json` on the `dashboard_state` volume.
@@ -199,10 +205,10 @@ without schema changes.
 ## 9. Design principles
 
 1. **Idempotent ingestion.** Re-running the uploader or worker must not create duplicates.
-2. **Provenance.** Every reading points to the file that produced it.
+2. **Provenance.** Every result points to a typed source event and its source file.
 3. **Native resolution.** Never resample during ingest; aggregation belongs in views/queries.
-4. **Narrow series model.** One row per logger/channel/unit keeps 2- and 3-channel loggers,
-   unit changes, and future compensated series unambiguous.
+4. **Narrow series model (legacy).** The `transducer` model keeps 2- and 3-channel loggers
+   unambiguous; new data uses the generic `observation.result` fact table.
 5. **Write/read separation.** Only the worker writes domain data; consumers use the read
    API with a read-only token.
 6. **Compensated-ready, not compensated-enabled.** `data_kind` allows a future compensated
@@ -225,7 +231,8 @@ without schema changes.
 ## 11. Assumptions and constraints
 
 - The OneDrive export folder is the authoritative source.
-- Files carry no timezone offset; timestamps are logger local time.
+- `.xle` files carry no timezone offset; legacy timestamps are logger local time.
+  Observation JSON timestamps may carry offsets or use the site timezone.
 - All sites share one timezone unless a per-location override is added.
 - The VM is reachable only from the internal network.
 - A Linux VM with Docker is available.

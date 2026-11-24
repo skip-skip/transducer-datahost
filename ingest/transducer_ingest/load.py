@@ -1,10 +1,14 @@
-"""Load validated .xle files into PostgreSQL.
+"""Load validated .xle files into the canonical observation schema.
 
-The loader reuses the Phase 2 parser and validator, then writes in a fixed
-order: logger, location, audit row, series, and readings. Each file is its own
-transaction so a bad file cannot roll back the rest of the run. Readings are
-copied into a temporary staging table and upserted with a newest-download-wins
-conflict rule.
+The loader reuses the Phase 2 parser and validator, then writes a generic source
+file, an instrument source event, and typed numeric results. Each file is its
+own transaction so a bad file cannot roll back the rest of the run. Newer
+downloads of the same logical observation retire the prior current row and add
+a revision instead of overwriting history.
+
+Until the curated cutover, logger loads also mirror the legacy ``transducer``
+tables in the same transaction. That keeps ``/points`` and ``/imports`` useful
+while the dashboard still depends on them; the mirror is removed at cutover.
 
 A dry run executes the same path inside one transaction and rolls it back at
 the end, so the reported new/overlapping counts are exact without leaving any
@@ -18,8 +22,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
+from . import observation
+from .observation import ObservationLoadError
 from .parse_xle import ParsedFile, parse_xle
 from .validate import Status, validate_file
 
@@ -28,6 +35,15 @@ if TYPE_CHECKING:  # pragma: no cover - imported only for type checking
 
 DEFAULT_SITE_TIMEZONE = "America/New_York"
 COORDINATE_SCALE = Decimal("0.000001")
+
+SOURCE_FILE_STATUS = {
+    Status.IMPORTED: "imported",
+    Status.WARNING: "warning",
+    Status.EMPTY: "empty",
+    Status.ERROR: "error",
+    Status.SKIPPED_COMPENSATED: "skipped_compensated",
+    Status.SKIPPED_DUPLICATE: "skipped_duplicate",
+}
 
 
 class _DryRunRollback(Exception):
@@ -55,7 +71,8 @@ class FileLoadResult:
     duplicate_file: bool
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
-    # The import_file row, including the existing row for a duplicate SHA.
+    # The observation.source_file row, including an existing row for a duplicate
+    # SHA. This is the id referenced by ingest.job.file_id.
     file_id: int | None = None
 
 
@@ -77,7 +94,9 @@ class LoadSummary:
     results: list[FileLoadResult] = field(default_factory=list)
 
 
-def parse_since(value: str | None) -> datetime | None:
+def parse_since(
+    value: str | None, *, site_timezone: str = DEFAULT_SITE_TIMEZONE
+) -> datetime | None:
     """Parse a ``--since`` value into a naive local datetime.
 
     Accepts ``YYYY-MM-DD``, ``YYYY/MM/DD``, the same forms with a time, and
@@ -99,9 +118,13 @@ def parse_since(value: str | None) -> datetime | None:
         except ValueError:
             continue
     try:
-        return datetime.fromisoformat(text)
+        parsed = datetime.fromisoformat(text)
     except ValueError as exc:
         raise ValueError(f"invalid --since value {value!r}") from exc
+    if parsed.tzinfo is not None:
+        # XLE download times are naive site-local values. Compare like with like.
+        return parsed.astimezone(ZoneInfo(site_timezone)).replace(tzinfo=None)
+    return parsed
 
 
 def derive_location(name: str) -> tuple[str, bool]:
@@ -159,7 +182,7 @@ def load_export(
     """Load prepared files and return per-file and aggregate results.
 
     ``record_failures`` keeps the historical CLI behavior of writing a
-    best-effort ``import_file`` error row. The service worker calls
+    best-effort source-file error row. The service worker calls
     :func:`load_one` instead, because a transient database failure must be
     retryable and must not leave a row that looks like a duplicate next time.
     """
@@ -175,7 +198,9 @@ def load_export(
                             results.append(_load_file(conn, item, site_timezone))
                     except Exception as exc:  # noqa: BLE001 - report and continue
                         results.append(_failure_result(item, exc))
-                raise _DryRunRollback
+                        if record_failures:
+                            _record_failure(conn, item, exc, site_timezone)
+                    raise _DryRunRollback
         except _DryRunRollback:
             pass
     else:
@@ -196,14 +221,18 @@ def load_one(
     path: Path,
     *,
     site_timezone: str = DEFAULT_SITE_TIMEZONE,
+    source_type: str = "instrument_continuous",
 ) -> FileLoadResult:
     """Parse, validate, and load a single file in its own transaction.
 
     This is the service worker entry point. Parse/validation errors are
-    terminal and are recorded in ``import_file`` exactly as the CLI does. A
-    database or connection error is allowed to propagate so the worker can
-    retry without writing a blocking audit row.
+    terminal and are recorded as source-file audit rows exactly as the CLI did
+    for ``import_file``. A database or connection error is allowed to propagate
+    so the worker can retry without writing a blocking duplicate row.
     """
+
+    if source_type != "instrument_continuous":
+        raise ValueError(f"unsupported logger source type {source_type!r}")
 
     prepared = prepare_files([path])
     if not prepared:
@@ -222,12 +251,9 @@ def _load_file(
     parsed = item.parsed
 
     with conn.cursor() as cur:
-        cur.execute(
-            "SELECT file_id FROM transducer.import_file WHERE sha256 = %s",
-            (metadata.sha256,),
-        )
-        existing = cur.fetchone()
-        if existing is not None:
+        source_file_id = observation.source_file_id_by_sha(cur, metadata.sha256)
+        legacy_file_id = _legacy_file_id_by_sha(cur, metadata.sha256)
+        if source_file_id is not None and legacy_file_id is not None:
             return FileLoadResult(
                 filename=metadata.filename,
                 status=Status.SKIPPED_DUPLICATE,
@@ -237,24 +263,54 @@ def _load_file(
                 overlapping_rows=0,
                 duplicate_file=True,
                 warnings=list(item.warnings),
-                file_id=existing[0],
+                file_id=source_file_id,
             )
 
-        if metadata.serial_number:
-            _upsert_logger(cur, metadata)
-        location_id = (
-            _upsert_location(cur, metadata, site_timezone)
-            if metadata.location
-            else None
-        )
-
-        file_id = _insert_import_file(cur, item, location_id)
+        received_at = _received_at(item.download_time, site_timezone)
+        if source_file_id is None:
+            source_file_id = observation.insert_source_file(
+                cur,
+                source_type="instrument_continuous",
+                filename=metadata.filename,
+                sha256=metadata.sha256,
+                byte_size=observation.byte_size(item.path),
+                received_at=received_at,
+                status=SOURCE_FILE_STATUS[item.status],
+                error=_audit_error(item),
+                extra=_source_file_extra(item),
+            )
+        if legacy_file_id is None:
+            _legacy_upsert_logger(cur, metadata)
+            legacy_location_id = (
+                _legacy_upsert_location(cur, metadata, site_timezone)
+                if metadata.location
+                else None
+            )
+            legacy_file_id = _legacy_insert_import_file(cur, item, legacy_location_id)
 
         if item.status in (
             Status.SKIPPED_COMPENSATED,
             Status.ERROR,
             Status.EMPTY,
         ):
+            observation.update_source_file_status(
+                cur,
+                source_file_id,
+                status=SOURCE_FILE_STATUS[item.status],
+                error=_audit_error(item),
+                parsed_log=parsed.log_count,
+            )
+            # The legacy schema requires parsed_log = 0 for compensated files;
+            # the original loader returned before updating this audit row.
+            _legacy_update_import_file(
+                cur,
+                legacy_file_id,
+                status=item.status.value,
+                error=_audit_error(item),
+                parsed_log=(
+                    0 if item.status is Status.SKIPPED_COMPENSATED else parsed.log_count
+                ),
+            )
             return FileLoadResult(
                 filename=metadata.filename,
                 status=item.status,
@@ -265,40 +321,135 @@ def _load_file(
                 duplicate_file=False,
                 warnings=list(item.warnings),
                 error=item.error,
-                file_id=file_id,
+                file_id=source_file_id,
             )
 
-        series_ids = _upsert_series(cur, metadata)
-        rows = [
-            (series_ids[reading.channel_no], reading.ts, reading.value)
-            for reading in parsed.readings
-            if reading.channel_no in series_ids
-        ]
+        if not metadata.serial_number or not metadata.location or not metadata.channels:
+            error = "logger file is missing serial number, location, or channel metadata"
+            observation.update_source_file_status(
+                cur,
+                source_file_id,
+                status=Status.ERROR.value,
+                error=error,
+                parsed_log=parsed.log_count,
+            )
+            _legacy_update_import_file(
+                cur,
+                legacy_file_id,
+                status=Status.ERROR.value,
+                error=error,
+                parsed_log=parsed.log_count,
+            )
+            return FileLoadResult(
+                filename=metadata.filename,
+                status=Status.ERROR,
+                log_count=parsed.log_count,
+                reading_count=len(parsed.readings),
+                new_rows=0,
+                overlapping_rows=0,
+                duplicate_file=False,
+                warnings=list(item.warnings),
+                error=error,
+                file_id=source_file_id,
+            )
 
+        observation.upsert_instrument(cur, metadata)
+        location_id = observation.upsert_location_with_coordinates(
+            cur,
+            metadata.location,
+            site_timezone,
+            metadata.latitude,
+            metadata.longitude,
+        )
+        source_event_id = observation.insert_logger_source_event(
+            cur,
+            source_file_id=source_file_id,
+            location_id=location_id,
+            serial_number=metadata.serial_number,
+            channels=tuple(channel.channel_no for channel in metadata.channels),
+            sha256=metadata.sha256,
+        )
+        method_id = observation.lookup_method_id(cur, "logger")
+
+        channel_meta: dict[int, tuple[int, int]] = {}
         new_rows = 0
         overlapping_rows = 0
-        if rows:
-            _stage_readings(cur, rows)
-            cur.execute(
-                "SELECT count(*) FROM staging_reading s "
-                "JOIN transducer.reading r USING (series_id, ts)"
-            )
-            overlapping_rows = _fetch_int(cur, "overlapping reading count")
-            cur.execute(
-                "INSERT INTO transducer.reading (series_id, ts, value, file_id) "
-                "SELECT series_id, ts, value, %s FROM staging_reading "
-                "ON CONFLICT (series_id, ts) DO UPDATE "
-                "SET value = EXCLUDED.value, file_id = EXCLUDED.file_id "
-                "WHERE EXCLUDED.file_id > transducer.reading.file_id",
-                (file_id,),
-            )
-            new_rows = len(rows) - overlapping_rows
+        for reading in parsed.readings:
+            if reading.channel_no not in channel_meta:
+                channel_id = observation.upsert_channel(
+                    cur,
+                    serial_number=metadata.serial_number,
+                    channel_no=reading.channel_no,
+                    identification=reading.identification,
+                    unit_code=reading.unit,
+                )
+                cur.execute(
+                    """
+                    SELECT parameter_id, unit_id
+                      FROM observation.instrument_channel
+                     WHERE channel_id = %s
+                    """,
+                    (channel_id,),
+                )
+                row = cur.fetchone()
+                if row is None:  # pragma: no cover - upsert always returns a row
+                    raise ObservationLoadError(
+                        f"channel {reading.channel_no} disappeared during load"
+                    )
+                channel_meta[reading.channel_no] = (int(row[0]), int(row[1]))
 
-        _update_import_file(
+            parameter_id, unit_id = channel_meta[reading.channel_no]
+            observed_at = observation.localize_to_utc(reading.ts, site_timezone)
+            observation_key = (
+                f"instrument:{metadata.serial_number}:"
+                f"{reading.channel_no}:{observed_at.isoformat()}"
+            )
+            source_record_key = (
+                f"{metadata.sha256}:{reading.channel_no}:{reading.ts.isoformat()}"
+            )
+            created, _ = observation.insert_numeric_result(
+                cur,
+                observed_at=observed_at,
+                location_id=location_id,
+                parameter_id=parameter_id,
+                unit_id=unit_id,
+                value=reading.value,
+                source_event_id=source_event_id,
+                source_file_id=source_file_id,
+                observation_key=observation_key,
+                source_record_key=source_record_key,
+                method_id=method_id,
+                extra={"channel_no": reading.channel_no},
+            )
+            if created:
+                new_rows += 1
+            else:
+                overlapping_rows += 1
+
+        _legacy_upsert_logger(cur, metadata)
+        _legacy_upsert_location(cur, metadata, site_timezone)
+        legacy_series = _legacy_upsert_series(cur, metadata)
+        legacy_rows = [
+            (legacy_series[reading.channel_no], reading.ts, reading.value)
+            for reading in parsed.readings
+            if reading.channel_no in legacy_series
+        ]
+        if legacy_rows:
+            _legacy_upsert_readings(cur, legacy_rows, legacy_file_id)
+
+        observation.update_source_file_status(
             cur,
-            file_id,
-            parsed_log=parsed.log_count,
+            source_file_id,
+            status=SOURCE_FILE_STATUS[item.status],
             error=_audit_error(item),
+            parsed_log=parsed.log_count,
+        )
+        _legacy_update_import_file(
+            cur,
+            legacy_file_id,
+            status=item.status.value,
+            error=_audit_error(item),
+            parsed_log=parsed.log_count,
         )
 
     return FileLoadResult(
@@ -311,11 +462,38 @@ def _load_file(
         duplicate_file=False,
         warnings=list(item.warnings),
         error=item.error,
-        file_id=file_id,
+        file_id=source_file_id,
     )
 
 
-def _upsert_logger(cur, metadata) -> None:
+def _received_at(download_time: datetime, site_timezone: str) -> datetime:
+    """Convert the audit download time, falling back to now for odd headers."""
+
+    try:
+        return observation.localize_to_utc(download_time, site_timezone)
+    except (ObservationLoadError, ValueError):
+        from datetime import UTC
+
+        return datetime.now(UTC)
+
+
+# ---------------------------------------------------------------------------
+# Temporary legacy mirror. Remove these helpers with the curated cutover.
+# ---------------------------------------------------------------------------
+
+
+def _legacy_file_id_by_sha(cur: Any, sha256: str) -> int | None:
+    cur.execute(
+        "SELECT file_id FROM transducer.import_file WHERE sha256 = %s",
+        (sha256,),
+    )
+    row = cur.fetchone()
+    return None if row is None else int(row[0])
+
+
+def _legacy_upsert_logger(cur: Any, metadata: Any) -> None:
+    if not metadata.serial_number:
+        return
     cur.execute(
         """
         INSERT INTO transducer.logger
@@ -345,11 +523,13 @@ def _upsert_logger(cur, metadata) -> None:
     )
 
 
-def _upsert_location(cur, metadata, site_timezone: str) -> int:
+def _legacy_upsert_location(
+    cur: Any, metadata: Any, site_timezone: str
+) -> int:
     name = metadata.location.strip()
     base_location, is_aquifer_test = derive_location(name)
     if not base_location:
-        raise ValueError(f"invalid location name {name!r}")
+        raise ObservationLoadError(f"invalid location name {name!r}")
 
     cur.execute(
         """
@@ -367,17 +547,17 @@ def _upsert_location(cur, metadata, site_timezone: str) -> int:
             name,
             base_location,
             is_aquifer_test,
-            _coordinate(metadata.latitude),
-            _coordinate(metadata.longitude),
+            _legacy_coordinate(metadata.latitude),
+            _legacy_coordinate(metadata.longitude),
             site_timezone,
         ),
     )
-    return _fetch_int(cur, f"location id for {name!r}")
+    return _legacy_fetch_int(cur, f"legacy location id for {name!r}")
 
 
-def _upsert_series(cur, metadata) -> dict[int, int]:
+def _legacy_upsert_series(cur: Any, metadata: Any) -> dict[int, int]:
     if not metadata.serial_number:
-        raise ValueError("cannot create series without a serial number")
+        raise ObservationLoadError("cannot create legacy series without a serial number")
 
     series_ids: dict[int, int] = {}
     for channel in metadata.channels:
@@ -398,13 +578,15 @@ def _upsert_series(cur, metadata) -> dict[int, int]:
                 channel.unit,
             ),
         )
-        series_ids[channel.channel_no] = _fetch_int(
-            cur, f"series id for channel {channel.channel_no}"
+        series_ids[channel.channel_no] = _legacy_fetch_int(
+            cur, f"legacy series id for channel {channel.channel_no}"
         )
     return series_ids
 
 
-def _insert_import_file(cur, item: PreparedFile, location_id: int | None) -> int:
+def _legacy_insert_import_file(
+    cur: Any, item: PreparedFile, location_id: int | None
+) -> int:
     metadata = item.parsed.metadata
     cur.execute(
         """
@@ -433,35 +615,77 @@ def _insert_import_file(cur, item: PreparedFile, location_id: int | None) -> int
     )
     row = cur.fetchone()
     if row is None:
-        raise RuntimeError(f"duplicate sha256 for {metadata.filename}")
-    return row[0]
+        # A pre-re-ingest legacy row is expected and reused.
+        existing = _legacy_file_id_by_sha(cur, metadata.sha256)
+        if existing is None:  # pragma: no cover - conflict means the row exists
+            raise ObservationLoadError(
+                f"duplicate legacy sha256 for {metadata.filename}"
+            )
+        return existing
+    return int(row[0])
 
 
-def _update_import_file(cur, file_id: int, *, parsed_log: int, error: str | None) -> None:
-    cur.execute(
-        "UPDATE transducer.import_file "
-        "SET parsed_log = %s, error = %s WHERE file_id = %s",
-        (parsed_log, error, file_id),
-    )
-
-
-def _stage_readings(
-    cur,
-    rows: Sequence[tuple[int, datetime, float]],
+def _legacy_update_import_file(
+    cur: Any,
+    file_id: int,
+    *,
+    status: str,
+    error: str | None,
+    parsed_log: int,
 ) -> None:
     cur.execute(
         """
-        CREATE TEMP TABLE IF NOT EXISTS staging_reading (
+        UPDATE transducer.import_file
+           SET status = %s, error = %s, parsed_log = %s
+         WHERE file_id = %s
+        """,
+        (status, error, parsed_log, file_id),
+    )
+
+
+def _legacy_upsert_readings(
+    cur: Any,
+    rows: Sequence[tuple[int, datetime, float]],
+    file_id: int,
+) -> None:
+    cur.execute(
+        """
+        CREATE TEMP TABLE IF NOT EXISTS legacy_staging_reading (
             series_id bigint NOT NULL,
             ts timestamp(3) NOT NULL,
             value double precision NOT NULL
         ) ON COMMIT DROP
         """
     )
-    cur.execute("TRUNCATE staging_reading")
-    with cur.copy("COPY staging_reading (series_id, ts, value) FROM STDIN") as copy:
+    cur.execute("TRUNCATE legacy_staging_reading")
+    with cur.copy(
+        "COPY legacy_staging_reading (series_id, ts, value) FROM STDIN"
+    ) as copy:
         for row in rows:
             copy.write_row(row)
+    cur.execute(
+        """
+        INSERT INTO transducer.reading (series_id, ts, value, file_id)
+        SELECT series_id, ts, value, %s FROM legacy_staging_reading
+        ON CONFLICT (series_id, ts) DO UPDATE
+           SET value = EXCLUDED.value, file_id = EXCLUDED.file_id
+         WHERE EXCLUDED.file_id > transducer.reading.file_id
+        """,
+        (file_id,),
+    )
+
+
+def _legacy_fetch_int(cur: Any, what: str) -> int:
+    row = cur.fetchone()
+    if row is None:
+        raise ObservationLoadError(f"expected a row for {what}")
+    return int(row[0])
+
+
+def _legacy_coordinate(value: float | None) -> Decimal | None:
+    if value is None:
+        return None
+    return Decimal(str(value)).quantize(COORDINATE_SCALE)
 
 
 def _record_failure(
@@ -470,28 +694,49 @@ def _record_failure(
     exc: Exception,
     site_timezone: str,
 ) -> None:
-    """Best-effort audit row for an unexpected database failure."""
+    """Best-effort source-file audit row for an unexpected database failure."""
 
     try:
         with conn.transaction():
             with conn.cursor() as cur:
                 metadata = item.parsed.metadata
-                if metadata.serial_number:
-                    _upsert_logger(cur, metadata)
-                location_id = (
-                    _upsert_location(cur, metadata, site_timezone)
-                    if metadata.location
-                    else None
+                source_file_id = observation.source_file_id_by_sha(cur, metadata.sha256)
+                if source_file_id is None:
+                    source_file_id = observation.insert_source_file(
+                        cur,
+                        source_type="instrument_continuous",
+                        filename=metadata.filename,
+                        sha256=metadata.sha256,
+                        byte_size=observation.byte_size(item.path),
+                        received_at=_received_at(item.download_time, site_timezone),
+                        status="error",
+                        error=f"database error: {exc}",
+                        extra=_source_file_extra(item),
+                    )
+                observation.update_source_file_status(
+                    cur,
+                    source_file_id,
+                    status="error",
+                    error=f"database error: {exc}",
+                    parsed_log=item.parsed.log_count,
                 )
-                _insert_import_file(cur, item, location_id)
-                cur.execute(
-                    "UPDATE transducer.import_file SET status = %s, error = %s "
-                    "WHERE sha256 = %s",
-                    (
-                        Status.ERROR.value,
-                        f"database error: {exc}",
-                        metadata.sha256,
-                    ),
+                legacy_file_id = _legacy_file_id_by_sha(cur, metadata.sha256)
+                if legacy_file_id is None:
+                    _legacy_upsert_logger(cur, metadata)
+                    legacy_location_id = (
+                        _legacy_upsert_location(cur, metadata, site_timezone)
+                        if metadata.location
+                        else None
+                    )
+                    legacy_file_id = _legacy_insert_import_file(
+                        cur, item, legacy_location_id
+                    )
+                _legacy_update_import_file(
+                    cur,
+                    legacy_file_id,
+                    status=Status.ERROR.value,
+                    error=f"database error: {exc}",
+                    parsed_log=item.parsed.log_count,
                 )
     except Exception:  # noqa: BLE001 - never mask the original failure
         pass
@@ -560,6 +805,30 @@ def _audit_error(item: PreparedFile) -> str | None:
     return None
 
 
+def _source_file_extra(item: PreparedFile) -> dict[str, object]:
+    """Keep legacy-compatible header details on the generic source-file row.
+
+    These values are advisory metadata. They let the Phase 10 compatibility views
+    reproduce the old `transducer.import_file` columns without making the legacy
+    columns part of the canonical observation model.
+    """
+
+    metadata = item.parsed.metadata
+    extra: dict[str, object] = {
+        "download_time": item.download_time.isoformat(),
+        "serial_number": metadata.serial_number,
+        "location": metadata.location,
+        "num_log": metadata.num_log,
+        "is_compensated": metadata.is_compensated,
+        "data_kind": "compensated" if metadata.is_compensated else "uncompensated",
+    }
+    if metadata.start_time is not None:
+        extra["start_time"] = metadata.start_time.isoformat()
+    if metadata.stop_time is not None:
+        extra["stop_time"] = metadata.stop_time.isoformat()
+    return extra
+
+
 def _redundant_file_count(prepared: Sequence[PreparedFile]) -> int:
     """Count uncompensated files whose readings were all seen earlier.
 
@@ -587,13 +856,6 @@ def _redundant_file_count(prepared: Sequence[PreparedFile]) -> int:
     return redundant
 
 
-def _fetch_int(cur, what: str) -> int:
-    row = cur.fetchone()
-    if row is None:
-        raise RuntimeError(f"expected a row for {what}")
-    return row[0]
-
-
 def _effective_download_time(path: Path, parsed: ParsedFile) -> datetime:
     if parsed.metadata.download_time is not None:
         return parsed.metadata.download_time
@@ -601,9 +863,3 @@ def _effective_download_time(path: Path, parsed: ParsedFile) -> datetime:
         return datetime.fromtimestamp(path.stat().st_mtime)
     except OSError:
         return datetime.now()
-
-
-def _coordinate(value: float | None) -> Decimal | None:
-    if value is None:
-        return None
-    return Decimal(str(value)).quantize(COORDINATE_SCALE)

@@ -1,11 +1,11 @@
-"""Spool storage for uploaded .xle files.
+"""Spool storage for uploaded .xle and observation .json files.
 
 Layout::
 
-    <spool>/incoming/<uuid>.part   upload in progress
-    <spool>/queued/<sha256>.xle    waiting for the worker
-    <spool>/processed/<sha256>.xle successfully processed
-    <spool>/failed/<sha256>.xle    terminal failure, kept for review
+    <spool>/incoming/<uuid>.part       upload in progress
+    <spool>/queued/<sha256>.<ext>      waiting for the worker
+    <spool>/processed/<sha256>.<ext>   successfully processed
+    <spool>/failed/<sha256>.<ext>      terminal failure, kept for review
 
 Files are named by content hash, so a re-upload cannot create a second copy
 and an orphan can be reconciled from its filename.
@@ -48,6 +48,7 @@ class SavedUpload:
     path: Path
     sha256: str
     byte_size: int
+    suffix: str = ".xle"
 
 
 class Spool:
@@ -62,12 +63,23 @@ class Spool:
         for directory in (self.incoming, self.queued, self.processed, self.failed):
             directory.mkdir(parents=True, exist_ok=True)
 
-    def path(self, state: str, sha256: str) -> Path:
+    def path(self, state: str, sha256: str, suffix: str = ".xle") -> Path:
         if state not in STATES:
             raise ValueError(f"unknown spool state {state!r}")
-        return getattr(self, state) / f"{sha256}.xle"
+        return getattr(self, state) / f"{sha256}{suffix}"
 
-    def save_stream(self, stream: BinaryIO, max_bytes: int) -> SavedUpload:
+    def find_path(self, state: str, sha256: str) -> Path | None:
+        """Locate a spool file regardless of whether it is XML or JSON."""
+
+        for suffix in (".xle", ".json"):
+            candidate = self.path(state, sha256, suffix)
+            if candidate.exists():
+                return candidate
+        return None
+
+    def save_stream(
+        self, stream: BinaryIO, max_bytes: int, *, suffix: str = ".xle"
+    ) -> SavedUpload:
         """Write a stream to incoming while hashing and enforcing the limit."""
 
         self.ensure()
@@ -92,7 +104,9 @@ class Spool:
         except Exception:
             temp.unlink(missing_ok=True)
             raise
-        return SavedUpload(path=temp, sha256=digest.hexdigest(), byte_size=size)
+        return SavedUpload(
+            path=temp, sha256=digest.hexdigest(), byte_size=size, suffix=suffix
+        )
 
     def is_complete(self, path: Path) -> bool:
         """Return True when the final non-whitespace bytes are ``</Body_xle>``."""
@@ -110,25 +124,25 @@ class Spool:
     def finalize(self, saved: SavedUpload) -> Path:
         """Atomically move a validated upload into ``queued``."""
 
-        destination = self.queued / f"{saved.sha256}.xle"
+        destination = self.queued / f"{saved.sha256}{saved.suffix}"
         os.replace(saved.path, destination)
         return destination
 
     def move(self, sha256: str, source: str, destination: str) -> Path | None:
         """Move a file between states, tolerating a missing source."""
 
-        src = self.path(source, sha256)
-        dst = self.path(destination, sha256)
-        if src.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(src, dst)
-            return dst
-        return dst if dst.exists() else None
+        src = self.find_path(source, sha256)
+        if src is None:
+            return self.find_path(destination, sha256)
+        dst = self.path(destination, sha256, src.suffix)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(src, dst)
+        return dst
 
     def queued_files(self) -> list[Path]:
         if not self.queued.is_dir():
             return []
-        return sorted(self.queued.glob("*.xle"))
+        return sorted([*self.queued.glob("*.xle"), *self.queued.glob("*.json")])
 
     def cleanup_old(self, retention_days: int, *, state: str) -> int:
         """Delete files in ``processed`` or ``failed`` older than retention."""
@@ -137,7 +151,8 @@ class Spool:
             raise ValueError("cleanup only applies to processed or failed")
         cutoff = time.time() - retention_days * 86400
         removed = 0
-        for path in getattr(self, state).glob("*.xle"):
+        for path in [*getattr(self, state).glob("*.xle"),
+                     *getattr(self, state).glob("*.json")]:
             try:
                 if path.stat().st_mtime < cutoff:
                     path.unlink()

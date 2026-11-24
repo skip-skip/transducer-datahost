@@ -7,11 +7,12 @@ UI is a HoloViz Panel application mounted inside the FastAPI process
 the interaction and state design is in
 [dashboard-panel-design.md](dashboard-panel-design.md).
 
-> **Planned (Phase 10):** The v4 mappings and grouped logger points API described here
-> are unchanged for the current system. Phase 10 will add source-, parameter-,
-> fraction-, and detection-aware grouping through curated `observation.v_result` views;
-> it is **not implemented**. See
-> [roadmap.md](roadmap.md#phase-10--unified-results-schema-planned).
+> **Phase 10 (partial):** The v4 mappings and grouped logger points API described here
+> remain the current chart path. The read client has a `result_points()` method and the
+> color options include source type, parameter, fraction, detection flag, quality flag,
+> and method over `observation.v_result`, but charts still call `/points`. Source-aware
+> chart wiring and browser verification are pending. See
+> [roadmap.md](roadmap.md#phase-10--unified-results-schema).
 
 Production URL: `https://<INGEST_HOSTNAME>:8443/dashboard/`.
 

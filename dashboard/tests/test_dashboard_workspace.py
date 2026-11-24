@@ -1122,6 +1122,12 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
         "unit",
         "data_kind",
         "channel",
+        "source_type",
+        "parameter",
+        "fraction_type",
+        "detection_flag",
+        "quality_flag",
+        "method",
     ]
     assert shell.settings_publish is not None
     assert shell.settings_publish.label == "Published"
@@ -1270,6 +1276,33 @@ def test_publishing_a_mapping_change_writes_the_whole_mapping(
             }
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "color",
+    [
+        "source_type",
+        "parameter",
+        "fraction_type",
+        "detection_flag",
+        "quality_flag",
+        "method",
+    ],
+)
+def test_new_color_options_can_be_published_and_charted(
+    tmp_path, color: str
+) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_color.value = color
+    shell.settings_publish.clicks += 1
+
+    stored = store.load()["scenes"][0]["figures"][0]
+    assert stored["mappings"]["color"] == color
+    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Bokeh)
 
 
 def test_publishing_rejects_a_blank_label(tmp_path) -> None:

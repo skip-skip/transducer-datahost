@@ -8,6 +8,7 @@ separate process with the ingest role.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import uuid
@@ -21,6 +22,7 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Form,
     HTTPException,
     Request,
     Response,
@@ -37,6 +39,18 @@ from .spool import EmptyUpload, Spool, UploadTooLarge
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 STATUSES = {"queued", "processing", "done", "failed"}
+SOURCE_TYPES = frozenset(
+    {
+        "instrument_continuous",
+        "instrument_discrete",
+        "direct_observation",
+        "automated_sampler",
+        "lab_order",
+    }
+)
+JSON_SOURCE_TYPES = frozenset(
+    {"instrument_discrete", "direct_observation", "automated_sampler", "lab_order"}
+)
 MAX_LIST_LIMIT = 500
 
 logger = logging.getLogger("transducer.ingest.api")
@@ -50,6 +64,34 @@ def sanitize_filename(value: str | None) -> str:
         if character.isprintable() and character not in '\\/:*?"<>|'
     )
     return name[:255] or "upload.xle"
+
+
+def _validate_json_shape(document: Any, source_type: str) -> str | None:
+    """Return a validation error for structurally incomplete JSON payloads."""
+
+    if not isinstance(document, dict):
+        return "JSON upload must contain an object"
+    if not document.get("location"):
+        return "JSON upload requires location"
+    results = document.get("results")
+    if not isinstance(results, list) or not results:
+        return "JSON upload requires a non-empty results list"
+    if source_type == "direct_observation":
+        if not document.get("observer"):
+            return "direct_observation requires observer"
+    elif source_type in ("instrument_discrete", "automated_sampler"):
+        if not document.get("serial_number"):
+            return f"{source_type} requires serial_number"
+    elif source_type == "lab_order":
+        if not isinstance(document.get("lab_order"), dict):
+            return "lab_order requires a lab_order object"
+        if not isinstance(document.get("collection_source"), dict):
+            return "lab_order requires a collection_source object"
+        if not document.get("sample_reference"):
+            return "lab_order requires sample_reference"
+        if not document.get("collected_at"):
+            return "lab_order requires collected_at"
+    return None
 
 
 def _jsonable_job(job: dict[str, Any]) -> dict[str, Any]:
@@ -144,15 +186,33 @@ def create_app(settings: IngestSettings | None = None) -> FastAPI:
     def upload(
         request: Request,
         file: UploadFile = File(...),
+        source_type: str = Form("instrument_continuous"),
         identity: TokenIdentity = Depends(require_token),
         conn: Connection = Depends(get_conn),
     ) -> JSONResponse:
         filename = sanitize_filename(file.filename)
-        if not filename.lower().endswith(".xle"):
-            raise HTTPException(status_code=400, detail="only .xle files are accepted")
+        is_json = filename.lower().endswith(".json")
+        if not filename.lower().endswith(".xle") and not is_json:
+            raise HTTPException(status_code=400, detail="only .xle and .json files are accepted")
+        if source_type not in SOURCE_TYPES:
+            raise HTTPException(status_code=400, detail="invalid source_type")
+        if is_json and source_type not in JSON_SOURCE_TYPES:
+            raise HTTPException(
+                status_code=400,
+                detail="JSON uploads require a field, sampler, or lab source_type",
+            )
+        if not is_json and source_type != "instrument_continuous":
+            raise HTTPException(
+                status_code=400,
+                detail=".xle uploads must use source_type instrument_continuous",
+            )
 
         try:
-            saved = spool.save_stream(file.file, settings.max_upload_bytes)
+            saved = spool.save_stream(
+                file.file,
+                settings.max_upload_bytes,
+                suffix=".json" if is_json else ".xle",
+            )
         except UploadTooLarge as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except EmptyUpload as exc:
@@ -161,12 +221,24 @@ def create_app(settings: IngestSettings | None = None) -> FastAPI:
             logger.exception("spool write failed")
             raise HTTPException(status_code=500, detail="spool write failed") from exc
 
+        finalized = False
         try:
-            if not spool.is_complete(saved.path):
+            if not is_json and not spool.is_complete(saved.path):
                 raise HTTPException(
                     status_code=400,
                     detail="upload is incomplete: final content must be </Body_xle>",
                 )
+            if is_json:
+                try:
+                    document = json.loads(saved.path.read_bytes().decode("utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    raise HTTPException(
+                        status_code=400, detail="JSON upload is not valid UTF-8 JSON"
+                    ) from None
+                error = _validate_json_shape(document, source_type)
+                if error is not None:
+                    saved.path.unlink(missing_ok=True)
+                    raise HTTPException(status_code=400, detail=error)
 
             existing = jobs.get_job_by_sha(conn, saved.sha256)
             if existing is not None:
@@ -177,6 +249,7 @@ def create_app(settings: IngestSettings | None = None) -> FastAPI:
                 )
 
             spool.finalize(saved)
+            finalized = True
             source_ip = request.client.host if request.client else None
             job, created = jobs.enqueue_job(
                 conn,
@@ -185,6 +258,7 @@ def create_app(settings: IngestSettings | None = None) -> FastAPI:
                 byte_size=saved.byte_size,
                 source_client=identity.label,
                 source_ip=source_ip,
+                source_type=source_type,
             )
             conn.commit()
 
@@ -217,8 +291,12 @@ def create_app(settings: IngestSettings | None = None) -> FastAPI:
             saved.path.unlink(missing_ok=True)
             raise
         except Exception:
-            # The file may already be in queued/. The worker's orphan sweep
-            # reconciles it on the next start.
+            # Do not leave a queued orphan that the worker could mistake for a
+            # recoverable job with the wrong source type.
+            if finalized:
+                queued = spool.find_path("queued", saved.sha256)
+                if queued is not None:
+                    queued.unlink(missing_ok=True)
             saved.path.unlink(missing_ok=True)
             logger.exception("enqueue failed")
             raise HTTPException(

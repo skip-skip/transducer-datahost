@@ -48,8 +48,8 @@ entry for `db`, `ingest-api`, `ingest-worker`, `read-api`, or `dashboard`.
 |---|---|---|
 | `transducer_admin` | Owner; DDL and maintenance | Provisioning and the `migrate` service only |
 | `transducer_upload` | `SELECT`/`INSERT`/`UPDATE` on `ingest.job`, `SELECT` on `ingest.worker_heartbeat`, `EXECUTE` on `ingest.file_known()`, `USAGE`/`SELECT` on `ingest` sequences; no domain tables, no `DELETE`, no DDL | Ingest API |
-| `transducer_ingest` | `SELECT`/`INSERT`/`UPDATE` on the five domain base tables and the `ingest` queue/heartbeat; `USAGE`/`SELECT` on sequences; no `DELETE`, `TRUNCATE`, or DDL | Ingest worker/loader |
-| `transducer_read` | `SELECT` on `logger`, `location`, `series`, `reading`, and the three read views; no direct `import_file` access, no `ingest` access, no sequences, no writes | Read API |
+| `transducer_ingest` | `SELECT`/`INSERT`/`UPDATE` on the legacy domain tables, observation source/result tables, and the `ingest` queue/heartbeat; `USAGE`/`SELECT` on sequences; no `DELETE`, `TRUNCATE`, or DDL | Ingest worker/loader |
+| `transducer_read` | `SELECT` on the legacy tables/views plus `observation` reference tables and `v_result` (not base `result`); no direct `import_file` access, no `ingest` access, no sequences, no writes | Read API |
 
 The dashboard service has **no database role and no database credentials**. It calls the
 read API with the browser user's read token and stores its own JSON state on the
@@ -60,13 +60,15 @@ Rules:
 - Application roles never own objects.
 - `transducer_read` has no direct access to `import_file`; the curated `v_import` view
   exposes the audit fields, including `error`.
-- `transducer_upload` cannot read domain tables. `ingest.file_known()` is a
-  `SECURITY DEFINER` function that returns only a boolean, so the upload API can answer
-  `HEAD /v1/files/{sha}` without `SELECT` on `import_file`.
+- `transducer_upload` cannot read domain tables and has no `USAGE` on `observation`.
+  `ingest.file_known()` is a `SECURITY DEFINER` function that returns only a boolean, so
+  the upload API can answer `HEAD /v1/files/{sha}` for hashes in `ingest.job`,
+  `observation.source_file`, or `transducer.import_file` without `SELECT` on domain tables.
 - Passwords are generated, stored in the secret store / `.env` on the VM, and rotated.
 - No shared superuser credentials in application config.
 - Role `search_path` is pinned: upload sees `pg_catalog, ingest`; worker sees
-  `pg_catalog, transducer, ingest`; read sees `pg_catalog, transducer`.
+  `pg_catalog, observation, transducer, ingest`; read sees
+  `pg_catalog, observation, transducer`.
 
 ## 4. Authentication
 
@@ -158,7 +160,7 @@ thresholds and suppression behavior.
 
 | Signal | Source | Action |
 |---|---|---|
-| Ingest failures | `ingest.job.status = 'failed'` or `import_file.status = 'error'` | Alert ingest owner |
+| Ingest failures | `ingest.job.status = 'failed'`, `import_file.status = 'error'`, or `observation.source_file.status = 'error'` | Alert ingest owner |
 | Worker stopped | `ingest.worker_heartbeat` older than `WORKER_HEARTBEAT_TIMEOUT_SECONDS` | Alert; Compose healthcheck marks the worker unhealthy |
 | Upload rejected | Ingest API 4xx/5xx logs | Investigate token, certificate, or file |
 | DB disk usage | Host metrics | Alert at 80% |
@@ -184,4 +186,4 @@ thresholds and suppression behavior.
 - [ ] Automated backups verified by restore.
 - [ ] OS and image security updates scheduled.
 - [ ] API CORS limited and pagination enforced.
-- [ ] Audit trail (`import_file`, `ingest.job`) retained.
+- [ ] Audit trail (`import_file`, `observation.source_file`, `ingest.job`) retained.

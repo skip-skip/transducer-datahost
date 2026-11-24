@@ -202,8 +202,8 @@ UPLOAD_SEARCH_PATH=$(role_psql "$UPLOAD_USER" "$UPLOAD_PASSWORD" -Atc "SHOW sear
 INGEST_SEARCH_PATH=$(role_psql "$INGEST_USER" "$INGEST_PASSWORD" -Atc "SHOW search_path;")
 READ_SEARCH_PATH=$(role_psql "$READ_USER" "$READ_PASSWORD" -Atc "SHOW search_path;")
 check_equal "upload search_path is pg_catalog, ingest" 'pg_catalog, ingest' "$UPLOAD_SEARCH_PATH"
-check_equal "ingest search_path is pg_catalog, transducer, ingest" 'pg_catalog, transducer, ingest' "$INGEST_SEARCH_PATH"
-check_equal "read search_path is pg_catalog, transducer" 'pg_catalog, transducer' "$READ_SEARCH_PATH"
+check_equal "ingest search_path is pg_catalog, observation, transducer, ingest" 'pg_catalog, observation, transducer, ingest' "$INGEST_SEARCH_PATH"
+check_equal "read search_path is pg_catalog, observation, transducer" 'pg_catalog, observation, transducer' "$READ_SEARCH_PATH"
 
 check_bool "upload cannot create schemas" 'f' \
     "SELECT has_database_privilege('$UPLOAD_USER', current_database(), 'CREATE');"

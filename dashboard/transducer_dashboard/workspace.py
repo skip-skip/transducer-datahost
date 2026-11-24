@@ -105,6 +105,12 @@ COLOR_OPTIONS = {
     "Unit": "unit",
     "Data kind": "data_kind",
     "Channel": "channel",
+    "Source type": "source_type",
+    "Parameter": "parameter",
+    "Fraction type": "fraction_type",
+    "Detection flag": "detection_flag",
+    "Quality flag": "quality_flag",
+    "Method": "method",
 }
 
 # The notice is an HTML pane too, so it carries its own stylesheet. Fixing it to

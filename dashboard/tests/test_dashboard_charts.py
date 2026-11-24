@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
 from bokeh.models import GlyphRenderer, HoverTool
 
 from transducer_dashboard import charts
@@ -148,6 +149,30 @@ def test_chart_groups_uses_selected_columns_and_sorts_groups() -> None:
     assert [group[0] for group in groups] == ["a", "b"]
     assert groups[0][2] == [1.0]
     assert groups[0][1][0].astimezone(ZoneInfo("UTC")).hour == 6
+
+
+@pytest.mark.parametrize(
+    "color_column",
+    [
+        "source_type",
+        "parameter",
+        "fraction_type",
+        "detection_flag",
+        "quality_flag",
+        "method",
+    ],
+)
+def test_chart_groups_accepts_the_result_color_columns(color_column: str) -> None:
+    rows = [
+        {"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "logger"},
+        {"ts": "2026-11-10T01:00:00", "value": 2.0, "group": "lab"},
+    ]
+
+    groups = charts.chart_groups(
+        rows, site_timezone=SITE_TZ, color_column=color_column
+    )
+
+    assert [group[0] for group in groups] == ["lab", "logger"]
 
 
 def test_chart_groups_rejects_unknown_columns() -> None:
