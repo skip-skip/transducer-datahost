@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import math
 import os
+import struct
 import tempfile
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -84,6 +86,30 @@ SERIES = [
     },
 ]
 SERIES_BY_LOCATION = {1: [10, 11], 2: [12], 3: []}
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + kind
+        + data
+        + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    )
+
+
+def _demo_png(rows: list[dict[str, Any]]) -> bytes:
+    """Return a small deterministic PNG for the local-only fake client."""
+
+    width, height = 64, 32
+    color = bytes((70, 130, 180)) if rows else bytes((200, 200, 200))
+    scanlines = b"".join(b"\x00" + color * width for _ in range(height))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", header)
+        + _png_chunk(b"IDAT", zlib.compress(scanlines))
+        + _png_chunk(b"IEND", b"")
+    )
 
 
 class FakeReadClient:
@@ -258,6 +284,21 @@ class FakeReadClient:
                     }
                 )
         return rows
+
+    def chart_png(self, token: str, *, params: dict[str, Any]) -> bytes:
+        """Return a deterministic stand-in for the rendered chart endpoint."""
+
+        rows = self.grouped_points(
+            token,
+            start=params["start"],
+            end=params["end"],
+            points=params["points"],
+            tz=params.get("tz", "local"),
+            group_by=params.get("group_by"),
+            y=params.get("y", "value"),
+            aggregation=params.get("aggregation", "mean"),
+        )
+        return _demo_png(rows)
 
     @staticmethod
     def _group_value(series: dict[str, Any], group_by: str | None) -> str:

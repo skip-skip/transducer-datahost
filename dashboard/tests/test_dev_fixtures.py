@@ -139,6 +139,25 @@ def test_fake_grouped_points_rejects_invalid_y_and_aggregation() -> None:
     assert "y" in str(excinfo.value)
 
 
+def test_fake_chart_png_returns_a_png() -> None:
+    client = FakeReadClient()
+
+    image = client.chart_png(
+        "dev",
+        params={
+            "start": "2026-11-11T12:00:00",
+            "end": "2026-11-18T12:00:00",
+            "points": 12,
+            "tz": "local",
+            "x": "ts",
+            "y": "value",
+            "aggregation": "mean",
+        },
+    )
+
+    assert image.startswith(b"\x89PNG\r\n\x1a\n")
+
+
 def test_build_shell_seeds_a_demo_scene(tmp_path) -> None:
     shell = build_shell(tmp_path, seed=True)
 

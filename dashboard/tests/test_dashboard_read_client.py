@@ -179,6 +179,71 @@ def test_grouped_points_forwards_y_and_aggregation() -> None:
     assert seen["aggregation"] == "sum"
 
 
+def test_chart_png_forwards_params_and_returns_bytes() -> None:
+    seen = {}
+    png = b"\x89PNG\r\n\x1a\nimage"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/charts/timeseries.png"
+        seen.update(request.url.params)
+        assert request.headers.get("authorization") == "Bearer secret"
+        return httpx.Response(200, content=png, headers={"content-type": "image/png"})
+
+    client = make_client(handler)
+
+    result = client.chart_png(
+        "secret",
+        params={
+            "start": "a",
+            "end": "b",
+            "points": 50,
+            "x": "ts_utc",
+            "group_by": "identification",
+            "width": 640,
+        },
+    )
+
+    assert result == png
+    assert dict(seen) == {
+        "start": "a",
+        "end": "b",
+        "points": "50",
+        "x": "ts_utc",
+        "group_by": "identification",
+        "width": "640",
+    }
+
+
+def test_chart_png_treats_204_as_no_data() -> None:
+    client = make_client(lambda request: httpx.Response(204))
+
+    assert client.chart_png("t", params={"start": "a"}) is None
+
+
+def test_chart_png_rejects_a_non_png_response() -> None:
+    client = make_client(
+        lambda request: httpx.Response(200, json={"detail": "wrong endpoint"})
+    )
+
+    with pytest.raises(ReadApiError) as excinfo:
+        client.chart_png("t", params={"start": "a"})
+
+    assert "non-PNG" in str(excinfo.value)
+
+
+def test_chart_png_rejects_an_invalid_png_signature() -> None:
+    client = make_client(
+        lambda request: httpx.Response(
+            200, content=b"not-a-png", headers={"content-type": "image/png"}
+        )
+    )
+
+    with pytest.raises(ReadApiError) as excinfo:
+        client.chart_png("t", params={"start": "a"})
+
+    assert "invalid PNG" in str(excinfo.value)
+
+
 def test_result_points_forwards_window_filters_and_nondetects() -> None:
     seen = {}
 

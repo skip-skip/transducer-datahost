@@ -119,7 +119,9 @@ attached only to internal networks.
 8. The job records the final status and `file_id`; the spool file moves to
    `processed/` or `failed/`.
 9. Consumers read legacy endpoints or `/results/points` over `v_result` with their own
-   bearer token.
+   bearer token. The dashboard asks the read API for finished PNGs via
+   `/charts/timeseries.png`, which renders legacy `/points` buckets with the optional
+   `geofig-engine` extra inside the API process.
 
 ## 6. Deployment topology
 
@@ -136,10 +138,12 @@ attached only to internal networks.
 - `ingest-worker`: single-writer queue worker using `transducer_ingest`; reuses
   `parse_xle`, `validate`, `load`, and dispatches to the observation JSON loaders.
 - `read-api`: FastAPI read-only service using `transducer_read`, including
-  `/results/points` over `observation.v_result`.
-- `dashboard`: FastAPI + HoloViz Panel + Bokeh service with no database role. It
-  forwards the browser's read token to `read-api` and persists shared scenes and per-user
-  UI state in `state.json` on the `dashboard_state` volume.
+  `/results/points` over `observation.v_result` and optional server-side rendering of
+  `/charts/timeseries.png` with `geofig-engine`.
+- `dashboard`: FastAPI + HoloViz Panel service with no database role and no client chart
+  code. It displays PNG bytes returned by `read-api`, forwards the browser's read token,
+  and persists shared scenes and per-user UI state in `state.json` on the
+  `dashboard_state` volume.
 - `caddy`: TLS terminator and path router for `/ingest/*`, `/api/*`, and `/dashboard/*`.
   The only service with a published port, and the only member of the non-internal `edge`
   network.
@@ -175,7 +179,7 @@ directly.
 | XML parsing | `defusedxml` / `lxml` | Safe parsing of external files |
 | DB driver | `psycopg` 3 | Fast bulk `COPY`, modern API |
 | Read API | FastAPI | Typed endpoints, OpenAPI docs, easy read-only surface |
-| Dashboard | FastAPI + Panel + Bokeh | Python-only gridded UI mounted in FastAPI; no Node build step |
+| Dashboard | FastAPI + Panel | Python-only gridded UI mounted in FastAPI; no client chart code or Node build step |
 | Dashboard state | JSON file on a volume | No new tables or roles; atomic writes and a file lock |
 | Time zone handling | Postgres `AT TIME ZONE` | Correct local/UTC conversion at query time |
 | Migrations | Small SQL runner | Versioned, checksummed, no heavy dependency |

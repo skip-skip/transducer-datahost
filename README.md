@@ -100,8 +100,8 @@ dashboard signs in with a read API token and never receives a database credentia
 | `db/migrations/` | Versioned SQL applied to existing databases by the migrate runner, including `0002_observations.sql` | Implemented (locally) |
 | `db/tests/` | Phase 1 and observation acceptance checks (`verify_phase1.sh`, `verify_observations.sh`) | Implemented (locally) |
 | `ingest/` | `.xle` parser/loader plus observation typed-result loaders, upload API, queue worker, uploader CLI, and migration runner | Implemented |
-| `api/` | Read-only FastAPI service, including `GET /api/results/points` | Implemented |
-| `dashboard/` | Dashboard service: read-token auth, JSON scene state, Panel/Bokeh figures with v4 mappings | Implemented (browser verification pending) |
+| `api/` | Read-only FastAPI service, including `GET /api/results/points` and optional server-rendered PNG charts | Implemented |
+| `dashboard/` | Dashboard service: read-token auth, JSON scene state, Panel figures showing API-rendered PNGs with v4 mappings | Implemented (browser verification pending) |
 | `caddy/` | TLS reverse proxy configuration and image | Implemented |
 | `certs/` | Local TLS certificate instructions (certificates not committed) | Instructions |
 | `scripts/` | Manual upload, migration, backup, restore, and healthcheck helpers | Implemented |

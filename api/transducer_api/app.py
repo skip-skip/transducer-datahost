@@ -8,23 +8,30 @@ routes.
 from __future__ import annotations
 
 import ipaddress
+import json
 import math
+import time
+from collections import OrderedDict
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg import Connection
 from psycopg.rows import dict_row
 
+from . import geofig_charts
 from .auth import TokenIdentity, TokenRegistry, make_bearer_dependency
 from .settings import ReadSettings
 
 TZ_CHOICES = {"local", "utc"}
+CHART_CACHE_TTL_SECONDS = 60
+CHART_CACHE_MAX_ENTRIES = 64
+CHART_CACHE_CONTROL = f"private, max-age={CHART_CACHE_TTL_SECONDS}"
 IMPORT_STATUSES = {
     "imported",
     "warning",
@@ -133,6 +140,35 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             allow_methods=["GET"],
             allow_headers=["Authorization"],
         )
+
+    # Charts are expensive to render and identical requests repeat when a scene
+    # opens. The cache is per-app instance, keyed only by request parameters
+    # (never by credential), and bounded so a busy scene cannot grow without
+    # limit.
+    chart_cache: OrderedDict[str, tuple[float, bytes | None]] = OrderedDict()
+
+    def _chart_cache_get(key: str) -> tuple[bytes | None, bool]:
+        item = chart_cache.get(key)
+        if item is None:
+            return None, False
+        expires_at, image = item
+        if expires_at <= time.monotonic():
+            chart_cache.pop(key, None)
+            return None, False
+        chart_cache.move_to_end(key)
+        return image, True
+
+    def _chart_cache_put(key: str, image: bytes | None) -> None:
+        chart_cache[key] = (time.monotonic() + CHART_CACHE_TTL_SECONDS, image)
+        chart_cache.move_to_end(key)
+        while len(chart_cache) > CHART_CACHE_MAX_ENTRIES:
+            chart_cache.popitem(last=False)
+
+    def _chart_response(image: bytes | None) -> Response:
+        headers = {"Cache-Control": CHART_CACHE_CONTROL}
+        if image is None:
+            return Response(status_code=204, headers=headers)
+        return Response(content=image, media_type="image/png", headers=headers)
 
     def get_conn() -> Generator[Connection, None, None]:
         conn = settings.database.connect()
@@ -749,6 +785,130 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             "tz": tz,
             "data": _rows(rows),
         }
+
+    @router.get("/charts/timeseries.png")
+    def timeseries_png(
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        x: str = "ts",
+        group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        width: int = 900,
+        height: int = 300,
+        title: str | None = None,
+        x_label: str = "Time",
+        y_label: str = "Value",
+        conn: Connection = Depends(get_conn),
+    ) -> Response:
+        """Render the legacy grouped-points query into a PNG with geofig."""
+
+        if x not in geofig_charts.X_COLUMNS:
+            raise HTTPException(status_code=400, detail="x must be ts or ts_utc")
+        if not geofig_charts.MIN_WIDTH <= width <= geofig_charts.MAX_WIDTH:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "width must be between "
+                    f"{geofig_charts.MIN_WIDTH} and {geofig_charts.MAX_WIDTH}"
+                ),
+            )
+        if not geofig_charts.MIN_HEIGHT <= height <= geofig_charts.MAX_HEIGHT:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "height must be between "
+                    f"{geofig_charts.MIN_HEIGHT} and {geofig_charts.MAX_HEIGHT}"
+                ),
+            )
+        if any(
+            len(label) > 120
+            for label in (title or "", x_label, y_label)
+        ):
+            raise HTTPException(
+                status_code=400, detail="title, x_label and y_label must be <= 120 chars"
+            )
+
+        cache_params: dict[str, Any] = {
+            "start": start,
+            "end": end,
+            "points": points,
+            "tz": tz,
+            "x": x,
+            "group_by": group_by,
+            "y": y,
+            "aggregation": aggregation,
+            "series_id": series_id,
+            "serial": serial,
+            "channel": channel,
+            "identification": identification,
+            "unit": unit,
+            "location_id": location_id,
+            "location": location,
+            "data_kind": data_kind,
+            "width": width,
+            "height": height,
+            "title": title,
+            "x_label": x_label,
+            "y_label": y_label,
+            "site_timezone": settings.site_timezone,
+        }
+        cache_key = json.dumps(
+            cache_params, sort_keys=True, separators=(",", ":"), default=str
+        )
+        cached, hit = _chart_cache_get(cache_key)
+        if hit:
+            return _chart_response(cached)
+
+        payload = grouped_points(
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            group_by=group_by,
+            y=y,
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+        rows = payload["data"]
+        if not rows:
+            _chart_cache_put(cache_key, None)
+            return _chart_response(None)
+        try:
+            image = geofig_charts.render_timeseries_png(
+                rows,
+                site_timezone=settings.site_timezone,
+                x_column=x,
+                y_column=y,
+                color_column=group_by,
+                title=title,
+                x_label=x_label,
+                y_label=y_label,
+                width=width,
+                height=height,
+            )
+        except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            raise HTTPException(status_code=500, detail="chart rendering failed") from exc
+        _chart_cache_put(cache_key, image)
+        return _chart_response(image)
 
     @router.get("/results/points")
     def result_points(

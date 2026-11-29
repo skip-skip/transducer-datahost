@@ -1,3 +1,4 @@
+import base64
 import json
 from datetime import datetime
 from typing import Any
@@ -78,10 +79,16 @@ POINTS = [
     },
 ]
 
+# A valid 1x1 PNG; Panel rejects a bare signature that is not decodable.
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4"
+    "nGNwa9ryHwAFCgJ87eyfTQAAAABJRU5ErkJggg=="
+)
+
 
 class FakeReadClient:
     def __init__(self) -> None:
-        self.grouped_calls: list[dict[str, Any]] = []
+        self.chart_calls: list[dict[str, Any]] = []
 
     def whoami(self, token: str) -> str:
         return "alice"
@@ -116,30 +123,11 @@ class FakeReadClient:
     ) -> list[dict]:
         return [dict(row) for row in POINTS]
 
-    def grouped_points(
-        self,
-        token: str,
-        *,
-        start: str,
-        end: str,
-        points: int,
-        tz: str = "local",
-        group_by: str | None = None,
-        y: str = "value",
-        aggregation: str = "mean",
-    ) -> list[dict]:
-        self.grouped_calls.append(
-            {
-                "start": start,
-                "end": end,
-                "points": points,
-                "tz": tz,
-                "group_by": group_by,
-                "y": y,
-                "aggregation": aggregation,
-            }
-        )
-        return [dict(row) for row in POINTS]
+    def chart_png(
+        self, token: str, *, params: dict[str, Any]
+    ) -> bytes | None:
+        self.chart_calls.append(dict(params))
+        return PNG
 
 
 def make_shell(
@@ -1302,7 +1290,7 @@ def test_new_color_options_can_be_published_and_charted(
 
     stored = store.load()["scenes"][0]["figures"][0]
     assert stored["mappings"]["color"] == color
-    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Bokeh)
+    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Image)
 
 
 def test_publishing_rejects_a_blank_label(tmp_path) -> None:
@@ -1344,7 +1332,7 @@ def test_changing_a_mapping_refreshes_the_chart(tmp_path) -> None:
     shell.settings_aggregation.value = "sum"
 
     chart = shell.figure_cards[figure["id"]].chart
-    assert isinstance(chart, pn.pane.Bokeh)
+    assert isinstance(chart, pn.pane.Image)
     assert shell._drafts[figure["id"]]["mappings"]["aggregation"] == "sum"
     stored = store.load()["scenes"][0]["figures"][0]
     assert stored["mappings"]["aggregation"] == "mean"
@@ -1378,7 +1366,7 @@ def test_deleting_a_figure_requires_confirmation(tmp_path) -> None:
     assert "Select a figure" in shell.settings_body.objects[0].object
 
 
-def test_a_draft_selection_renders_a_bokeh_chart(tmp_path) -> None:
+def test_a_draft_selection_renders_an_image_chart(tmp_path) -> None:
     shell, store = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
@@ -1386,7 +1374,7 @@ def test_a_draft_selection_renders_a_bokeh_chart(tmp_path) -> None:
 
     shell.settings_color.value = "series"
 
-    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Bokeh)
+    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Image)
     assert store.load()["scenes"][0]["figures"][0]["mappings"]["color"] == (
         "identification"
     )
@@ -1404,14 +1392,17 @@ def test_a_chart_requests_the_configured_window_and_point_cap(
 
     shell.load_charts(shell.selected_scene_id)  # type: ignore[arg-type]
 
-    calls = shell.client.grouped_calls
+    calls = shell.client.chart_calls
     assert calls
     last = calls[-1]
     assert last["points"] == 2000
     assert last["tz"] == "local"
+    assert last["x"] == "ts"
     assert last["group_by"] == "identification"
     assert last["y"] == "value"
     assert last["aggregation"] == "mean"
+    assert last["x_label"] == "Time"
+    assert last["y_label"] == "Value"
     span = datetime.fromisoformat(last["end"]) - datetime.fromisoformat(
         last["start"]
     )
@@ -1424,7 +1415,7 @@ def test_a_figure_without_data_shows_an_inline_message(tmp_path, monkeypatch) ->
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    monkeypatch.setattr(shell.client, "grouped_points", lambda *args, **kwargs: [])
+    monkeypatch.setattr(shell.client, "chart_png", lambda *args, **kwargs: None)
     shell.settings_aggregation.value = "count"
 
     chart = shell.figure_cards[figure["id"]].chart
@@ -1441,7 +1432,7 @@ def test_a_failed_chart_load_does_not_break_the_scene(tmp_path, monkeypatch) -> 
     def fail(*args, **kwargs):
         raise ReadApiError(502, "read API is unreachable")
 
-    monkeypatch.setattr(shell.client, "grouped_points", fail)
+    monkeypatch.setattr(shell.client, "chart_png", fail)
     shell.settings_aggregation.value = "count"
 
     chart = shell.figure_cards[figure["id"]].chart
@@ -1468,8 +1459,8 @@ def test_opening_a_scene_loads_a_chart_for_every_figure(tmp_path) -> None:
 
     shell.refresh()
 
-    assert isinstance(shell.figure_cards[first["id"]].chart, pn.pane.Bokeh)
-    assert isinstance(shell.figure_cards[second["id"]].chart, pn.pane.Bokeh)
+    assert isinstance(shell.figure_cards[first["id"]].chart, pn.pane.Image)
+    assert isinstance(shell.figure_cards[second["id"]].chart, pn.pane.Image)
 
 
 def test_a_new_figure_renders_a_chart_with_the_default_mappings(tmp_path) -> None:
@@ -1479,7 +1470,7 @@ def test_a_new_figure_renders_a_chart_with_the_default_mappings(tmp_path) -> Non
     assert figure is not None
 
     chart = shell.figure_cards[figure["id"]].chart
-    assert isinstance(chart, pn.pane.Bokeh)
+    assert isinstance(chart, pn.pane.Image)
     assert figure["mappings"] == {
         "x": "ts",
         "y": "value",

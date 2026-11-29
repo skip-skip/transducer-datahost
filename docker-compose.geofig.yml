@@ -1,0 +1,13 @@
+# Test-only overlay for the geofig branch. The default compose file and API
+# image stay free of geofig; this overlay swaps in the image that installs the
+# optional `geofig` extra from TestPyPI.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.geofig.yml config
+#   docker compose -f docker-compose.yml -f docker-compose.geofig.yml build
+#   docker compose -f docker-compose.yml -f docker-compose.geofig.yml up -d
+
+services:
+  read-api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile.geofig

@@ -499,8 +499,8 @@ empty. The SHA remains the stable cross-schema link through `ingest.file_known()
 references `observation.source_file`, and `ingest.file_known()` checks `ingest.job`,
 `observation.source_file`, and `transducer.import_file`. The curated `observation.v_result`
 view and `GET /api/results/points` exist. The dashboard client has a `result_points()`
-method and extra color options, but charts still call `/points`; source-aware chart wiring
-is pending.
+method and extra color options, but charts still render legacy `/points` buckets through
+`GET /charts/timeseries.png`; source-aware chart wiring is pending.
 
 ### 11.10 Timestamps
 

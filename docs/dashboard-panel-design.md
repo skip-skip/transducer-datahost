@@ -584,24 +584,25 @@ grid is discarded. The selected scene is stored in per-user UI state.
 
 ## 8. Chart specification
 
-- Bokeh `figure` wrapped in `pn.pane.Bokeh` with `sizing_mode="stretch_both"`.
-- Data comes from `ReadClient.grouped_points(...)`, which calls `GET /points`
-  with the figure's `mappings.color` as `group_by` and forwards `mappings.y`
-  (`value`) and `mappings.aggregation` (default `mean`), the global window from
-  `DASHBOARD_DEFAULT_WINDOW_DAYS`, the site time zone, and
-  `DASHBOARD_MAX_POINTS`. The points budget is shared across groups.
-- `GET /points` whitelists `y=value` and validates `aggregation` against `mean`,
-  `min`, `max`, `count`, and `sum`; it computes the selected aggregation per
-  bucket into the `value` field and echoes `y` and `aggregation`, while keeping
-  `ts`, `ts_utc`, `group`, and the existing compatibility fields.
-- `mappings.x` chooses the row field used for the x value; `mappings.y` is `value`
-  and `mappings.aggregation` selects the reducer behind the plotted `value`.
-  `x_label` and `y_label` are applied to the axes. A hover tooltip shows the
-  mapped x and y values.
-- Color grouping draws one colored `line` glyph per distinct `group` value:
-  group values `a`/`b`/`c` create three lines. The legend is shown when there is
-  more than one group; `color = none` draws a single ungrouped line.
-- An empty window shows "No data available." A failed chart shows an inline
+- PNG bytes from `GET /charts/timeseries.png` wrapped in `pn.pane.Image` with
+  `sizing_mode="stretch_both"`. No Bokeh figure is built in the dashboard.
+- Data comes from `ReadClient.chart_png(...)`, which calls the PNG endpoint with
+  the figure's `mappings.color` as `group_by` and forwards `mappings.x`,
+  `mappings.y` (`value`), `mappings.aggregation` (default `mean`), `x_label`/
+  `y_label`, the global window from `DASHBOARD_DEFAULT_WINDOW_DAYS`, the site time
+  zone, and `DASHBOARD_MAX_POINTS`. The points budget is shared across groups.
+- The endpoint reuses the `/points` whitelists and bucketing: `y=value` and
+  `aggregation` in `mean`, `min`, `max`, `count`, `sum`. It renders the fixed
+  `geofig-engine` `timeseries` template in the API process under a lock and
+  returns `image/png` with a 60-second private cache lifetime.
+- `mappings.x` chooses `ts` or `ts_utc`; `mappings.y` is `value` and
+  `mappings.aggregation` selects the reducer behind the plotted `value`.
+  `x_label` and `y_label` are applied to the axes. The rendered image has no
+  client-side hover tooltip.
+- Color grouping draws one colored line per distinct `group` value: group values
+  `a`/`b`/`c` create three lines. The legend is included in the image when there
+  is more than one group; `color = none` draws a single ungrouped line.
+- `204 No Content` shows "No data available." A failed chart shows an inline
   error and does not break the scene.
 - Charts for every figure in the selected scene are loaded on scene open. Lazy
   viewport loading is a follow-up.
@@ -642,8 +643,9 @@ Automated:
   selection cleanup.
 - FastAPI auth, health, security headers, Panel mount, and `root_path`.
 - Panel app construction and callbacks with a fake session and read client.
-- Chart builder with sample grouped rows, mappings, and axis labels.
-- Read-client `grouped_points` and settings tests.
+- Read-client `chart_png` parameter forwarding, `204`, and invalid-PNG handling.
+- API renderer normalization, grouping, PNG output, authentication, and cache tests.
+- Workspace image-pane, empty-data, and failed-chart tests.
 
 Manual browser checklist:
 
@@ -687,9 +689,9 @@ asset.
 5. **Grid canvas:** `SceneGrid`, ribbon drag/click, selection, layout
    persistence, the bottom-right lock toggle, and canvas painting.
 6. **Figure settings and charts:** title/axis labels/mappings/delete, the
-   session-local draft and publish/conflict flow, grouped `GET /points` with
-   `ReadClient.grouped_points(...)`, colored Bokeh lines with a legend when
-   multiple groups exist, loading and error states.
+   session-local draft and publish/conflict flow, `GET /charts/timeseries.png`
+   with `ReadClient.chart_png(...)`, API-rendered colored lines with a legend
+   when multiple groups exist, loading and error states.
 7. **Hardening:** cookie validation, CSP, in-process lock, restart/restore
    coverage.
 8. **Docs closeout:** rewrite `dashboard.md`, update `dashboard/README.md`, and

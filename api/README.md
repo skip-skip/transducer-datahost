@@ -17,6 +17,7 @@ Base URL in production: `https://<INGEST_HOSTNAME>:8443/api`.
 | GET | `/series?serial=&identification=&unit=&data_kind=` | Channel/series metadata |
 | GET | `/series/{id}` | One series with reading count and first/last timestamps |
 | GET | `/points?start=&end=&points=&tz=local\|utc&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum` | Bucketed, aggregated points across all series, optionally grouped |
+| GET | `/charts/timeseries.png?start=&end=&points=&tz=local\|utc&x=ts\|ts_utc&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum&width=&height=&title=&x_label=&y_label=` | Server-rendered PNG of the legacy `/points` buckets |
 | GET | `/series/{id}/points?start=&end=&points=&tz=local\|utc` | Bucketed points for one series; kept for compatibility |
 | GET | `/readings?start=&end=&serial=&channel=&identification=&unit=&location=&series_id=&data_kind=&tz=local\|utc` | Time-series data |
 | GET | `/readings/latest?serial=&channel=&data_kind=` | Most recent reading per series |
@@ -41,13 +42,26 @@ still carries `ts`, `ts_utc`, `group`, and the existing `min_value`, `max_value`
 fields for compatibility, plus series metadata. `tz` selects the timestamp representation
 (`local` or `utc`). The usual `READ_MAX_WINDOW_DAYS` limit applies.
 
+`/charts/timeseries.png` reuses that exact `/points` query, then renders one
+`geofig-engine` `timeseries` figure in the API process and returns it as
+`image/png`. It accepts the `/points` window, filters, `group_by`, `y`, and
+`aggregation`, plus `x` (`ts` or `ts_utc`), `width` (320–2400), `height`
+(160–1600), and optional `title`/`x_label`/`y_label` (at most 120 characters).
+Rendering is serialized behind a process-wide lock because matplotlib shares
+global state. There is no caller-supplied template or renderer. The response
+carries `Cache-Control: private, max-age=60`, and an identical request is cached
+in memory for 60 seconds in a 64-entry LRU; the cache key never includes the
+bearer token. An empty or unplottable window returns `204 No Content`, invalid
+parameters return `400`, and renderer failures return a generic `500` without
+leaking internals. The JSON endpoints are unchanged.
+
 `/series/{id}/points` keeps the same bucketing for one series (with an optional
 `location_id` scope) and remains available for compatibility.
 
 > **Phase 10 (implemented locally):** `GET /results/points` reads `observation.v_result`
 > and exposes source, parameter, fraction, and detection metadata. The dashboard client
-> has a matching method and extra color options, but charts still call `/points`; source-
-> aware chart wiring is pending. See
+> has a matching method and extra color options, but charts still render legacy `/points`
+> buckets through `/charts/timeseries.png`; source-aware chart wiring is pending. See
 > [Phase 10](../docs/roadmap.md#phase-10--unified-results-schema).
 
 `/results/points` uses the same bucketing, point budget, and local/UTC handling as
@@ -107,6 +121,8 @@ curl -H "Authorization: Bearer $READ_API_TOKEN" \
 - Uses only the `transducer_read` role; no write or DDL capability. It can read
   `observation` reference tables and `v_result`, but not base `observation.result`.
 - Bearer authentication is applied at the router level, before any database connection.
+- Chart rendering uses a fixed template, whitelisted mappings, and a process-wide
+  lock; renderer errors are never returned to the caller.
 - Parameterized queries; no string interpolation.
 - Pagination and maximum time-window limits enforced.
 - CORS is empty by default; set `API_CORS_ORIGINS` for browser dashboards.
@@ -122,7 +138,30 @@ READ_API_TOKENS=local:token READ_PASSWORD=... POSTGRES_HOST=127.0.0.1 \
   uvicorn transducer_api.app:create_app --factory --reload --port 8080
 ```
 
-Compose uses the same factory command on port 8080 behind Caddy.
+Compose uses the same factory command on port 8080 behind Caddy. Geofig is an
+optional extra, not part of that default install. To exercise the chart endpoint,
+install it from TestPyPI (the published wheel is `geofig-engine==0.5.1`, SHA-256
+`abca488214782bd247a9873c0b6ac3844b2a3005eb4732a7942d065744e9003e`):
+
+```bash
+python -m pip install --no-cache-dir \
+  --index-url https://test.pypi.org/simple/ \
+  --extra-index-url https://pypi.org/simple/ \
+  "geofig-engine[full]==0.5.1"
+```
+
+Only `/charts/timeseries.png` needs this extra; all other endpoints work without
+it. The default `api/Dockerfile` is unchanged. For a container test build, use
+`api/Dockerfile.geofig` through the repository overlay:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml config
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml build
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml up -d
+```
+
+To roll back, rebuild with the default Compose file and point the dashboard back
+at the JSON `/points` client method; no schema or data changes are involved.
 
 ## Tests
 

@@ -409,8 +409,8 @@ def test_the_render_script_follows_a_gesture_live() -> None:
     resize = render.split("gridstack.on('resize'")[1].split("})")[0]
     assert "sync_item_geometry()" in resize
     assert "sync_item_geometry(el || event.target)" not in resize
-    # A cell crossing changes the snapped size, so Bokeh must re-measure the
-    # stretched chart immediately rather than waiting for resizestop.
+    # A cell crossing changes the snapped size, so the chart image must be
+    # re-measured immediately rather than waiting for resizestop.
     assert "view.invalidate_layout()" in resize
 
 

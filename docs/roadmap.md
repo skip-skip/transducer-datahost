@@ -277,6 +277,10 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
 - [x] Tests for state v4 and the v3 (plus v1/v2) archive, settings-drawer callbacks,
   the grouped read-client call with `y`/`aggregation`, and the chart builder with
   mappings and color groups.
+- [x] Backend-rendered PNG charts: `GET /charts/timeseries.png` reuses `/points`
+  buckets, renders the fixed `geofig-engine` `timeseries` template in the API process,
+  and returns `image/png` (or `204` for an empty window). The dashboard displays those
+  bytes with `pn.pane.Image`; the Bokeh chart builder and its tests are removed.
 
 **Exit criteria**
 

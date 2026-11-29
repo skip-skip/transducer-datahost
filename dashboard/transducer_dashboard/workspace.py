@@ -24,7 +24,7 @@ from typing import Any
 
 import panel as pn
 
-from . import charts, scenes
+from . import scenes, time_windows
 from .auth import Session
 from .grid import (
     GRID_BACKGROUND,
@@ -1262,37 +1262,32 @@ class DashboardShell:
 
     def _render_chart(self, figure: dict[str, Any]) -> Any:
         mappings = figure["mappings"]
-        start, end = charts.window(
+        start, end = time_windows.window(
             self._default_range(), site_timezone=self.settings.site_timezone
         )
+        params: dict[str, Any] = {
+            "start": start,
+            "end": end,
+            "points": self.settings.max_points,
+            "tz": "local",
+            "x": mappings["x"],
+            "y": mappings["y"],
+            "aggregation": mappings["aggregation"],
+            "x_label": figure["x_label"],
+            "y_label": figure["y_label"],
+        }
+        color = mappings["color"] or None
+        if color is not None:
+            params["group_by"] = color
         try:
-            rows = self.client.grouped_points(
-                self.session.token,
-                start=start,
-                end=end,
-                points=self.settings.max_points,
-                tz="local",
-                group_by=mappings["color"] or None,
-                y=mappings["y"],
-                aggregation=mappings["aggregation"],
-            )
+            image = self.client.chart_png(self.session.token, params=params)
         except ReadApiError as exc:
             return chart_placeholder(
                 f"Could not load chart: {exc.detail}", error=True
             )
-
-        plot = charts.build_chart(
-            rows,
-            site_timezone=self.settings.site_timezone,
-            x_column=mappings["x"],
-            y_column=mappings["y"],
-            color_column=mappings["color"] or None,
-            x_label=figure["x_label"],
-            y_label=figure["y_label"],
-        )
-        if plot is None:
+        if image is None:
             return chart_placeholder("No data available for this range.")
-        return pn.pane.Bokeh(plot, sizing_mode="stretch_both")
+        return pn.pane.Image(image, sizing_mode="stretch_both")
 
     def _render_settings(self) -> pn.Card:
         self.settings_body = pn.Column(

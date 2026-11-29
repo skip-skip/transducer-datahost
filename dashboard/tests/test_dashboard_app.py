@@ -135,7 +135,6 @@ def test_root_serves_the_panel_shell(client: TestClient) -> None:
 
     assert response.status_code == 200
     assert "<title>Transducer dashboard</title>" in response.text
-    assert "static/js/bokeh.min.js" in response.text
     assert "static/extensions/panel/panel.min.js" in response.text
     assert "static/extensions/panel/bundled/gridstack/" in response.text
     assert "gridstack-all.js" in response.text
@@ -144,7 +143,7 @@ def test_root_serves_the_panel_shell(client: TestClient) -> None:
 
 
 def test_panel_serves_its_own_static_assets(client: TestClient) -> None:
-    for path in ("/static/js/bokeh.min.js", "/static/extensions/panel/panel.min.js"):
+    for path in ("/static/extensions/panel/panel.min.js",):
         response = client.get(path)
         assert response.status_code == 200, path
         assert response.headers["content-type"].startswith("application/javascript")
@@ -169,11 +168,11 @@ def _directive(csp: str, name: str) -> str:
     ("path", "root_path", "relaxed"),
     [
         ("/", "", True),
-        ("/static/js/bokeh.min.js", "", True),
+        ("/static/extensions/panel/panel.min.js", "", True),
         # Production shape: the proxy strips the prefix and uvicorn prepends
         # --root-path to scope["path"] again, so the path arrives prefixed.
         ("/dashboard/", "/dashboard", True),
-        ("/dashboard/static/js/bokeh.min.js", "/dashboard", True),
+        ("/dashboard/static/extensions/panel/panel.min.js", "/dashboard", True),
         ("/dashboard", "/dashboard", True),
         ("/login", "", False),
         ("/dashboard/login", "/dashboard", False),

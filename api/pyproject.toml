@@ -19,6 +19,9 @@ dev = [
     "mypy>=1.10",
     "httpx>=0.27",
 ]
+# Geofig is published on TestPyPI, so this extra must be installed with the
+# explicit index flags documented in api/README.md.
+geofig = ["geofig-engine[full]==0.5.1"]
 
 [project.scripts]
 transducer-api = "transducer_api.app:main"

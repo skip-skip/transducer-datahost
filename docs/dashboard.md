@@ -8,10 +8,11 @@ the interaction and state design is in
 [dashboard-panel-design.md](dashboard-panel-design.md).
 
 > **Phase 10 (partial):** The v4 mappings and grouped logger points API described here
-> remain the current chart path. The read client has a `result_points()` method and the
-> color options include source type, parameter, fraction, detection flag, quality flag,
-> and method over `observation.v_result`, but charts still call `/points`. Source-aware
-> chart wiring and browser verification are pending. See
+> remain the current chart data path, now rendered server-side as a PNG. The read client
+> has a `result_points()` method and the color options include source type, parameter,
+> fraction, detection flag, quality flag, and method over `observation.v_result`, but
+> charts still render legacy `/points` buckets. Source-aware chart wiring and browser
+> verification are pending. See
 > [roadmap.md](roadmap.md#phase-10--unified-results-schema).
 
 Production URL: `https://<INGEST_HOSTNAME>:8443/dashboard/`.
@@ -35,8 +36,9 @@ read-api:8080                 /var/lib/transducer-dashboard/state.json
 (read role, existing)         (dashboard_state volume)
 ```
 
-Panel and Bokeh assets are served locally by the dashboard process. There is no
-Node build and no external CDN request. The dashboard container has no
+Panel assets and its runtime JavaScript are served locally by the dashboard
+process. There is no client chart library, Node build, or external CDN request. The
+dashboard container has no
 `POSTGRES_*` environment variables; every data request carries the browser
 user's read API token.
 
@@ -91,8 +93,9 @@ object-src 'none'
 
 The relaxation is required by the UI itself, not by configuration: Panel's
 `GridStack` layout is a `ReactiveHTML` component whose scripts Panel compiles with
-`new Function`, and the bundled `es-module-shims` loads Bokeh's ES modules from
-`blob:` URLs. ADR-028 records the sign-off and the compensating controls.
+`new Function`, and the bundled `es-module-shims` loads the Panel runtime's ES
+modules from `blob:` URLs. ADR-028 records the sign-off and the compensating
+controls.
 
 With devtools open the console still reports blocked requests for
 `cdn.jsdelivr.net/*.map`. Those are source-map fetches triggered by
@@ -262,21 +265,21 @@ Scene canvas (right of the drawers):
 
 Charts:
 
-- Bokeh line charts for every figure in the selected scene, loaded when the
-  scene opens. Cards show a loading placeholder while the requests run.
-- Data comes from `ReadClient.grouped_points(...)`, which calls `GET /points`
-  with the figure's color mapping as `group_by` and forwards `y` (`value`) and
-  `aggregation` (default `mean`), along with the global window from
+- Server-rendered PNGs for every figure in the selected scene, loaded when the
+  scene opens. Cards show a loading placeholder while the requests run. No chart
+  data or charting library runs in the browser.
+- `ReadClient.chart_png(...)` calls `GET /charts/timeseries.png` with the figure's
+  color mapping as `group_by` and forwards `x`, `y` (`value`), `aggregation`
+  (default `mean`), `x_label`/`y_label`, the global window from
   `DASHBOARD_DEFAULT_WINDOW_DAYS`, the site time zone, and
-  `DASHBOARD_MAX_POINTS`. The API computes the selected aggregation per bucket in
-  the `value` field and echoes `y` and `aggregation`; rows also keep `ts`,
-  `ts_utc`, `group`, and the existing compatibility fields. The mappings choose the
-  x field and the aggregation behind the plotted `value`, and `x_label`/`y_label`
-  are applied to the axes.
+  `DASHBOARD_MAX_POINTS`. The read API reuses its `/points` bucketing, renders the
+  fixed `geofig-engine` `timeseries` template, and returns `image/png`. Identical
+  requests are cached in the API for 60 seconds.
 - A color grouping draws one colored line per distinct group value (values
-  `a`/`b`/`c` produce three lines). The legend is shown when there is more than
-  one group. Hover shows the mapped x and y values.
-- An empty window says no data is available; a read API failure shows an inline
+  `a`/`b`/`c` produce three lines), with a legend in the image when there is more
+  than one group. The mapped x and y labels are applied to the axes. As a rendered
+  image, the chart has no client-side hover tooltips.
+- `204 No Content` says no data is available; a read API failure shows an inline
   error without breaking the rest of the scene.
 
 ## 5. Read API additions
@@ -289,6 +292,7 @@ All additions are read-only and require no schema change:
 | `GET /series/{id}` | One series with reading count and first/last timestamps |
 | `GET /locations/{id}/series` | Series with readings recorded at one location, with location-scoped counts (404 when the location is unknown) |
 | `GET /points?start=&end=&points=&tz=&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum` | Buckets readings across all series; optional `group_by` (`location`, `series`, `serial`, `identification`, `unit`, `data_kind`, `channel`) adds a `group` field; `y` selects the data column and `aggregation` selects the per-bucket reducer; optional filters restrict rows |
+| `GET /charts/timeseries.png?...` | Renders the same `/points` buckets as a PNG in the read API; returns `204` for an empty window |
 | `GET /series/{id}/points?start=&end=&points=&tz=&location_id=` | Same bucketing for one series; kept for compatibility |
 
 Both `/points` endpoints use `date_bin` with a width chosen so the inclusive
@@ -421,16 +425,15 @@ Automated coverage in `dashboard/tests` for the current design:
 - FastAPI auth, health, security headers, the per-route CSP, Panel mount,
   self-hosted resources, and the absence of external CDN URLs.
 - Panel shell, grid, layout lock, canvas painting, settings-drawer callbacks,
-  and chart builder/windowing with grouped rows and mappings.
-- `ReadClient.grouped_points(...)` and settings behavior.
+  image-pane chart rendering, and site-time-zone windowing.
+- `ReadClient.chart_png(...)`, its `204`/invalid-PNG handling, and settings behavior.
 - Dev fixtures, the demo seed, and the prod-like login path.
 
-Latest local results for the v4 changes: `python -m pytest api/tests -q` passed
-41 tests, and `.venv\Scripts\python.exe -m pytest dashboard/tests -q` passed 269
-tests. `ruff check dashboard api` and `mypy dashboard/transducer_dashboard` are
-clean. The prod-like dev server (`scripts/dev_dashboard.ps1 -Mode prod`) starts with
-fake fixtures and returned `200` from `/health` and `/login`. Browser verification
-remains in the checklist below.
+Latest local results on `test/geofig-engine-0.5.1`: `api/tests` passed 66 tests,
+`dashboard/tests` passed 285 tests, and `ingest/tests` passed 103 tests with 5
+skips; the combined run passed 454 tests with 5 skips. `ruff check api dashboard
+ingest`, `mypy dashboard/transducer_dashboard`, and `pip check` are clean. Browser
+verification remains in the checklist below.
 
 Manual browser checklist:
 

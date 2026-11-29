@@ -377,7 +377,7 @@ class SceneGrid(pn.layout.GridStack):
             // During a drag the card under the pointer belongs to GridStack's
             // drag helper, so writing its geometry here would fight it.
             // Resizes pass no `keep`: the resized card is snapped like the rest
-            // so its Bokeh chart reflows to cell geometry, not raw mouse pixels.
+            // so its chart image reflows to cell geometry, not raw mouse pixels.
             if (el === active) {
               continue;
             }
@@ -743,7 +743,7 @@ class SceneGrid(pn.layout.GridStack):
         gridstack.on('resize', () => {
           sync_item_geometry()
           // GridStack only emits this when the snapped span changes, which is
-          // exactly when Bokeh needs to re-measure the stretched chart.
+          // exactly when the stretched chart image needs to be re-measured.
           view.invalidate_layout()
         })
         gridstack.on('change', (event, nodes) => {

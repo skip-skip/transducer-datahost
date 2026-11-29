@@ -1,6 +1,6 @@
 # Transducer dashboard
 
-Panel dashboard (FastAPI + HoloViz Panel + Bokeh) over the existing read-only
+Panel dashboard (FastAPI + HoloViz Panel) over the existing read-only
 API. It has **no database credentials** and **no write routes on the read API**.
 The browser authenticates with a read API token, and the dashboard forwards that
 token on every data request.
@@ -74,17 +74,17 @@ publish only writes the fields that were edited. Layout drags and resizes still 
 immediately and are not part of a draft. Deleting a figure takes two clicks (delete,
 then confirm).
 
-Every figure in the selected scene loads a Bokeh time-series chart. Charts use
-`ReadClient.grouped_points(...)`, which calls `GET /points` with the color mapping as
-`group_by` and forwards the mapped `y` (always `value`) and `aggregation` (default
-`mean`); the endpoint returns the selected aggregation per bucket in the `value` field
-and echoes `y` and `aggregation`, alongside `ts`, `ts_utc`, `group`, and the existing
-compatibility fields. Color grouping draws one colored line per distinct group value
-(values `a`/`b`/`c` produce three lines) and shows a legend when there is more than one
-group. X- and Y-labels are applied to the axes. Charts start from a loading placeholder;
-an empty window says no data is available, and a read-API failure shows an inline error
-without breaking the rest of the scene. The global window uses `SITE_TIMEZONE`, and each
-request is capped at `DASHBOARD_MAX_POINTS`.
+Every figure in the selected scene loads a server-rendered PNG chart. Charts use
+`ReadClient.chart_png(...)`, which calls `GET /charts/timeseries.png` with the color
+mapping as `group_by` and forwards the mapped `x`, `y` (always `value`), `aggregation`
+(default `mean`), and axis labels. The read API reuses its `/points` bucketing, renders
+the fixed `geofig-engine` `timeseries` template, and returns `image/png`; the dashboard
+does not construct charts in the browser. Color grouping draws one colored line per
+distinct group value (values `a`/`b`/`c` produce three lines) and includes a legend when
+there is more than one group. Charts start from a loading placeholder; `204` says no data
+is available, and a read-API failure shows an inline error without breaking the rest of
+the scene. The global window uses `SITE_TIMEZONE`, and each request is capped at
+`DASHBOARD_MAX_POINTS`.
 
 Writes take a process-wide lock plus a file lock, fsync a temporary file, copy
 the previous version to `state.json.bak`, and atomically replace `state.json`.
@@ -95,8 +95,9 @@ empty version 4 document on first load. Version 1 and version 2 files continue t
 archived as `state.v1.json` and `state.v2.json`, respectively. Archived files are never
 published into the shared scenes.
 
-The old `GET /series/{id}/points` endpoint is still available for compatibility,
-but the dashboard charts use the grouped `GET /points` endpoint.
+The old `GET /series/{id}/points` endpoint and the grouped JSON `/points` endpoint
+are unchanged; the dashboard charts use the PNG endpoint backed by that same
+grouped query.
 
 ## Configuration
 

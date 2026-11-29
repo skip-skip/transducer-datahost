@@ -41,8 +41,9 @@ CSP_STRICT = _CSP_TEMPLATE.format(script_src="'self' 'unsafe-inline'")
 
 # Panel's GridStack layout is a ReactiveHTML component: Panel compiles its
 # scripts with ``new Function``, which CSP only permits under 'unsafe-eval'.
-# The bundled es-module-shims executes Bokeh's ES modules from blob URLs, which
-# needs ``blob:`` in script-src. ADR-028 records the sign-off and mitigations.
+# The bundled es-module-shims executes the Panel runtime's ES modules from blob
+# URLs, which needs ``blob:`` in script-src. ADR-028 records the sign-off and
+# mitigations.
 CSP_PANEL = _CSP_TEMPLATE.format(
     script_src="'self' 'unsafe-inline' 'unsafe-eval' blob:"
 )

@@ -22,9 +22,9 @@ class ReadClient:
     def close(self) -> None:
         self._client.close()
 
-    def _get(
+    def _request(
         self, token: str, path: str, params: dict[str, Any] | None = None
-    ) -> Any:
+    ) -> httpx.Response:
         try:
             response = self._client.get(
                 path,
@@ -47,7 +47,12 @@ class ReadClient:
             except ValueError:
                 pass
             raise ReadApiError(response.status_code, detail)
+        return response
 
+    def _get(
+        self, token: str, path: str, params: dict[str, Any] | None = None
+    ) -> Any:
+        response = self._request(token, path, params)
         try:
             return response.json()
         except ValueError as exc:
@@ -154,6 +159,21 @@ class ReadClient:
         payload = self._get(token, "/points", params=params)
         data = payload.get("data") if isinstance(payload, dict) else None
         return data if isinstance(data, list) else []
+
+    def chart_png(
+        self, token: str, *, params: dict[str, Any]
+    ) -> bytes | None:
+        """Fetch a server-rendered chart, or ``None`` for an empty range."""
+
+        response = self._request(token, "/charts/timeseries.png", params=params)
+        if response.status_code == 204:
+            return None
+        content_type = response.headers.get("content-type", "")
+        if not content_type.lower().startswith("image/png"):
+            raise ReadApiError(502, "read API returned a non-PNG chart")
+        if not response.content.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ReadApiError(502, "read API returned an invalid PNG")
+        return response.content
 
     def result_points(
         self,
