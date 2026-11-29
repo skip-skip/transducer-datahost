@@ -85,6 +85,7 @@ GRID_CSS = """
   height: 100%;
   color: #5b6472;
 }
+.figure-chart-placeholder svg { width: 100%; height: 100%; }
 .figure-chart-error { color: #b42318; }
 """ + f"""
 :host(.scene-grid) {{ background: {GRID_BACKGROUND}; }}
@@ -170,6 +171,48 @@ def chart_placeholder(message: str, *, error: bool = False) -> pn.pane.HTML:
     css = "figure-chart-placeholder figure-chart-error" if error else "figure-chart-placeholder"
     return pn.pane.HTML(
         f'<div class="{css}">{escape(message)}</div>',
+        sizing_mode="stretch_both",
+    )
+
+
+def empty_chart_placeholder(
+    figure: dict[str, Any], start: str, end: str
+) -> pn.pane.HTML:
+    """Return a chart-shaped figure frame for a range with no rows.
+
+    This keeps the empty state visually consistent with a rendered chart while
+    preserving the API's ``204`` no-data contract.
+    """
+
+    title = escape(str(figure.get("title") or "Untitled figure"))
+    x_label = escape(str(figure.get("x_label") or "Time"))
+    y_label = escape(str(figure.get("y_label") or "Value"))
+    window = escape(f"{start} → {end}")
+    grid = "".join(
+        f'<line x1="70" y1="{y}" x2="870" y2="{y}" />'
+        for y in (70, 110, 150, 190, 230)
+    )
+    svg = f"""
+<svg viewBox="0 0 900 300" preserveAspectRatio="none" role="img"
+     aria-label="No data in range">
+  <rect x="0" y="0" width="900" height="300" fill="#ffffff" />
+  <g stroke="#e6eaf0" stroke-width="1">{grid}</g>
+  <line x1="70" y1="30" x2="70" y2="250" stroke="#9aa3b2" stroke-width="1" />
+  <line x1="70" y1="250" x2="870" y2="250" stroke="#9aa3b2" stroke-width="1" />
+  <text x="450" y="24" text-anchor="middle" font-size="15"
+        font-family="sans-serif" font-weight="600" fill="#1d2433">{title}</text>
+  <text x="470" y="135" text-anchor="middle" font-size="18"
+        font-family="sans-serif" fill="#5b6472">No data in range</text>
+  <text x="470" y="160" text-anchor="middle" font-size="12"
+        font-family="sans-serif" fill="#7a8494">{window}</text>
+  <text x="470" y="282" text-anchor="middle" font-size="12"
+        font-family="sans-serif" fill="#5b6472">{x_label}</text>
+  <text transform="translate(20 140) rotate(-90)" text-anchor="middle"
+        font-size="12" font-family="sans-serif" fill="#5b6472">{y_label}</text>
+</svg>
+"""
+    return pn.pane.HTML(
+        f'<div class="figure-chart-placeholder">{svg}</div>',
         sizing_mode="stretch_both",
     )
 

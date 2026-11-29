@@ -24,12 +24,15 @@ from .state import (
     UI_KEYS,
     StateError,
     default_ui,
+    validate_figure_date_range,
     validate_layout,
     validate_mappings,
     validate_ui,
 )
 
 DEFAULT_FIGURE_TITLE = "Untitled figure"
+# Distinguishes "not supplied" from an explicit null when clearing a date.
+_UNSET = object()
 DEFAULT_SCENE_PREFIX = "Scene"
 
 
@@ -251,6 +254,8 @@ def _append_figure(
         "x_label": DEFAULT_X_LABEL,
         "y_label": DEFAULT_Y_LABEL,
         "mappings": dict(DEFAULT_MAPPINGS),
+        "start_date": None,
+        "end_date": None,
         "layout": {"x": x, "y": y, "w": width, "h": height},
         "created_at": now,
         "updated_at": now,
@@ -269,6 +274,8 @@ def update_figure(
     x_label: str | None = None,
     y_label: str | None = None,
     mappings: dict[str, Any] | None = None,
+    start_date: Any = _UNSET,
+    end_date: Any = _UNSET,
 ) -> dict[str, Any]:
     figure = get_figure(state, scene_id, figure_id)
 
@@ -277,6 +284,17 @@ def update_figure(
             if not isinstance(value, str) or not value.strip():
                 raise SceneError(f"{field} must not be blank")
             figure[field] = value.strip()
+    if start_date is not _UNSET or end_date is not _UNSET:
+        candidate_start = (
+            start_date if start_date is not _UNSET else figure.get("start_date")
+        )
+        candidate_end = end_date if end_date is not _UNSET else figure.get("end_date")
+        try:
+            figure["start_date"], figure["end_date"] = validate_figure_date_range(
+                candidate_start, candidate_end
+            )
+        except StateError as exc:
+            raise SceneError(str(exc)) from exc
     if mappings is not None:
         try:
             figure["mappings"] = dict(validate_mappings(mappings))

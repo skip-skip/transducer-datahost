@@ -122,7 +122,9 @@ in PostgreSQL.
           "x_label": "Time",
           "y_label": "Level (m)",
           "mappings": {"x": "ts", "y": "value", "aggregation": "mean", "color": "identification"},
-          "layout": {"x": 0, "y": 0, "w": 3, "h": 2},
+          "start_date": "2026-08-01",
+          "end_date": "2026-08-13",
+           "layout": {"x": 0, "y": 0, "w": 3, "h": 2},
           "created_at": "2026-11-11T13:00:00Z",
           "updated_at": "2026-11-11T13:00:00Z"
         }
@@ -152,8 +154,11 @@ Rules:
   values in each bucket into the `value` field returned by the API; `color` is
   `none`, `location`, `series`, `serial`, `identification`, `unit`, `data_kind`, or
   `channel` (default `identification`). `x_label` and `y_label` label the axes.
-- There are no per-figure location, analyte, or range settings. Every chart uses
-  the global window from `DASHBOARD_DEFAULT_WINDOW_DAYS`.
+- There are no per-figure location or analyte settings. `start_date` and `end_date`
+  are optional canonical `YYYY-MM-DD` values, set together or both null. A figure
+  with dates uses that fixed range; a figure without them uses the global window
+  from `DASHBOARD_DEFAULT_WINDOW_DAYS`. State version 4 remains unchanged because
+  both keys are optional and older figures stay valid.
 - The selected scene, selected figure, and scenes drawer collapse state are stored
   per token label under `ui`. The settings drawer collapse state and unpublished
   figure drafts are session-only and are not persisted.
@@ -208,25 +213,29 @@ Scenes drawer:
   figures.
 - Its collapse state persists per token label.
 
-Figure settings drawer (two sections):
+Figure settings drawer (three sections):
 
 - **Figure settings**: `Title`, `X-label`, and `Y-label`.
+- **Data range**: optional `Start date` and `End date` for this figure. Set both
+  to choose a fixed range, or leave both blank for the global
+  `DASHBOARD_DEFAULT_WINDOW_DAYS` window. The span cannot exceed
+  `DASHBOARD_MAX_RANGE_DAYS`.
 - **Mappings**: `X-data` (`ts` site-local or `ts_utc`, default `ts`), `Y-data`
   (Value only, default `value`), `Aggregation method` (`mean` default, `min`, `max`,
   `count`, or `sum`), and `Color` (`none`, `location`, `series`, `serial`,
   `identification`, `unit`, `data_kind`, or `channel`, default `identification`).
   Y-data now selects only the data column `value`; the former mean/min/max/count
-  choices are the separate Aggregation method setting. Location, Analyte, and Range
-  controls are removed; the window is global via
-  `DASHBOARD_DEFAULT_WINDOW_DAYS`.
+  choices are the separate Aggregation method setting. Location and Analyte
+  controls are removed.
 - Edits are held in a session-local draft. The form and that figure's chart show
   the draft immediately, and the figure card gets a yellow border (orange while
   selected) to mark it unpublished. The button reads `Publish` and is enabled
   while changes exist; it reads `Published` and is disabled when the figure
   matches the shared state. Reloading the page discards drafts.
-- `Publish` writes only the changed settings and rejects a blank title or an
-  unsupported mapping. If another session changed the same settings after the
-  draft started, a modal offers **Overwrite** or **Revert to server state**;
+- `Publish` writes only the changed settings and rejects a blank title, an
+  unsupported mapping, or an incomplete/overlong date range. If another session
+  changed the same settings after the draft started, a modal offers **Overwrite**
+  or **Revert to server state**;
   closing it keeps the draft.
 - `Delete figure` takes two clicks (delete, then confirm).
 - Its collapse state is per browser session and resets on reload. Selecting or
@@ -270,17 +279,20 @@ Charts:
   data or charting library runs in the browser.
 - `ReadClient.chart_png(...)` calls `GET /charts/timeseries.png` with the figure's
   color mapping as `group_by` and forwards `x`, `y` (`value`), `aggregation`
-  (default `mean`), `x_label`/`y_label`, the global window from
-  `DASHBOARD_DEFAULT_WINDOW_DAYS`, the site time zone, and
-  `DASHBOARD_MAX_POINTS`. The read API reuses its `/points` bucketing, renders the
+  (default `mean`), `x_label`/`y_label`, `DASHBOARD_MAX_POINTS`, and either the
+  figure's stored dates or the global window from
+  `DASHBOARD_DEFAULT_WINDOW_DAYS`. A stored `YYYY-MM-DD` range becomes
+  `YYYY-MM-DDT00:00:00` through `YYYY-MM-DDT23:59:59.999999`; the fallback window
+  uses `SITE_TIMEZONE`. The read API reuses its `/points` bucketing, renders the
   fixed `geofig-engine` `timeseries` template, and returns `image/png`. Identical
   requests are cached in the API for 60 seconds.
 - A color grouping draws one colored line per distinct group value (values
   `a`/`b`/`c` produce three lines), with a legend in the image when there is more
   than one group. The mapped x and y labels are applied to the axes. As a rendered
   image, the chart has no client-side hover tooltips.
-- `204 No Content` says no data is available; a read API failure shows an inline
-  error without breaking the rest of the scene.
+- `204 No Content` says no data is available; the dashboard draws a chart-shaped
+  empty figure with the title, labels, and requested range. A read API failure
+  shows an inline error without breaking the rest of the scene.
 
 ## 5. Read API additions
 
@@ -318,7 +330,8 @@ read role needs no new table grants.
 | `DASHBOARD_SECRET_KEY` | required | Signs the session cookie; at least 16 characters |
 | `DASHBOARD_STATE_DIR` | `/var/lib/transducer-dashboard` | State directory |
 | `DASHBOARD_SESSION_MAX_AGE` | `28800` | Session lifetime (seconds) |
-| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Global chart window for every figure |
+| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Fallback window when a figure has no dates |
+| `DASHBOARD_MAX_RANGE_DAYS` | `430` | Maximum stored figure date span |
 | `DASHBOARD_MAX_POINTS` | `2000` | Chart point cap per figure |
 | `DASHBOARD_COOKIE_SECURE` | `true` | `false` only for local HTTP development |
 | `DASHBOARD_REQUEST_TIMEOUT` | `15` | Read API timeout (seconds) |

@@ -317,6 +317,59 @@ def test_update_figure_changes_fields_and_preserves_unset_values() -> None:
     validate_state(state)
 
 
+def test_add_figure_seeds_an_empty_date_range() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    figure = scenes.add_figure(state, scene["id"], 0, 0)
+
+    assert figure["start_date"] is None
+    assert figure["end_date"] is None
+
+
+def test_update_figure_sets_and_clears_a_date_range() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    figure = scenes.add_figure(state, scene["id"], 0, 0)
+
+    scenes.update_figure(
+        state,
+        scene["id"],
+        figure["id"],
+        start_date="2026-08-01",
+        end_date="2026-08-13",
+    )
+    stored = scenes.get_figure(state, scene["id"], figure["id"])
+    assert stored["start_date"] == "2026-08-01"
+    assert stored["end_date"] == "2026-08-13"
+    validate_state(state)
+
+    scenes.update_figure(
+        state, scene["id"], figure["id"], start_date=None, end_date=None
+    )
+    cleared = scenes.get_figure(state, scene["id"], figure["id"])
+    assert cleared["start_date"] is None
+    assert cleared["end_date"] is None
+
+
+def test_update_figure_rejects_an_invalid_date_range() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    figure = scenes.add_figure(state, scene["id"], 0, 0)
+
+    with pytest.raises(scenes.SceneError, match="on or after"):
+        scenes.update_figure(
+            state,
+            scene["id"],
+            figure["id"],
+            start_date="2026-08-13",
+            end_date="2026-08-01",
+        )
+    with pytest.raises(scenes.SceneError, match="requires both"):
+        scenes.update_figure(
+            state, scene["id"], figure["id"], start_date="2026-08-01"
+        )
+
+
 def test_update_figure_rejects_blank_labels_and_bad_mappings() -> None:
     state = default_state()
     scene = make_scene(state)

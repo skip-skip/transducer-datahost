@@ -20,6 +20,7 @@ it pushes the figure settings ribbon (and the canvas) to the right.
 from __future__ import annotations
 
 import html
+from datetime import date, datetime
 from typing import Any
 
 import panel as pn
@@ -32,6 +33,7 @@ from .grid import (
     FigureCard,
     SceneGrid,
     chart_placeholder,
+    empty_chart_placeholder,
     grid_height,
 )
 from .read_client import ReadApiError, ReadClient
@@ -43,6 +45,7 @@ from .state import (
     GRID_WIDTH,
     StateError,
     StateStore,
+    validate_figure_date_range,
     validate_mappings,
 )
 
@@ -309,6 +312,8 @@ class DashboardShell:
         self.settings_title: pn.widgets.TextInput | None = None
         self.settings_x_label: pn.widgets.TextInput | None = None
         self.settings_y_label: pn.widgets.TextInput | None = None
+        self.settings_start_date: pn.widgets.DatePicker | None = None
+        self.settings_end_date: pn.widgets.DatePicker | None = None
         self.settings_x_data: pn.widgets.Select | None = None
         self.settings_y_data: pn.widgets.Select | None = None
         self.settings_aggregation: pn.widgets.Select | None = None
@@ -773,6 +778,8 @@ class DashboardShell:
             mappings["y"],
             mappings["aggregation"],
             mappings["color"],
+            figure.get("start_date"),
+            figure.get("end_date"),
         )
 
     def _find_figure(self, figure_id: str) -> dict[str, Any] | None:
@@ -1262,9 +1269,29 @@ class DashboardShell:
 
     def _render_chart(self, figure: dict[str, Any]) -> Any:
         mappings = figure["mappings"]
-        start, end = time_windows.window(
-            self._default_range(), site_timezone=self.settings.site_timezone
-        )
+        try:
+            start_date, end_date = validate_figure_date_range(
+                figure.get("start_date"), figure.get("end_date")
+            )
+        except StateError as exc:
+            return chart_placeholder(str(exc), error=True)
+        if start_date is not None and end_date is not None:
+            span_days = (
+                date.fromisoformat(end_date) - date.fromisoformat(start_date)
+            ).days
+            # The end timestamp is inclusive through the selected day, so a
+            # 430-calendar-day selection spans just under 430 API days.
+            if span_days + 1 > self.settings.max_range_days:
+                return chart_placeholder(
+                    f"Date range exceeds the {self.settings.max_range_days}-day limit.",
+                    error=True,
+                )
+            start = f"{start_date}T00:00:00"
+            end = f"{end_date}T23:59:59.999999"
+        else:
+            start, end = time_windows.window(
+                self._default_range(), site_timezone=self.settings.site_timezone
+            )
         params: dict[str, Any] = {
             "start": start,
             "end": end,
@@ -1286,7 +1313,7 @@ class DashboardShell:
                 f"Could not load chart: {exc.detail}", error=True
             )
         if image is None:
-            return chart_placeholder("No data available for this range.")
+            return empty_chart_placeholder(figure, start, end)
         return pn.pane.Image(image, sizing_mode="stretch_both")
 
     def _render_settings(self) -> pn.Card:
@@ -1320,6 +1347,8 @@ class DashboardShell:
             self.settings_title = None
             self.settings_x_label = None
             self.settings_y_label = None
+            self.settings_start_date = None
+            self.settings_end_date = None
             self.settings_x_data = None
             self.settings_y_data = None
             self.settings_aggregation = None
@@ -1360,6 +1389,27 @@ class DashboardShell:
             sizing_mode="stretch_width",
         )
         self.settings_y_label = y_label
+
+        start_value = (
+            date.fromisoformat(figure["start_date"])
+            if figure.get("start_date")
+            else None
+        )
+        end_value = (
+            date.fromisoformat(figure["end_date"]) if figure.get("end_date") else None
+        )
+        start_date = pn.widgets.DatePicker(
+            label="Start date",
+            value=start_value,
+            sizing_mode="stretch_width",
+        )
+        self.settings_start_date = start_date
+        end_date = pn.widgets.DatePicker(
+            label="End date",
+            value=end_value,
+            sizing_mode="stretch_width",
+        )
+        self.settings_end_date = end_date
 
         x_data = pn.widgets.Select(
             label="X-data",
@@ -1445,6 +1495,12 @@ class DashboardShell:
         def on_y_label(event: Any, target: str = figure_id) -> None:
             self._on_settings_label_change(event, "y_label", target)
 
+        def on_start_date(event: Any, target: str = figure_id) -> None:
+            self._on_settings_date_change(event, "start_date", target)
+
+        def on_end_date(event: Any, target: str = figure_id) -> None:
+            self._on_settings_date_change(event, "end_date", target)
+
         def on_x_data(event: Any, target: str = figure_id) -> None:
             self._on_settings_mapping_change(event, "x", target)
 
@@ -1462,6 +1518,8 @@ class DashboardShell:
         title.param.watch(on_title, "value")
         x_label.param.watch(on_x_label, "value")
         y_label.param.watch(on_y_label, "value")
+        start_date.param.watch(on_start_date, "value")
+        end_date.param.watch(on_end_date, "value")
         x_data.param.watch(on_x_data, "value")
         y_data.param.watch(on_y_data, "value")
         aggregation.param.watch(on_aggregation, "value")
@@ -1474,6 +1532,9 @@ class DashboardShell:
             title,
             x_label,
             y_label,
+            self._settings_heading("Data range"),
+            start_date,
+            end_date,
             self._settings_heading("Mappings"),
             x_data,
             y_data,
@@ -1543,6 +1604,19 @@ class DashboardShell:
             figure_id, refresh_chart=True, **{field: (event.new or "").strip()}
         )
 
+    def _on_settings_date_change(
+        self, event: Any, field: str, figure_id: str
+    ) -> None:
+        if self._suspend_settings:
+            return
+        if isinstance(event.new, datetime):
+            value = event.new.date().isoformat()
+        elif isinstance(event.new, date):
+            value = event.new.isoformat()
+        else:
+            value = None
+        self._set_draft_field(figure_id, refresh_chart=True, **{field: value})
+
     def _on_settings_mapping_change(
         self, event: Any, field: str, figure_id: str
     ) -> None:
@@ -1573,6 +1647,18 @@ class DashboardShell:
             validate_mappings(effective["mappings"])
         except StateError as exc:
             return str(exc)
+        try:
+            start, end = validate_figure_date_range(
+                effective.get("start_date"), effective.get("end_date")
+            )
+        except StateError as exc:
+            return str(exc)
+        if start is not None and end is not None:
+            span_days = (date.fromisoformat(end) - date.fromisoformat(start)).days
+            if span_days + 1 > self.settings.max_range_days:
+                return (
+                    f"Date range must be at most {self.settings.max_range_days} days."
+                )
         return None
 
     def _on_publish_figure(self, event: Any = None) -> None:
@@ -1651,6 +1737,8 @@ class DashboardShell:
                     "y-data",
                     "aggregation",
                     "color",
+                    "Start date",
+                    "End date",
                 )
                 changed: list[str] = []
                 for index, field in enumerate(("title", "x_label", "y_label")):
@@ -1660,6 +1748,9 @@ class DashboardShell:
                     for index in range(3, 7):
                         if current[index] != baseline[index]:
                             changed.append(labels[index])
+                for index, field in enumerate(("start_date", "end_date"), start=7):
+                    if field in fields and current[index] != baseline[index]:
+                        changed.append(labels[index])
                 if changed:
                     raise PublishConflict(
                         "This figure changed on the server ("
@@ -1668,7 +1759,14 @@ class DashboardShell:
                     )
 
             updates: dict[str, Any] = {}
-            for field in ("title", "x_label", "y_label", "mappings"):
+            for field in (
+                "title",
+                "x_label",
+                "y_label",
+                "mappings",
+                "start_date",
+                "end_date",
+            ):
                 if field in fields:
                     updates[field] = fields[field]
             return scenes.update_figure(

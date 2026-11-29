@@ -50,15 +50,16 @@ stay in flow left-to-right, so opening scenes pushes the settings drawer and the
 canvas right, and opening settings pushes the canvas. Both drawers can be open
 at once, and both span the full height below the header.
 
-The settings drawer has two sections. **Figure settings** holds Title, X-label, and
-Y-label. **Mappings** holds X-data (`ts` site-local or `ts_utc`, default `ts`),
+The settings drawer has three sections. **Figure settings** holds Title, X-label, and
+Y-label. **Data range** holds an optional Start date and End date pair for that
+figure; leaving both blank uses the global `DASHBOARD_DEFAULT_WINDOW_DAYS` window.
+**Mappings** holds X-data (`ts` site-local or `ts_utc`, default `ts`),
 Y-data (Value only, default `value`), Aggregation method (`mean` default, `min`,
 `max`, `count`, or `sum`), and Color (`none`, `location`, `series`, `serial`,
 `identification`, `unit`, `data_kind`, or `channel`, default `identification`).
 Y-data now selects only the data column `value`, while Aggregation method is the
-separate reducer (the former mean/min/max/count Y-data choices). Location, Analyte,
-and Range controls are gone; the window is global (`DASHBOARD_DEFAULT_WINDOW_DAYS`).
-Publish and Delete figure remain.
+separate reducer (the former mean/min/max/count Y-data choices). Location and
+Analyte controls are gone. Publish and Delete figure remain.
 
 Edits apply to a session-local draft first: the form and that figure's chart preview
 the change, and the figure card gets a yellow border (orange while selected) to show
@@ -81,10 +82,12 @@ mapping as `group_by` and forwards the mapped `x`, `y` (always `value`), `aggreg
 the fixed `geofig-engine` `timeseries` template, and returns `image/png`; the dashboard
 does not construct charts in the browser. Color grouping draws one colored line per
 distinct group value (values `a`/`b`/`c` produce three lines) and includes a legend when
-there is more than one group. Charts start from a loading placeholder; `204` says no data
-is available, and a read-API failure shows an inline error without breaking the rest of
-the scene. The global window uses `SITE_TIMEZONE`, and each request is capped at
-`DASHBOARD_MAX_POINTS`.
+there is more than one group. Charts start from a loading placeholder; `204` renders a
+chart-shaped "No data in range" figure, and a read-API failure shows an inline error
+without breaking the rest of the scene. A stored figure date range is sent as
+`YYYY-MM-DDT00:00:00` through `YYYY-MM-DDT23:59:59.999999`; the fallback global window
+uses `SITE_TIMEZONE`. Each request is capped at `DASHBOARD_MAX_POINTS`, and a figure
+range cannot exceed `DASHBOARD_MAX_RANGE_DAYS`.
 
 Writes take a process-wide lock plus a file lock, fsync a temporary file, copy
 the previous version to `state.json.bak`, and atomically replace `state.json`.
@@ -107,7 +110,8 @@ grouped query.
 | `DASHBOARD_SECRET_KEY` | required | Signs the session cookie |
 | `DASHBOARD_STATE_DIR` | `/var/lib/transducer-dashboard` | JSON state directory |
 | `DASHBOARD_SESSION_MAX_AGE` | `28800` | Session lifetime (seconds) |
-| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Global chart window for every figure |
+| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Fallback window when a figure has no dates |
+| `DASHBOARD_MAX_RANGE_DAYS` | `430` | Maximum stored figure date span |
 | `DASHBOARD_MAX_POINTS` | `2000` | Chart point cap |
 | `DASHBOARD_COOKIE_SECURE` | `true` | Set `false` only for plain-HTTP local development |
 | `SITE_TIMEZONE` | `America/New_York` | Chart window calculation time zone |

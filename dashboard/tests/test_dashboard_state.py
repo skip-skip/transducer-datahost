@@ -255,6 +255,15 @@ def test_a_single_cell_is_a_valid_figure_size(tmp_path) -> None:
         ({"layout": {"x": -1, "y": 0, "w": 3, "h": 2}}, "non-negative"),
         ({"layout": {"x": 0, "y": 0, "w": 3}}, "missing keys"),
         ({"layout": {"x": 0, "y": 0, "w": 3, "h": 2, "z": 1}}, "unknown keys"),
+        ({"start_date": "2026-08-01"}, "requires both"),
+        (
+            {"start_date": "2026-08-13", "end_date": "2026-08-01"},
+            "on or after",
+        ),
+        (
+            {"start_date": "08/01/2026", "end_date": "2026-08-13"},
+            "YYYY-MM-DD",
+        ),
     ],
 )
 def test_rejects_invalid_figure_fields(
@@ -463,3 +472,19 @@ def test_default_document_is_valid() -> None:
 
     assert validate_state(default_state()) == default_state()
     assert GRID_COLUMNS == 12
+
+
+def test_figure_date_range_is_valid() -> None:
+    from transducer_dashboard.state import validate_state
+
+    document = make_document(
+        make_scene(
+            figures=[
+                make_figure(
+                    start_date="2026-08-01",
+                    end_date="2026-08-13",
+                )
+            ]
+        )
+    )
+    assert validate_state(document) == document

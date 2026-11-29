@@ -177,7 +177,8 @@ Copy `.env.example` to `.env`. The main groups are:
 - **Dashboard:** `DASHBOARD_SECRET_KEY` signs the session cookie. Scenes are shared
   between all read tokens. The dashboard has no database credentials.
 - **Limits:** `MAX_UPLOAD_BYTES`, `READ_MAX_ROWS`, `READ_MAX_WINDOW_DAYS`,
-  `DASHBOARD_MAX_POINTS`, worker retry/heartbeat settings, and spool retention.
+  `DASHBOARD_MAX_RANGE_DAYS`, `DASHBOARD_MAX_POINTS`, worker retry/heartbeat
+  settings, and spool retention.
 
 The database passwords are only read on first initialization. Changing them in `.env`
 later does not rotate them; use `ALTER ROLE ... PASSWORD` or rerun the `migrate` service

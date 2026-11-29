@@ -1,6 +1,6 @@
 import base64
 import json
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 import panel as pn
@@ -135,6 +135,7 @@ def make_shell(
     label: str = "alice",
     token: str = "good",
     default_window_days: int = 7,
+    max_range_days: int = 430,
 ) -> tuple[DashboardShell, StateStore]:
     store = StateStore(tmp_path)
     store.ensure()
@@ -143,6 +144,7 @@ def make_shell(
         secret_key="x" * 32,
         state_dir=tmp_path,
         default_window_days=default_window_days,
+        max_range_days=max_range_days,
         cookie_secure=False,
     )
     shell = DashboardShell(
@@ -1084,6 +1086,10 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
     assert shell.settings_x_label.value == "Time"
     assert shell.settings_y_label is not None
     assert shell.settings_y_label.value == "Value"
+    assert shell.settings_start_date is not None
+    assert shell.settings_start_date.value is None
+    assert shell.settings_end_date is not None
+    assert shell.settings_end_date.value is None
     assert shell.settings_x_data is not None
     assert shell.settings_x_data.value == "ts"
     assert option_values(shell.settings_x_data) == ["ts", "ts_utc"]
@@ -1123,8 +1129,12 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
     assert shell.has_unpublished_changes(figure["id"]) is False
     assert shell.settings_delete is not None
     assert shell.settings_message is not None
-    assert "Figure settings" in shell.settings_body.objects[0].object
-    assert "Mappings" in shell.settings_body.objects[4].object
+    headings = [
+        getattr(obj, "object", "") for obj in shell.settings_body.objects
+    ]
+    assert "Figure settings" in headings[0]
+    assert any("Data range" in heading for heading in headings)
+    assert any("Mappings" in heading for heading in headings)
 
 
 def test_editing_a_figure_keeps_the_change_local_until_published(tmp_path) -> None:
@@ -1420,7 +1430,64 @@ def test_a_figure_without_data_shows_an_inline_message(tmp_path, monkeypatch) ->
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.HTML)
-    assert "No data available for this range" in chart.object
+    assert "No data in range" in chart.object
+    assert "<svg" in chart.object
+    assert "Untitled figure" in chart.object
+
+
+def test_figure_date_range_is_sent_to_the_chart_api(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    assert shell.settings_start_date is not None
+    assert shell.settings_end_date is not None
+
+    shell.settings_start_date.value = date(2026, 8, 1)
+    shell.settings_end_date.value = date(2026, 8, 13)
+
+    params = shell.client.chart_calls[-1]
+    assert params["start"] == "2026-08-01T00:00:00"
+    assert params["end"] == "2026-08-13T23:59:59.999999"
+
+
+def test_publishing_figure_dates_persists_them(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    assert shell.settings_start_date is not None
+    assert shell.settings_end_date is not None
+
+    shell.settings_start_date.value = date(2026, 8, 1)
+    shell.settings_end_date.value = date(2026, 8, 13)
+    shell.settings_publish.clicks += 1  # type: ignore[union-attr]
+
+    stored = scenes.find_figure(
+        scenes.find_scene(store.load(), shell.selected_scene_id), figure["id"]
+    )
+    assert stored is not None
+    assert stored["start_date"] == "2026-08-01"
+    assert stored["end_date"] == "2026-08-13"
+    assert shell.has_unpublished_changes(figure["id"]) is False
+
+
+def test_an_overlong_figure_range_does_not_call_the_api(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, max_range_days=30)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    assert shell.settings_start_date is not None
+    assert shell.settings_end_date is not None
+    calls_before = len(shell.client.chart_calls)
+
+    shell.settings_start_date.value = date(2026, 8, 1)
+    shell.settings_end_date.value = date(2026, 9, 15)
+
+    chart = shell.figure_cards[figure["id"]].chart
+    assert isinstance(chart, pn.pane.HTML)
+    assert "30-day limit" in chart.object
+    assert len(shell.client.chart_calls) == calls_before
 
 
 def test_a_failed_chart_load_does_not_break_the_scene(tmp_path, monkeypatch) -> None:

@@ -111,7 +111,7 @@ curl -H "Authorization: Bearer $READ_API_TOKEN" \
 | `POSTGRES_HOST` / `POSTGRES_PORT` / `POSTGRES_DB` | `db` / `5432` / `transducer` | Connection |
 | `READ_API_TOKENS` | required | Comma-separated `label:token` pairs |
 | `READ_MAX_ROWS` | `10000` | Maximum page size |
-| `READ_MAX_WINDOW_DAYS` | `31` | Maximum `start`..`end` span |
+| `READ_MAX_WINDOW_DAYS` | `31` | Maximum `start`..`end` span (Compose defaults it to `430` for the imported history) |
 | `API_CORS_ORIGINS` | empty | Comma-separated allowed browser origins |
 | `API_DOCS_ENABLED` | `false` | Serve `/docs` and `/openapi.json` |
 | `SITE_TIMEZONE` | `America/New_York` | Default interpretation zone |

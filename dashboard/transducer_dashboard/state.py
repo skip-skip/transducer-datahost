@@ -20,6 +20,7 @@ import os
 import shutil
 import threading
 from collections.abc import Callable, Mapping
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -91,8 +92,12 @@ FIGURE_KEYS = frozenset(
         "layout",
         "created_at",
         "updated_at",
+        # Optional: absent or null means "use the dashboard-relative window".
+        "start_date",
+        "end_date",
     }
 )
+REQUIRED_FIGURE_KEYS = FIGURE_KEYS - {"start_date", "end_date"}
 MAPPINGS_KEYS = frozenset({"x", "y", "aggregation", "color"})
 LAYOUT_KEYS = frozenset({"x", "y", "w", "h"})
 UI_KEYS = frozenset(
@@ -199,10 +204,47 @@ def validate_mappings(mappings: Any, where: str = "mappings") -> dict[str, Any]:
     return mappings
 
 
+def validate_figure_date(value: Any, where: str) -> str | None:
+    """Validate a canonical ``YYYY-MM-DD`` figure date, allowing ``None``."""
+
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise StateError(f"{where} must be YYYY-MM-DD or null")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise StateError(f"{where} must be YYYY-MM-DD") from exc
+    if parsed.isoformat() != value:
+        raise StateError(f"{where} must be canonical YYYY-MM-DD")
+    return value
+
+
+def validate_figure_date_range(
+    start_date: Any, end_date: Any, where: str = "figure"
+) -> tuple[str | None, str | None]:
+    """Validate both ends of a figure range together."""
+
+    start = validate_figure_date(start_date, f"{where}.start_date")
+    end = validate_figure_date(end_date, f"{where}.end_date")
+    if (start is None) != (end is None):
+        raise StateError(f"{where} requires both start_date and end_date")
+    if (
+        start is not None
+        and end is not None
+        and date.fromisoformat(start) > date.fromisoformat(end)
+    ):
+        raise StateError(f"{where}.end_date must be on or after start_date")
+    return start, end
+
+
 def _validate_figure(figure: Any, where: str) -> None:
     if not isinstance(figure, dict):
         raise StateError(f"{where} must be an object")
-    _check_keys(figure, FIGURE_KEYS, where, required=True)
+    _check_keys(figure, FIGURE_KEYS, where, required=False)
+    missing = sorted(REQUIRED_FIGURE_KEYS - set(figure))
+    if missing:
+        raise StateError(f"{where} is missing keys: {', '.join(missing)}")
 
     _non_empty_string(figure["id"], f"{where}.id")
     _non_empty_string(figure["title"], f"{where}.title")
@@ -210,6 +252,9 @@ def _validate_figure(figure: Any, where: str) -> None:
     _non_empty_string(figure["y_label"], f"{where}.y_label")
     validate_mappings(figure["mappings"], f"{where}.mappings")
     validate_layout(figure["layout"], f"{where}.layout")
+    validate_figure_date_range(
+        figure.get("start_date"), figure.get("end_date"), where
+    )
     _non_empty_string(figure["created_at"], f"{where}.created_at")
     _non_empty_string(figure["updated_at"], f"{where}.updated_at")
 
