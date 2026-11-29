@@ -150,6 +150,12 @@ python -m pip install --no-cache-dir \
   "geofig-engine[full]==0.5.1"
 ```
 
+Keep this as a separate install. Do not combine it with `-e ".[geofig]"` in one
+`pip` command: TestPyPI hosts an unrelated `FASTAPI 1.0` sdist that can shadow
+the real FastAPI package from PyPI when TestPyPI is the primary index. The
+test-only container image installs the API dependencies from PyPI first and
+then installs geofig with `--no-deps`.
+
 Only `/charts/timeseries.png` needs this extra; all other endpoints work without
 it. The default `api/Dockerfile` is unchanged. For a container test build, use
 `api/Dockerfile.geofig` through the repository overlay:

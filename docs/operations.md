@@ -295,11 +295,26 @@ docker compose logs -f --tail 100 read-api
 scripts/healthcheck.sh
 ```
 
+If the build fails with `FileNotFoundError: 'DESCRIPTION.txt'` while installing
+`FASTAPI-1.0.tar.gz`, the image was built before the dependency split. Pull the
+latest test-branch commit and rebuild; the current `api/Dockerfile.geofig`
+installs API dependencies from PyPI first and geofig with `--no-deps`.
+
+A failed build leaves the previous `read-api` container running, so a PNG smoke
+test against it returns `404`. After a successful rebuild, force-recreate the
+service before testing:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml \
+  up -d --force-recreate read-api dashboard
+```
+
 Smoke-test the PNG endpoint from inside the read API container (it uses the
 token already present in the container environment):
 
 ```bash
-docker compose exec -T read-api python - <<'PY'
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml \
+  exec -T read-api python - <<'PY'
 import os
 import urllib.request
 

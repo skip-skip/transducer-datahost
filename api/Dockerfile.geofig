@@ -6,6 +6,10 @@
 #
 # The default api/Dockerfile intentionally stays free of geofig. Use
 # docker-compose.geofig.yml to run this image alongside the rest of the stack.
+#
+# TestPyPI also hosts an unrelated `FASTAPI 1.0` sdist that can shadow the real
+# PyPI package when TestPyPI is the primary index. Install the API and geofig
+# dependencies from PyPI first, then install geofig itself with --no-deps.
 
 FROM python:3.12-slim
 
@@ -20,11 +24,25 @@ COPY api/pyproject.toml /app/api/pyproject.toml
 COPY api/README.md /app/api/README.md
 COPY api/transducer_api /app/api/transducer_api
 
-RUN python -m pip install \
-        --no-cache-dir \
+RUN python -m pip install /app/api \
+    && python -m pip install \
+        "pandas" \
+        "matplotlib" \
+        "numpy" \
+        "openpyxl" \
+        "pyproj>=3.4" \
+        "pyshp>=2.0" \
+        "requests" \
+        "pillow" \
+        "xyzservices" \
+        "pytest" \
+        "pytest-cov" \
+        "build" \
+    && python -m pip install --no-deps \
         --index-url https://test.pypi.org/simple/ \
         --extra-index-url https://pypi.org/simple/ \
-        "/app/api[geofig]" \
+        "geofig-engine[full]==0.5.1" \
+    && python -m pip check \
     && useradd --create-home --uid 10001 appuser
 
 USER appuser
