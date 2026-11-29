@@ -458,6 +458,43 @@ def test_grouped_points_shares_the_row_budget_across_groups() -> None:
     assert "GROUP BY bucket, grp" in statements[1]
 
 
+@pytest.mark.parametrize("path", ["/points", "/results/points"])
+def test_grouped_endpoints_always_group_by_grp(path: str) -> None:
+    statements: list[str] = []
+
+    class RecordingCursor(FakeCursor):
+        def execute(self, statement, params=None):
+            statements.append(statement)
+
+    class RecordingConnection(FakeConnection):
+        def cursor(self, row_factory=None):
+            return RecordingCursor()
+
+    class RecordingDatabase:
+        def connect(self):
+            return RecordingConnection()
+
+    settings = ReadSettings(
+        database=RecordingDatabase(), tokens={"test": "token"}
+    )
+    client = TestClient(create_app(settings))
+
+    response = client.get(
+        path,
+        params={
+            "start": "2026-01-01T00:00:00",
+            "end": "2026-01-02T00:00:00",
+        },
+        headers={"Authorization": "Bearer token"},
+    )
+
+    assert response.status_code == 200
+    assert len(statements) == 1
+    assert 'grp AS "group"' in statements[0]
+    assert "GROUP BY bucket, grp" in statements[0]
+    assert "ORDER BY bucket, grp" in statements[0]
+
+
 def test_grouped_points_applies_optional_filters() -> None:
     captured: dict[str, object] = {}
 

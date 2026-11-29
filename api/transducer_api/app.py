@@ -729,7 +729,10 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             if group_column is None
             else f"COALESCE({group_column}::text, '')"
         )
-        group_dims = "" if group_column is None else ", grp"
+        # ``grp`` is constant when no grouping column is selected, but
+        # PostgreSQL still requires it in GROUP BY because the outer query
+        # projects the CTE column. Grouping by a constant is harmless.
+        group_dims = ", grp"
         value_column = Y_COLUMNS[y]
         aggregate_function = AGGREGATE_FUNCTIONS[aggregation]
         aggregate_expr = (
@@ -1022,7 +1025,10 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             if group_column is None
             else f"COALESCE({group_column}::text, '')"
         )
-        group_dims = "" if group_column is None else ", grp"
+        # ``grp`` is constant when no grouping column is selected, but
+        # PostgreSQL still requires it in GROUP BY because the outer query
+        # projects the CTE column. Grouping by a constant is harmless.
+        group_dims = ", grp"
         value_column = "plot_value" if include_nondetects else "value_num"
         aggregate_function = AGGREGATE_FUNCTIONS[aggregation]
         aggregate_expr = (
