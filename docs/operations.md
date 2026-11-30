@@ -275,7 +275,7 @@ docker compose logs migrate
 
 ### Test the geofig branch
 
-The `test/geofig-engine-0.5.1` branch renders dashboard charts in the read API.
+The `test/geofig-engine-0.6.0` branch renders dashboard charts in the read API.
 Geofig is an optional extra, so the default image is unchanged; use the
 test-only Compose overlay to build a read API image that installs it from
 TestPyPI. Record the current branch/commit before switching:
@@ -285,7 +285,7 @@ git status -sb
 git rev-parse HEAD
 
 git fetch --all --prune
-git checkout test/geofig-engine-0.5.1
+git checkout test/geofig-engine-0.6.0
 git pull --ff-only
 
 docker compose -f docker-compose.yml -f docker-compose.geofig.yml config

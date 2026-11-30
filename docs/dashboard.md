@@ -442,10 +442,9 @@ Automated coverage in `dashboard/tests` for the current design:
 - `ReadClient.chart_png(...)`, its `204`/invalid-PNG handling, and settings behavior.
 - Dev fixtures, the demo seed, and the prod-like login path.
 
-Latest local results on `test/geofig-engine-0.5.1`: `api/tests` passed 66 tests,
-`dashboard/tests` passed 285 tests, and `ingest/tests` passed 103 tests with 5
-skips; the combined run passed 454 tests with 5 skips. `ruff check api dashboard
-ingest`, `mypy dashboard/transducer_dashboard`, and `pip check` are clean. Browser
+Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 467
+tests with 5 skips using `geofig-engine==0.6.0`. `ruff check api dashboard ingest`,
+`mypy dashboard/transducer_dashboard`, and `pip check` are clean. Browser
 verification remains in the checklist below.
 
 Manual browser checklist:

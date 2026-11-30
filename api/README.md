@@ -140,14 +140,14 @@ READ_API_TOKENS=local:token READ_PASSWORD=... POSTGRES_HOST=127.0.0.1 \
 
 Compose uses the same factory command on port 8080 behind Caddy. Geofig is an
 optional extra, not part of that default install. To exercise the chart endpoint,
-install it from TestPyPI (the published wheel is `geofig-engine==0.5.1`, SHA-256
-`abca488214782bd247a9873c0b6ac3844b2a3005eb4732a7942d065744e9003e`):
+install it from TestPyPI (the published wheel is `geofig-engine==0.6.0`, SHA-256
+`dad08b23870033d94a805d8ac19af54197836120440674f2674022f78aa6fe51`):
 
 ```bash
 python -m pip install --no-cache-dir \
   --index-url https://test.pypi.org/simple/ \
   --extra-index-url https://pypi.org/simple/ \
-  "geofig-engine[full]==0.5.1"
+  "geofig-engine[full]==0.6.0"
 ```
 
 Keep this as a separate install. Do not combine it with `-e ".[geofig]"` in one
