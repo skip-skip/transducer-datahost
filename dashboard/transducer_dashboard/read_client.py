@@ -22,18 +22,7 @@ class ReadClient:
     def close(self) -> None:
         self._client.close()
 
-    def _request(
-        self, token: str, path: str, params: dict[str, Any] | None = None
-    ) -> httpx.Response:
-        try:
-            response = self._client.get(
-                path,
-                params=params,
-                headers={"Authorization": f"Bearer {token}"},
-            )
-        except httpx.HTTPError as exc:
-            raise ReadApiError(502, "read API is unreachable") from exc
-
+    def _check_response(self, response: httpx.Response) -> httpx.Response:
         if response.status_code == 401:
             raise ReadApiError(401, "invalid or expired token")
         if response.status_code == 404:
@@ -48,6 +37,38 @@ class ReadClient:
                 pass
             raise ReadApiError(response.status_code, detail)
         return response
+
+    def _request(
+        self, token: str, path: str, params: dict[str, Any] | None = None
+    ) -> httpx.Response:
+        try:
+            response = self._client.get(
+                path,
+                params=params,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        except httpx.HTTPError as exc:
+            raise ReadApiError(502, "read API is unreachable") from exc
+        return self._check_response(response)
+
+    def _post(
+        self,
+        token: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        try:
+            response = self._client.post(
+                path,
+                params=params,
+                json=payload,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        except httpx.HTTPError as exc:
+            raise ReadApiError(502, "read API is unreachable") from exc
+        return self._check_response(response)
 
     def _get(
         self, token: str, path: str, params: dict[str, Any] | None = None
@@ -160,12 +181,16 @@ class ReadClient:
         data = payload.get("data") if isinstance(payload, dict) else None
         return data if isinstance(data, list) else []
 
-    def chart_png(
-        self, token: str, *, params: dict[str, Any]
-    ) -> bytes | None:
-        """Fetch a server-rendered chart, or ``None`` for an empty range."""
+    def chart_templates(self, token: str) -> dict[str, Any]:
+        """Fetch geofig's data-free template catalog from the read API."""
 
-        response = self._request(token, "/charts/timeseries.png", params=params)
+        payload = self._get(token, "/charts/templates")
+        if not isinstance(payload, dict):
+            raise ReadApiError(502, "read API returned an invalid template catalog")
+        return payload
+
+    @staticmethod
+    def _png_bytes(response: httpx.Response) -> bytes | None:
         if response.status_code == 204:
             return None
         content_type = response.headers.get("content-type", "")
@@ -174,6 +199,31 @@ class ReadClient:
         if not response.content.startswith(b"\x89PNG\r\n\x1a\n"):
             raise ReadApiError(502, "read API returned an invalid PNG")
         return response.content
+
+    def chart_png(
+        self, token: str, *, params: dict[str, Any]
+    ) -> bytes | None:
+        """Fetch the legacy server-rendered chart, or ``None`` for no data."""
+
+        response = self._request(token, "/charts/timeseries.png", params=params)
+        return self._png_bytes(response)
+
+    def render_chart_png(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> bytes | None:
+        """Fetch a template-driven chart, or ``None`` for an empty range."""
+
+        response = self._post(
+            token,
+            "/charts/render.png",
+            params=params,
+            payload=payload,
+        )
+        return self._png_bytes(response)
 
     def result_points(
         self,

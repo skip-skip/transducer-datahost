@@ -17,7 +17,9 @@ Base URL in production: `https://<INGEST_HOSTNAME>:8443/api`.
 | GET | `/series?serial=&identification=&unit=&data_kind=` | Channel/series metadata |
 | GET | `/series/{id}` | One series with reading count and first/last timestamps |
 | GET | `/points?start=&end=&points=&tz=local\|utc&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum` | Bucketed, aggregated points across all series, optionally grouped |
-| GET | `/charts/timeseries.png?start=&end=&points=&tz=local\|utc&x=ts\|ts_utc&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum&width=&height=&title=&x_label=&y_label=` | Server-rendered PNG of the legacy `/points` buckets |
+| GET | `/charts/templates` | Data-free geofig template descriptions plus whitelisted grouped-points columns |
+| POST | `/charts/render.png?start=&end=&points=&tz=local\|utc&aggregation=mean\|min\|max\|count\|sum&...` | Server-rendered PNG for a validated template mapping sent as JSON |
+| GET | `/charts/timeseries.png?start=&end=&points=&tz=local\|utc&x=ts\|ts_utc&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum&width=&height=&title=&x_label=&y_label=` | Legacy fixed-template PNG of the same `/points` buckets |
 | GET | `/series/{id}/points?start=&end=&points=&tz=local\|utc` | Bucketed points for one series; kept for compatibility |
 | GET | `/readings?start=&end=&serial=&channel=&identification=&unit=&location=&series_id=&data_kind=&tz=local\|utc` | Time-series data |
 | GET | `/readings/latest?serial=&channel=&data_kind=` | Most recent reading per series |
@@ -54,6 +56,21 @@ in memory for 60 seconds in a 64-entry LRU; the cache key never includes the
 bearer token. An empty or unplottable window returns `204 No Content`, invalid
 parameters return `400`, and renderer failures return a generic `500` without
 leaking internals. The JSON endpoints are unchanged.
+
+Template-driven rendering is available through two additional endpoints:
+
+- `GET /charts/templates` returns `geofig-engine==0.6.0`'s data-free template
+  descriptions, each field's accepted types, and the whitelisted grouped-points
+  columns. It returns `503` when template descriptions are unavailable.
+- `POST /charts/render.png` takes the same window, filters, `points`, `tz`, and
+  `aggregation` query parameters as `/charts/timeseries.png`, plus a JSON body of
+  `template`, `mapping`, and `settings`. Supported settings are `title`,
+  `x_label`, `y_label`, `width` (320–2400, default 900), and `height`
+  (160–1600, default 300). Mapping values must be whitelisted column names;
+  `null` on an optional field applies the template default. The renderer uses
+  grouped `/points` rows and the same cache, lock, `image/png` response, `204`
+  empty-window result, `400` validation errors, and generic `500` failure
+  behavior as the legacy endpoint.
 
 `/series/{id}/points` keeps the same bucketing for one series (with an optional
 `location_id` scope) and remains available for compatibility.
@@ -121,8 +138,8 @@ curl -H "Authorization: Bearer $READ_API_TOKEN" \
 - Uses only the `transducer_read` role; no write or DDL capability. It can read
   `observation` reference tables and `v_result`, but not base `observation.result`.
 - Bearer authentication is applied at the router level, before any database connection.
-- Chart rendering uses a fixed template, whitelisted mappings, and a process-wide
-  lock; renderer errors are never returned to the caller.
+- Chart rendering uses whitelisted templates, mappings, and settings under a
+  process-wide lock; renderer errors are never returned to the caller.
 - Parameterized queries; no string interpolation.
 - Pagination and maximum time-window limits enforced.
 - CORS is empty by default; set `API_CORS_ORIGINS` for browser dashboards.
@@ -156,8 +173,9 @@ the real FastAPI package from PyPI when TestPyPI is the primary index. The
 test-only container image installs the API dependencies from PyPI first and
 then installs geofig with `--no-deps`.
 
-Only `/charts/timeseries.png` needs this extra; all other endpoints work without
-it. The default `api/Dockerfile` is unchanged. For a container test build, use
+The chart endpoints need this extra (`/charts/templates` specifically requires
+0.6.0); all other endpoints work without it. The default `api/Dockerfile` is
+unchanged. For a container test build, use
 `api/Dockerfile.geofig` through the repository overlay:
 
 ```bash

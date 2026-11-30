@@ -169,10 +169,11 @@ def test_build_shell_seeds_a_demo_scene(tmp_path) -> None:
 
     figure = shell.store.load()["scenes"][0]["figures"][0]
     assert figure["y_label"] == "Water level (ft)"
+    assert figure["template"] == "timeseries"
+    assert figure["aggregation"] == "mean"
     assert figure["mappings"] == {
         "x": "ts",
         "y": "value",
-        "aggregation": "mean",
         "color": "identification",
     }
 

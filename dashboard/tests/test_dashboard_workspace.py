@@ -6,7 +6,7 @@ from typing import Any
 import panel as pn
 import pytest
 
-from transducer_dashboard import scenes
+from transducer_dashboard import chart_templates, scenes
 from transducer_dashboard.auth import Session
 from transducer_dashboard.grid import GRID_BACKGROUND
 from transducer_dashboard.read_client import ReadApiError
@@ -87,8 +87,10 @@ PNG = base64.b64decode(
 
 
 class FakeReadClient:
-    def __init__(self) -> None:
+    def __init__(self, catalog: dict[str, Any] | None = None) -> None:
         self.chart_calls: list[dict[str, Any]] = []
+        self.render_calls: list[dict[str, Any]] = []
+        self.catalog = catalog
 
     def whoami(self, token: str) -> str:
         return "alice"
@@ -123,10 +125,27 @@ class FakeReadClient:
     ) -> list[dict]:
         return [dict(row) for row in POINTS]
 
+    def chart_templates(self, token: str) -> dict[str, Any]:
+        if self.catalog is None:
+            raise ReadApiError(503, "template catalog is unavailable")
+        return self.catalog
+
     def chart_png(
         self, token: str, *, params: dict[str, Any]
     ) -> bytes | None:
         self.chart_calls.append(dict(params))
+        return PNG
+
+    def render_chart_png(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> bytes | None:
+        self.render_calls.append(
+            {"params": dict(params), "payload": json.loads(json.dumps(payload))}
+        )
         return PNG
 
 
@@ -136,6 +155,7 @@ def make_shell(
     token: str = "good",
     default_window_days: int = 7,
     max_range_days: int = 430,
+    client: FakeReadClient | None = None,
 ) -> tuple[DashboardShell, StateStore]:
     store = StateStore(tmp_path)
     store.ensure()
@@ -149,7 +169,7 @@ def make_shell(
     )
     shell = DashboardShell(
         store,
-        FakeReadClient(),  # type: ignore[arg-type]
+        client or FakeReadClient(),  # type: ignore[arg-type]
         Session(label=label, token=token),
         settings,
     )
@@ -1074,6 +1094,42 @@ def option_values(select) -> list:
     return list(select.options.values())
 
 
+def mapping_widget(shell: DashboardShell, key: str):
+    widget = shell.settings_mapping.get(key)
+    assert widget is not None
+    return widget
+
+
+def api_catalog() -> dict[str, Any]:
+    catalog = chart_templates.fallback_catalog()
+    catalog["source"] = "api"
+    catalog["columns"]["min_value"] = {
+        "key": "min_value",
+        "label": "Minimum",
+        "types": ["number"],
+    }
+    catalog["columns"]["n"] = {"key": "n", "label": "Count", "types": ["number"]}
+    bivariate = json.loads(json.dumps(catalog["templates"]["timeseries"]))
+    bivariate["key"] = "bivariate"
+    bivariate["name"] = "bivariate"
+    bivariate["summary"] = "Scatter plot of two columns."
+    bivariate["mapping"]["fields"].append(
+        {
+            "key": "size",
+            "label": "Size",
+            "required": False,
+            "default": None,
+            "binding": "column_or_value",
+            "cardinality": "one",
+            "accepted_types": ["number"],
+            "candidates": ["n"],
+            "description": "Marker size.",
+        }
+    )
+    catalog["templates"]["bivariate"] = bivariate
+    return catalog
+
+
 def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
@@ -1090,12 +1146,13 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
     assert shell.settings_start_date.value is None
     assert shell.settings_end_date is not None
     assert shell.settings_end_date.value is None
-    assert shell.settings_x_data is not None
-    assert shell.settings_x_data.value == "ts"
-    assert option_values(shell.settings_x_data) == ["ts", "ts_utc"]
-    assert shell.settings_y_data is not None
-    assert shell.settings_y_data.value == "value"
-    assert option_values(shell.settings_y_data) == ["value"]
+    assert shell.settings_template is not None
+    assert shell.settings_template.value == "timeseries"
+    assert option_values(shell.settings_template) == ["timeseries"]
+    assert mapping_widget(shell, "x").value == "ts"
+    assert option_values(mapping_widget(shell, "x")) == ["ts", "ts_utc"]
+    assert mapping_widget(shell, "y").value == "value"
+    assert option_values(mapping_widget(shell, "y")) == ["value"]
     assert shell.settings_aggregation is not None
     assert shell.settings_aggregation.value == "mean"
     assert option_values(shell.settings_aggregation) == [
@@ -1105,9 +1162,8 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
         "count",
         "sum",
     ]
-    assert shell.settings_color is not None
-    assert shell.settings_color.value == "identification"
-    assert option_values(shell.settings_color) == [
+    assert mapping_widget(shell, "color").value == "identification"
+    assert option_values(mapping_widget(shell, "color")) == [
         "",
         "location",
         "series",
@@ -1116,12 +1172,6 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
         "unit",
         "data_kind",
         "channel",
-        "source_type",
-        "parameter",
-        "fraction_type",
-        "detection_flag",
-        "quality_flag",
-        "method",
     ]
     assert shell.settings_publish is not None
     assert shell.settings_publish.label == "Published"
@@ -1134,7 +1184,79 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
     ]
     assert "Figure settings" in headings[0]
     assert any("Data range" in heading for heading in headings)
+    assert any("Chart" in heading for heading in headings)
     assert any("Mappings" in heading for heading in headings)
+
+
+def test_template_fields_come_from_the_api_catalog(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+
+    assert shell.settings_template is not None
+    assert option_values(shell.settings_template) == ["timeseries", "bivariate"]
+    assert list(shell.settings_mapping) == ["x", "y", "color"]
+
+    shell.settings_template.value = "bivariate"
+
+    assert list(shell.settings_mapping) == ["x", "y", "color", "size"]
+    assert list(option_values(mapping_widget(shell, "size"))) == [
+        "",
+        "n",
+        "value",
+        "min_value",
+    ]
+
+
+def test_generic_chart_request_uses_template_mapping(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+
+    assert client.chart_calls == []
+    assert len(client.render_calls) == 1
+    request = client.render_calls[-1]
+    assert request["params"]["aggregation"] == "mean"
+    assert request["params"]["tz"] == "local"
+    assert request["payload"] == {
+        "template": "timeseries",
+        "mapping": {"x": "ts", "y": "value", "color": "identification"},
+        "settings": {"title": "Untitled figure", "x_label": "Time", "y_label": "Value"},
+    }
+
+
+def test_changing_template_preserves_compatible_mapping_values(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_template.value = "bivariate"
+
+    # The mapping still fits the new template, so only the template is a draft.
+    assert shell._drafts[figure["id"]] == {"template": "bivariate"}
+    assert client.render_calls[-1]["payload"]["template"] == "bivariate"
+
+
+def test_publishing_the_template_persists_it(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_template.value = "bivariate"
+    shell.settings_publish.clicks += 1
+
+    stored = store.load()["scenes"][0]["figures"][0]
+    assert stored["template"] == "bivariate"
+    assert stored["mappings"] == {
+        "x": "ts",
+        "y": "value",
+        "color": "identification",
+    }
+    assert shell.has_unpublished_changes(figure["id"]) is False
 
 
 def test_editing_a_figure_keeps_the_change_local_until_published(tmp_path) -> None:
@@ -1164,21 +1286,17 @@ def test_publishing_updates_the_figure_and_the_ribbon(tmp_path) -> None:
     shell.settings_title.value = "Well level"
     shell.settings_x_label.value = "Local time"
     shell.settings_y_label.value = "Head (ft)"
-    shell.settings_x_data.value = "ts_utc"
+    mapping_widget(shell, "x").value = "ts_utc"
     shell.settings_aggregation.value = "max"
-    shell.settings_color.value = ""
+    mapping_widget(shell, "color").value = ""
     shell.settings_publish.clicks += 1
 
     stored = store.load()["scenes"][0]["figures"][0]
     assert stored["title"] == "Well level"
     assert stored["x_label"] == "Local time"
     assert stored["y_label"] == "Head (ft)"
-    assert stored["mappings"] == {
-        "x": "ts_utc",
-        "y": "value",
-        "aggregation": "max",
-        "color": None,
-    }
+    assert stored["aggregation"] == "max"
+    assert stored["mappings"] == {"x": "ts_utc", "y": "value"}
     assert shell.figure_cards[figure["id"]].ribbon.label == "Well level"
     assert shell.has_unpublished_changes(figure["id"]) is False
     assert shell.settings_publish.label == "Published"
@@ -1261,41 +1379,23 @@ def test_publishing_a_mapping_change_writes_the_whole_mapping(
         return original(data, scene_id, figure_id, **kwargs)
 
     monkeypatch.setattr(scenes, "update_figure", spy)
-    shell.settings_color.value = "unit"
+    mapping_widget(shell, "color").value = "unit"
     shell.settings_publish.clicks += 1
 
-    assert calls == [
-        {
-            "mappings": {
-                "x": "ts",
-                "y": "value",
-                "aggregation": "mean",
-                "color": "unit",
-            }
-        }
-    ]
+    assert calls == [{"mappings": {"x": "ts", "y": "value", "color": "unit"}}]
 
 
 @pytest.mark.parametrize(
     "color",
-    [
-        "source_type",
-        "parameter",
-        "fraction_type",
-        "detection_flag",
-        "quality_flag",
-        "method",
-    ],
+    ["location", "series", "serial", "unit", "data_kind", "channel"],
 )
-def test_new_color_options_can_be_published_and_charted(
-    tmp_path, color: str
-) -> None:
+def test_color_options_can_be_published_and_charted(tmp_path, color: str) -> None:
     shell, store = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    shell.settings_color.value = color
+    mapping_widget(shell, "color").value = color
     shell.settings_publish.clicks += 1
 
     stored = store.load()["scenes"][0]["figures"][0]
@@ -1333,7 +1433,7 @@ def test_publishing_rejects_a_blank_title(tmp_path) -> None:
     assert shell.has_unpublished_changes(figure["id"]) is True
 
 
-def test_changing_a_mapping_refreshes_the_chart(tmp_path) -> None:
+def test_changing_aggregation_refreshes_the_chart(tmp_path) -> None:
     shell, store = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
@@ -1343,9 +1443,9 @@ def test_changing_a_mapping_refreshes_the_chart(tmp_path) -> None:
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.Image)
-    assert shell._drafts[figure["id"]]["mappings"]["aggregation"] == "sum"
+    assert shell._drafts[figure["id"]]["aggregation"] == "sum"
     stored = store.load()["scenes"][0]["figures"][0]
-    assert stored["mappings"]["aggregation"] == "mean"
+    assert stored["aggregation"] == "mean"
 
 
 def test_deleting_a_figure_requires_confirmation(tmp_path) -> None:
@@ -1382,7 +1482,7 @@ def test_a_draft_selection_renders_an_image_chart(tmp_path) -> None:
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    shell.settings_color.value = "series"
+    mapping_widget(shell, "color").value = "series"
 
     assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Image)
     assert store.load()["scenes"][0]["figures"][0]["mappings"]["color"] == (
@@ -1538,10 +1638,11 @@ def test_a_new_figure_renders_a_chart_with_the_default_mappings(tmp_path) -> Non
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.Image)
+    assert figure["template"] == "timeseries"
+    assert figure["aggregation"] == "mean"
     assert figure["mappings"] == {
         "x": "ts",
         "y": "value",
-        "aggregation": "mean",
         "color": "identification",
     }
 
@@ -1557,7 +1658,7 @@ def configure_and_publish(
     shell.settings_title.value = title
     shell.settings_x_label.value = x_label
     shell.settings_y_label.value = y_label
-    shell.settings_color.value = color
+    mapping_widget(shell, "color").value = color
     shell.settings_publish.clicks += 1
 
 
@@ -1594,10 +1695,11 @@ def test_selecting_a_figure_does_not_create_a_draft(tmp_path) -> None:
     # Rebuilding the settings form must not look like an edit: Panel pushes the
     # fresh widgets to the browser, and a Select whose value is not among its
     # options is reset to None during that sync.
-    _sync_widget_to_model(shell.settings_x_data)
-    _sync_widget_to_model(shell.settings_y_data)
+    _sync_widget_to_model(mapping_widget(shell, "x"))
+    _sync_widget_to_model(mapping_widget(shell, "y"))
+    _sync_widget_to_model(mapping_widget(shell, "color"))
     _sync_widget_to_model(shell.settings_aggregation)
-    _sync_widget_to_model(shell.settings_color)
+    _sync_widget_to_model(shell.settings_template)
 
     assert shell.has_unpublished_changes(first["id"]) is False
     assert shell.has_unpublished_changes(second["id"]) is False

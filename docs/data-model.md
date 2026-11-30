@@ -280,9 +280,9 @@ service:
 
 - `scenes`: shared scenes visible to every valid read token. Each scene has a name and a
   list of figures.
-- Each figure stores `id`, `title`, `x_label`, `y_label`, `mappings` (`x`, `y`,
-  `aggregation`, `color`), a grid `layout` (`x`, `y`, `w`, `h`), `created_at`, and
-  `updated_at`.
+- Each figure stores `id`, `title`, `x_label`, `y_label`, optional `template`,
+  optional figure-level `aggregation`, `mappings`, a grid `layout` (`x`, `y`, `w`,
+  `h`), `created_at`, and `updated_at`.
 - `ui[<read-token label>]`: selected scene, selected figure, and scenes drawer collapse
   state (stored as `scenes_tray_collapsed`).
 
@@ -290,16 +290,19 @@ Unpublished figure edits are not part of the document. They live in the browser 
 as a per-figure draft and are discarded on reload; publishing writes the changed figure
 fields back to the shared scene.
 
-Figures no longer bind to a single `series_id` and `location_id`. `mappings.x` selects
-`ts` (site-local) or `ts_utc` (default `ts`); `mappings.y` is a data-column selector with
-only `value` (the default); `mappings.aggregation` selects `mean` (the default), `min`,
-`max`, `count`, or `sum` and reduces each bucket into the `value` field;
-`mappings.color` selects a grouping field (`none`, `location`, `series`, `serial`,
-`identification`, `unit`, `data_kind`, or `channel`, default `identification`). The
-dashboard reads bucketed, optionally grouped rows from `GET /api/points` with `y` and
-`aggregation` query params; the endpoint returns the aggregated `value` and echoes both
-params. Those rows draw from `v_reading` and `v_reading_utc`, so the read role needs no
-new grants. The time window is global, set by `DASHBOARD_DEFAULT_WINDOW_DAYS`.
+Figures no longer bind to a single `series_id` and `location_id`. `template` names
+a chart recipe (default `timeseries`), and `mappings` bind that template's declared
+fields to whitelisted grouped-points columns. The API catalog supplies the fields
+and accepted column types, so state validation only requires short string keys with
+column-name-or-null values. Older figures that kept `aggregation` inside `mappings`
+are normalized in memory on load without a state version bump or file rewrite.
+Figure-level `aggregation` selects `mean` (the default), `min`, `max`, `count`, or
+`sum` and reduces each bucket into the `value` field. The dashboard reads bucketed,
+optionally grouped rows from `GET /api/points` with `y` and `aggregation` query
+params; the endpoint returns the aggregated `value` and echoes both params. Those
+rows draw from `v_reading` and `v_reading_utc`, so the read role needs no new grants.
+A figure may override the global `DASHBOARD_DEFAULT_WINDOW_DAYS` window with its own
+`start_date`/`end_date`.
 
 A version 3 document is archived as `state.v3.json` and replaced with a fresh empty
 version 4 document on first load; version 1 and version 2 documents are archived as

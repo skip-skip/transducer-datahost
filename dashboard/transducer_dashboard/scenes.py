@@ -12,9 +12,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .state import (
+    AGGREGATIONS,
+    DEFAULT_AGGREGATION,
     DEFAULT_FIGURE_HEIGHT,
     DEFAULT_FIGURE_WIDTH,
     DEFAULT_MAPPINGS,
+    DEFAULT_TEMPLATE,
     DEFAULT_X_LABEL,
     DEFAULT_Y_LABEL,
     GRID_COLUMNS,
@@ -253,6 +256,8 @@ def _append_figure(
         "title": DEFAULT_FIGURE_TITLE,
         "x_label": DEFAULT_X_LABEL,
         "y_label": DEFAULT_Y_LABEL,
+        "template": DEFAULT_TEMPLATE,
+        "aggregation": DEFAULT_AGGREGATION,
         "mappings": dict(DEFAULT_MAPPINGS),
         "start_date": None,
         "end_date": None,
@@ -273,6 +278,8 @@ def update_figure(
     title: str | None = None,
     x_label: str | None = None,
     y_label: str | None = None,
+    template: str | None = None,
+    aggregation: str | None = None,
     mappings: dict[str, Any] | None = None,
     start_date: Any = _UNSET,
     end_date: Any = _UNSET,
@@ -284,6 +291,15 @@ def update_figure(
             if not isinstance(value, str) or not value.strip():
                 raise SceneError(f"{field} must not be blank")
             figure[field] = value.strip()
+    if template is not None:
+        if not isinstance(template, str) or not template.strip():
+            raise SceneError("template must not be blank")
+        figure["template"] = template.strip()
+    if aggregation is not None:
+        if aggregation not in AGGREGATIONS:
+            allowed = ", ".join(AGGREGATIONS)
+            raise SceneError(f"aggregation must be one of {allowed}")
+        figure["aggregation"] = aggregation
     if start_date is not _UNSET or end_date is not _UNSET:
         candidate_start = (
             start_date if start_date is not _UNSET else figure.get("start_date")

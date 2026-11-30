@@ -25,7 +25,7 @@ from typing import Any
 
 import panel as pn
 
-from . import scenes, time_windows
+from . import chart_templates, scenes, time_windows
 from .auth import Session
 from .grid import (
     GRID_BACKGROUND,
@@ -39,6 +39,7 @@ from .grid import (
 from .read_client import ReadApiError, ReadClient
 from .settings import DashboardSettings
 from .state import (
+    AGGREGATIONS,
     GRID_COLUMNS,
     GRID_ROW_HEIGHT,
     GRID_ROWS,
@@ -90,8 +91,6 @@ HEADER_RIGHT_STYLE = (
 )
 MUTED_STYLE = "color:#5b6472;"
 
-X_DATA_OPTIONS = {"Time (site local)": "ts", "Time (UTC)": "ts_utc"}
-Y_DATA_OPTIONS = {"Value": "value"}
 AGGREGATION_OPTIONS = {
     "Mean": "mean",
     "Minimum": "min",
@@ -99,23 +98,6 @@ AGGREGATION_OPTIONS = {
     "Count": "count",
     "Sum": "sum",
 }
-COLOR_OPTIONS = {
-    "None": "",
-    "Location": "location",
-    "Series": "series",
-    "Serial number": "serial",
-    "Analyte": "identification",
-    "Unit": "unit",
-    "Data kind": "data_kind",
-    "Channel": "channel",
-    "Source type": "source_type",
-    "Parameter": "parameter",
-    "Fraction type": "fraction_type",
-    "Detection flag": "detection_flag",
-    "Quality flag": "quality_flag",
-    "Method": "method",
-}
-
 # The notice is an HTML pane too, so it carries its own stylesheet. Fixing it to
 # the viewport keeps transient messages out of the shell's layout.
 NOTICE_CSS = """
@@ -293,6 +275,10 @@ class DashboardShell:
         self._suspend_settings = False
         self._pending_publish: tuple[str, str] | None = None
 
+        # The catalog is fetched from the read API. A minimal built-in catalog
+        # keeps the v4 settings usable when geofig metadata is unavailable.
+        self._catalog: dict[str, Any] = chart_templates.fallback_catalog()
+
         self._scene_buttons: dict[str, pn.widgets.Button] = {}
         self.confirm_delete_button: pn.widgets.Button | None = None
         self.cancel_delete_button: pn.widgets.Button | None = None
@@ -314,10 +300,9 @@ class DashboardShell:
         self.settings_y_label: pn.widgets.TextInput | None = None
         self.settings_start_date: pn.widgets.DatePicker | None = None
         self.settings_end_date: pn.widgets.DatePicker | None = None
-        self.settings_x_data: pn.widgets.Select | None = None
-        self.settings_y_data: pn.widgets.Select | None = None
+        self.settings_template: pn.widgets.Select | None = None
         self.settings_aggregation: pn.widgets.Select | None = None
-        self.settings_color: pn.widgets.Select | None = None
+        self.settings_mapping: dict[str, pn.widgets.Select] = {}
         self.settings_message: pn.pane.HTML | None = None
         self.settings_publish: pn.widgets.Button | None = None
         self.settings_delete: pn.widgets.Button | None = None
@@ -357,6 +342,7 @@ class DashboardShell:
         self.lock_control = self._build_lock_control()
 
         self._load()
+        self._load_catalog()
         self.refresh()
 
     # -- public read-only state -------------------------------------------
@@ -410,6 +396,18 @@ class DashboardShell:
             or stored_figure != self._selected_figure_id
         ):
             self._save_ui()
+
+    def _load_catalog(self) -> None:
+        """Use the API catalog when available; otherwise keep v4 compatibility."""
+
+        fetch = getattr(self.client, "chart_templates", None)
+        if fetch is None:
+            return
+        try:
+            payload = fetch(self.session.token)
+            self._catalog = chart_templates.parse_catalog(payload)
+        except (ReadApiError, chart_templates.CatalogError, TypeError, ValueError):
+            self._catalog = chart_templates.fallback_catalog()
 
     def _resolve_scene(self, stored: str | None) -> str | None:
         if stored is not None and scenes.find_scene(self._state, stored) is not None:
@@ -769,15 +767,19 @@ class DashboardShell:
 
     @staticmethod
     def _settings_signature(figure: dict[str, Any]) -> tuple[Any, ...]:
-        mappings = figure["mappings"]
+        mappings = tuple(
+            sorted(
+                (str(key), value)
+                for key, value in figure.get("mappings", {}).items()
+            )
+        )
         return (
             figure["title"],
             figure["x_label"],
             figure["y_label"],
-            mappings["x"],
-            mappings["y"],
-            mappings["aggregation"],
-            mappings["color"],
+            figure.get("template"),
+            figure.get("aggregation"),
+            mappings,
             figure.get("start_date"),
             figure.get("end_date"),
         )
@@ -1268,7 +1270,7 @@ class DashboardShell:
             )
 
     def _render_chart(self, figure: dict[str, Any]) -> Any:
-        mappings = figure["mappings"]
+        mappings = figure.get("mappings", {})
         try:
             start_date, end_date = validate_figure_date_range(
                 figure.get("start_date"), figure.get("end_date")
@@ -1297,17 +1299,46 @@ class DashboardShell:
             "end": end,
             "points": self.settings.max_points,
             "tz": "local",
-            "x": mappings["x"],
-            "y": mappings["y"],
-            "aggregation": mappings["aggregation"],
-            "x_label": figure["x_label"],
-            "y_label": figure["y_label"],
+            "aggregation": figure.get("aggregation", "mean"),
         }
-        color = mappings["color"] or None
-        if color is not None:
-            params["group_by"] = color
+
+        template = str(figure.get("template") or chart_templates.DEFAULT_TEMPLATE)
+        render_template = getattr(self.client, "render_chart_png", None)
         try:
-            image = self.client.chart_png(self.session.token, params=params)
+            if (
+                render_template is not None
+                and self._catalog.get("source") != "fallback"
+                and template in self._catalog.get("templates", {})
+            ):
+                resolved = chart_templates.default_mapping(
+                    self._catalog, template, current=mappings
+                )
+                payload = {
+                    "template": template,
+                    "mapping": {
+                        key: value for key, value in resolved.items() if value
+                    },
+                    "settings": {
+                        "title": figure["title"],
+                        "x_label": figure["x_label"],
+                        "y_label": figure["y_label"],
+                    },
+                }
+                image = render_template(
+                    self.session.token, params=params, payload=payload
+                )
+            else:
+                legacy_params = dict(params)
+                legacy_params["x"] = mappings.get("x", "ts")
+                legacy_params["y"] = mappings.get("y", "value")
+                legacy_params["x_label"] = figure["x_label"]
+                legacy_params["y_label"] = figure["y_label"]
+                color = mappings.get("color") or None
+                if color is not None:
+                    legacy_params["group_by"] = color
+                image = self.client.chart_png(
+                    self.session.token, params=legacy_params
+                )
         except ReadApiError as exc:
             return chart_placeholder(
                 f"Could not load chart: {exc.detail}", error=True
@@ -1349,10 +1380,9 @@ class DashboardShell:
             self.settings_y_label = None
             self.settings_start_date = None
             self.settings_end_date = None
-            self.settings_x_data = None
-            self.settings_y_data = None
+            self.settings_template = None
             self.settings_aggregation = None
-            self.settings_color = None
+            self.settings_mapping = {}
             self.settings_message = None
             self.settings_publish = None
             self.settings_delete = None
@@ -1411,37 +1441,43 @@ class DashboardShell:
         )
         self.settings_end_date = end_date
 
-        x_data = pn.widgets.Select(
-            label="X-data",
-            options=X_DATA_OPTIONS,
-            value=self._option_value(X_DATA_OPTIONS, mappings["x"]),
+        template_options = chart_templates.template_options(self._catalog)
+        template = pn.widgets.Select(
+            label="Template",
+            options=template_options,
+            value=self._option_value(
+                template_options, figure.get("template", chart_templates.DEFAULT_TEMPLATE)
+            ),
             sizing_mode="stretch_width",
         )
-        self.settings_x_data = x_data
-
-        y_data = pn.widgets.Select(
-            label="Y-data",
-            options=Y_DATA_OPTIONS,
-            value=self._option_value(Y_DATA_OPTIONS, mappings["y"]),
-            sizing_mode="stretch_width",
-        )
-        self.settings_y_data = y_data
+        self.settings_template = template
 
         aggregation = pn.widgets.Select(
             label="Aggregation method",
             options=AGGREGATION_OPTIONS,
-            value=self._option_value(AGGREGATION_OPTIONS, mappings["aggregation"]),
+            value=self._option_value(
+                AGGREGATION_OPTIONS, figure.get("aggregation", "mean")
+            ),
             sizing_mode="stretch_width",
         )
         self.settings_aggregation = aggregation
 
-        color = pn.widgets.Select(
-            label="Color",
-            options=COLOR_OPTIONS,
-            value=self._option_value(COLOR_OPTIONS, mappings["color"] or ""),
-            sizing_mode="stretch_width",
-        )
-        self.settings_color = color
+        # One widget per mapping field declared by the selected template. Empty
+        # means "use the template default"; no literal constants are offered.
+        self.settings_mapping = {}
+        mapping_widgets: list[pn.widgets.Select] = []
+        for field in chart_templates.mapping_fields(self._catalog, template.value):
+            widget = pn.widgets.Select(
+                label=field["label"],
+                options=field["options"],
+                value=self._option_value(
+                    field["options"], mappings.get(field["key"]) or ""
+                ),
+                description=field["description"],
+                sizing_mode="stretch_width",
+            )
+            self.settings_mapping[field["key"]] = widget
+            mapping_widgets.append(widget)
 
         publish = pn.widgets.Button(
             label="Published",
@@ -1501,17 +1537,16 @@ class DashboardShell:
         def on_end_date(event: Any, target: str = figure_id) -> None:
             self._on_settings_date_change(event, "end_date", target)
 
-        def on_x_data(event: Any, target: str = figure_id) -> None:
-            self._on_settings_mapping_change(event, "x", target)
-
-        def on_y_data(event: Any, target: str = figure_id) -> None:
-            self._on_settings_mapping_change(event, "y", target)
+        def on_template(event: Any, target: str = figure_id) -> None:
+            self._on_settings_template_change(event, target)
 
         def on_aggregation(event: Any, target: str = figure_id) -> None:
-            self._on_settings_mapping_change(event, "aggregation", target)
+            self._on_settings_aggregation_change(event, target)
 
-        def on_color(event: Any, target: str = figure_id) -> None:
-            self._on_settings_mapping_change(event, "color", target)
+        def on_mapping(
+            event: Any, field: str, target: str = figure_id
+        ) -> None:
+            self._on_settings_mapping_change(event, field, target)
 
         # Watchers are attached after the widgets are populated so building the
         # form does not create drafts.
@@ -1520,10 +1555,15 @@ class DashboardShell:
         y_label.param.watch(on_y_label, "value")
         start_date.param.watch(on_start_date, "value")
         end_date.param.watch(on_end_date, "value")
-        x_data.param.watch(on_x_data, "value")
-        y_data.param.watch(on_y_data, "value")
+        template.param.watch(on_template, "value")
         aggregation.param.watch(on_aggregation, "value")
-        color.param.watch(on_color, "value")
+        for field_key, widget in self.settings_mapping.items():
+            widget.param.watch(
+                lambda event, key=field_key, target=figure_id: on_mapping(
+                    event, key, target
+                ),
+                "value",
+            )
 
         self._update_publish_button()
 
@@ -1535,11 +1575,11 @@ class DashboardShell:
             self._settings_heading("Data range"),
             start_date,
             end_date,
-            self._settings_heading("Mappings"),
-            x_data,
-            y_data,
+            self._settings_heading("Chart"),
+            template,
             aggregation,
-            color,
+            self._settings_heading("Mappings"),
+            *mapping_widgets,
             publish,
             *delete_controls,
             message,
@@ -1617,6 +1657,29 @@ class DashboardShell:
             value = None
         self._set_draft_field(figure_id, refresh_chart=True, **{field: value})
 
+    def _on_settings_template_change(self, event: Any, figure_id: str) -> None:
+        if self._suspend_settings:
+            return
+        stored = self._find_figure(figure_id)
+        if stored is None:
+            return
+        current = self._effective_figure(stored)
+        mapping = chart_templates.default_mapping(
+            self._catalog, event.new, current=current.get("mappings", {})
+        )
+        self._set_draft_field(
+            figure_id, template=event.new, mappings=mapping
+        )
+        self._fill_settings()
+        self._refresh_figure_chart(figure_id)
+
+    def _on_settings_aggregation_change(
+        self, event: Any, figure_id: str
+    ) -> None:
+        if self._suspend_settings:
+            return
+        self._set_draft_field(figure_id, aggregation=event.new, refresh_chart=True)
+
     def _on_settings_mapping_change(
         self, event: Any, field: str, figure_id: str
     ) -> None:
@@ -1625,11 +1688,12 @@ class DashboardShell:
         stored = self._find_figure(figure_id)
         if stored is None:
             return
-        mappings = dict(self._effective_figure(stored)["mappings"])
+        mappings = dict(self._effective_figure(stored).get("mappings", {}))
         value = event.new
-        if field == "color" and not value:
-            value = None
-        mappings[field] = value
+        if value:
+            mappings[field] = value
+        else:
+            mappings.pop(field, None)
         self._set_draft_field(
             figure_id, refresh_chart=True, mappings=mappings
         )
@@ -1643,6 +1707,11 @@ class DashboardShell:
         for field, label in labels.items():
             if not str(effective[field]).strip():
                 return f"{label} must not be blank."
+        if not str(effective.get("template") or "").strip():
+            return "Template must not be blank."
+        if effective.get("aggregation") not in AGGREGATIONS:
+            allowed = ", ".join(AGGREGATIONS)
+            return f"Aggregation must be one of {allowed}."
         try:
             validate_mappings(effective["mappings"])
         except StateError as exc:
@@ -1729,28 +1798,21 @@ class DashboardShell:
 
             if not force:
                 current = self._settings_signature(figure)
-                labels = (
-                    "title",
-                    "X-label",
-                    "Y-label",
-                    "x-data",
-                    "y-data",
-                    "aggregation",
-                    "color",
-                    "Start date",
-                    "End date",
+                watched = (
+                    ("title", 0, "Title"),
+                    ("x_label", 1, "X-label"),
+                    ("y_label", 2, "Y-label"),
+                    ("template", 3, "Template"),
+                    ("aggregation", 4, "Aggregation"),
+                    ("mappings", 5, "Mappings"),
+                    ("start_date", 6, "Start date"),
+                    ("end_date", 7, "End date"),
                 )
-                changed: list[str] = []
-                for index, field in enumerate(("title", "x_label", "y_label")):
-                    if field in fields and current[index] != baseline[index]:
-                        changed.append(labels[index])
-                if "mappings" in fields:
-                    for index in range(3, 7):
-                        if current[index] != baseline[index]:
-                            changed.append(labels[index])
-                for index, field in enumerate(("start_date", "end_date"), start=7):
-                    if field in fields and current[index] != baseline[index]:
-                        changed.append(labels[index])
+                changed = [
+                    label
+                    for field, index, label in watched
+                    if field in fields and current[index] != baseline[index]
+                ]
                 if changed:
                     raise PublishConflict(
                         "This figure changed on the server ("
@@ -1763,6 +1825,8 @@ class DashboardShell:
                 "title",
                 "x_label",
                 "y_label",
+                "template",
+                "aggregation",
                 "mappings",
                 "start_date",
                 "end_date",

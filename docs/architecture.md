@@ -120,8 +120,9 @@ attached only to internal networks.
    `processed/` or `failed/`.
 9. Consumers read legacy endpoints or `/results/points` over `v_result` with their own
    bearer token. The dashboard asks the read API for finished PNGs via
-   `/charts/timeseries.png`, which renders legacy `/points` buckets with the optional
-   `geofig-engine` extra inside the API process.
+   `POST /charts/render.png`, using template metadata from `GET /charts/templates`;
+   both render legacy `/points` buckets with the optional `geofig-engine` extra
+   inside the API process. Older clients keep using `/charts/timeseries.png`.
 
 ## 6. Deployment topology
 
@@ -138,8 +139,9 @@ attached only to internal networks.
 - `ingest-worker`: single-writer queue worker using `transducer_ingest`; reuses
   `parse_xle`, `validate`, `load`, and dispatches to the observation JSON loaders.
 - `read-api`: FastAPI read-only service using `transducer_read`, including
-  `/results/points` over `observation.v_result` and optional server-side rendering of
-  `/charts/timeseries.png` with `geofig-engine`.
+  `/results/points` over `observation.v_result` and optional server-side rendering
+  through `/charts/render.png` and the legacy `/charts/timeseries.png` with
+  `geofig-engine`.
 - `dashboard`: FastAPI + HoloViz Panel service with no database role and no client chart
   code. It displays PNG bytes returned by `read-api`, forwards the browser's read token,
   and persists shared scenes and per-user UI state in `state.json` on the

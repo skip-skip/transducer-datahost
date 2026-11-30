@@ -1,10 +1,10 @@
-"""Server-side time-series rendering backed by ``geofig-engine``.
+"""Server-side chart rendering backed by ``geofig-engine``.
 
 The read API already buckets legacy ``/points`` rows. This module turns those
-rows into a single PNG using the engine's ``timeseries`` template so the
-dashboard receives a finished image instead of constructing a client-side
-chart. Imports are lazy: installations without the optional ``geofig`` extra
-keep every other API endpoint working, and only the chart endpoint fails.
+rows into a single PNG using a template's declared mapping contract, so the
+dashboard receives a finished image instead of building a chart in the browser.
+Imports are lazy: installations without the optional ``geofig`` extra keep every
+other API endpoint working, and only the chart endpoints fail.
 """
 
 from __future__ import annotations
@@ -16,17 +16,47 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-X_COLUMNS = ("ts", "ts_utc")
-Y_COLUMNS = ("value",)
+DEFAULT_TEMPLATE = "timeseries"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MIN_WIDTH = 320
 MAX_WIDTH = 2400
 MIN_HEIGHT = 160
 MAX_HEIGHT = 1600
 
+# Columns the grouped legacy points query can supply. Template descriptions
+# declare the accepted types; this catalog is the whitelist that keeps user
+# mapping values away from SQL and out of template internals.
+DATA_COLUMNS: tuple[dict[str, Any], ...] = (
+    {"key": "ts", "label": "Time (site local)", "types": ["datetime"]},
+    {"key": "ts_utc", "label": "Time (UTC)", "types": ["datetime"]},
+    {"key": "value", "label": "Value", "types": ["number"]},
+    {"key": "min_value", "label": "Minimum", "types": ["number"]},
+    {"key": "max_value", "label": "Maximum", "types": ["number"]},
+    {"key": "n", "label": "Count", "types": ["number"]},
+    {"key": "location", "label": "Location", "types": ["category"]},
+    {"key": "series", "label": "Series", "types": ["category"]},
+    {"key": "serial", "label": "Serial number", "types": ["category"]},
+    {"key": "identification", "label": "Analyte", "types": ["category"]},
+    {"key": "unit", "label": "Unit", "types": ["category"]},
+    {"key": "data_kind", "label": "Data kind", "types": ["category"]},
+    {"key": "channel", "label": "Channel", "types": ["category"]},
+)
+DATA_COLUMNS_BY_KEY = {column["key"]: column for column in DATA_COLUMNS}
+CATEGORY_COLUMNS = tuple(
+    column["key"]
+    for column in DATA_COLUMNS
+    if "category" in column["types"]
+)
+X_COLUMNS = ("ts", "ts_utc")
+Y_COLUMNS = ("value",)
+
 # Matplotlib figures share global state, so rendering is serialized.
 _RENDER_LOCK = threading.Lock()
 _ENGINE: dict[str, Any] | None = None
+
+
+class GeofigUnavailable(RuntimeError):
+    """Raised when a geofig-only endpoint is called without the extra installed."""
 
 
 def _engine() -> dict[str, Any]:
@@ -34,17 +64,20 @@ def _engine() -> dict[str, Any]:
 
     global _ENGINE
     if _ENGINE is None:
-        import matplotlib
+        try:
+            import matplotlib
 
-        matplotlib.use("Agg", force=True)
+            matplotlib.use("Agg", force=True)
 
-        import matplotlib.pyplot as plt
-        import numpy as np
-        import pandas as pd
-        from geofig_engine import MatplotlibRenderer, build_template_specs
-        from geofig_engine.renderers.matplotlib.legend import LegendAccumulator
-        from matplotlib.backends.backend_agg import FigureCanvasAgg
-        from PIL import Image
+            import matplotlib.pyplot as plt
+            import numpy as np
+            import pandas as pd
+            from geofig_engine import MatplotlibRenderer, build_template_specs
+            from geofig_engine.renderers.matplotlib.legend import LegendAccumulator
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from PIL import Image
+        except ImportError as exc:  # pragma: no cover - depends on installation
+            raise GeofigUnavailable("geofig is not installed") from exc
 
         _ENGINE = {
             "FigureCanvasAgg": FigureCanvasAgg,
@@ -57,6 +90,109 @@ def _engine() -> dict[str, Any]:
             "plt": plt,
         }
     return _ENGINE
+
+
+def describe_templates() -> dict[str, Any]:
+    """Return geofig's data-free template catalog plus our column catalog."""
+
+    try:
+        from geofig_engine import describe_templates as engine_describe_templates
+    except (ImportError, AttributeError) as exc:  # old optional versions included
+        raise GeofigUnavailable("template descriptions are unavailable") from exc
+    payload = engine_describe_templates()
+    payload["columns"] = [dict(column) for column in DATA_COLUMNS]
+    return payload
+
+
+def describe_template(template: str) -> dict[str, Any]:
+    """Return one data-free geofig template description."""
+
+    try:
+        from geofig_engine import describe_template as engine_describe_template
+    except (ImportError, AttributeError) as exc:  # old optional versions included
+        raise GeofigUnavailable("template descriptions are unavailable") from exc
+    return engine_describe_template(template)
+
+
+def validate_mapping(
+    description: dict[str, Any], mapping: dict[str, Any]
+) -> dict[str, str]:
+    """Validate a mapping against a template description.
+
+    Values are column keys only. ``None`` on an optional field means "use the
+    template default", so the field is omitted from the returned mapping.
+    """
+
+    if not isinstance(mapping, dict):
+        raise ValueError("mapping must be an object")
+    fields = {
+        field["key"]: field
+        for field in description.get("mapping", {}).get("fields", [])
+        if isinstance(field, dict) and isinstance(field.get("key"), str)
+    }
+    allow_additional = bool(description.get("mapping", {}).get("allow_additional", True))
+    if len(mapping) > 32:
+        raise ValueError("mapping has too many fields")
+
+    cleaned: dict[str, str] = {}
+    for key, value in mapping.items():
+        if not isinstance(key, str) or not key or len(key) > 120:
+            raise ValueError("mapping keys must be non-empty strings of at most 120 chars")
+        field = fields.get(key)
+        if value is None:
+            if field is not None and field.get("required"):
+                raise ValueError(f"mapping.{key} is required")
+            continue
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"mapping.{key} must be a column name or null")
+        column = DATA_COLUMNS_BY_KEY.get(value)
+        if column is None:
+            raise ValueError(f"mapping.{key} uses an unsupported column: {value}")
+        if field is None:
+            if not allow_additional:
+                raise ValueError(f"mapping.{key} is not accepted by this template")
+        else:
+            if field.get("cardinality", "one") != "one":
+                raise ValueError(f"mapping.{key} must have cardinality one")
+            if field.get("binding", "column") not in {"column", "column_or_value"}:
+                raise ValueError(f"mapping.{key} has an unsupported binding")
+            accepted = set(field.get("accepted_types") or ())
+            if not accepted.intersection(column["types"]):
+                raise ValueError(
+                    f"mapping.{key} requires {', '.join(sorted(accepted))} data"
+                )
+        cleaned[key] = value
+
+    for key, field in fields.items():
+        if not field.get("required") or key in cleaned:
+            continue
+        default = field.get("default")
+        if isinstance(default, str) and default in DATA_COLUMNS_BY_KEY:
+            cleaned[key] = default
+        else:
+            raise ValueError(f"mapping.{key} is required")
+    return cleaned
+
+
+def group_column_for_mapping(mapping: dict[str, str]) -> str | None:
+    """Return the category column the grouped query must split on."""
+
+    for value in mapping.values():
+        column = DATA_COLUMNS_BY_KEY.get(value)
+        if column is not None and "category" in column["types"]:
+            return value
+    return None
+
+
+def group_columns_for_mapping(mapping: dict[str, str]) -> list[str]:
+    """Return every category column aliased to the grouped query's group."""
+
+    columns: list[str] = []
+    for value in mapping.values():
+        column = DATA_COLUMNS_BY_KEY.get(value)
+        if column is not None and "category" in column["types"] and value not in columns:
+            columns.append(value)
+    return columns
 
 
 def _timestamp(value: Any, site_timezone: str) -> datetime | None:
@@ -76,6 +212,15 @@ def _timestamp(value: Any, site_timezone: str) -> datetime | None:
     return parsed.astimezone(zone)
 
 
+def _number(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
 def frame_from_rows(
     rows: list[dict[str, Any]],
     *,
@@ -84,11 +229,7 @@ def frame_from_rows(
     y_column: str = "value",
     color_column: str | None = None,
 ) -> Any:
-    """Return a cleaned geofig frame, or ``None`` when nothing is plottable.
-
-    Invalid buckets are skipped rather than failing the whole chart. Groups are
-    sorted so legend colors and line order stay stable across reloads.
-    """
+    """Return the legacy time-series frame used by ``timeseries.png``."""
 
     if x_column not in X_COLUMNS or y_column not in Y_COLUMNS:
         return None
@@ -98,19 +239,14 @@ def frame_from_rows(
     records: list[dict[str, Any]] = []
     for row in rows:
         timestamp = _timestamp(row.get(x_column), site_timezone)
-        value = row.get(y_column)
-        if timestamp is None or isinstance(value, bool):
-            continue
-        if not isinstance(value, (int, float)):
-            continue
-        number = float(value)
-        if not math.isfinite(number):
+        value = _number(row.get(y_column))
+        if timestamp is None or value is None:
             continue
         label = str(row.get("group") or "") if color_column else ""
         records.append(
             {
                 "time": timestamp,
-                "value": number,
+                "value": value,
                 "series": label or "Series",
             }
         )
@@ -123,6 +259,55 @@ def frame_from_rows(
         records, columns=("time", "value", "series")
     )
     return frame.sort_values(["series", "time"], kind="stable").reset_index(drop=True)
+
+
+def frame_from_mapping(
+    rows: list[dict[str, Any]],
+    *,
+    site_timezone: str,
+    mapping: dict[str, str],
+) -> Any:
+    """Return a geofig frame with every whitelisted chart column.
+
+    Category mappings are aliases of the grouped query's ``group`` value,
+    because the legacy data path can split on only one category at a time.
+    """
+
+    if not mapping:
+        return None
+    for column_key in mapping.values():
+        if column_key not in DATA_COLUMNS_BY_KEY:
+            return None
+
+    category_columns = group_columns_for_mapping(mapping)
+    records: list[dict[str, Any]] = []
+    for row in rows:
+        record: dict[str, Any] = {}
+        for column in DATA_COLUMNS:
+            key = column["key"]
+            raw = row.get(key)
+            if "datetime" in column["types"]:
+                record[key] = _timestamp(raw, site_timezone)
+            elif "number" in column["types"]:
+                record[key] = _number(raw)
+            else:
+                record[key] = str(row.get("group") or "") or "Series"
+        if any(record[key] is None for key in mapping.values()):
+            continue
+        records.append(record)
+
+    if not records:
+        return None
+
+    engine = _engine()
+    frame = engine["pd"].DataFrame.from_records(
+        records, columns=[column["key"] for column in DATA_COLUMNS]
+    )
+    sort_columns = [*category_columns]
+    for key in mapping.values():
+        if key not in sort_columns:
+            sort_columns.append(key)
+    return frame.sort_values(sort_columns, kind="stable").reset_index(drop=True)
 
 
 def _figure_image(figure: Any, engine: dict[str, Any]) -> Any:
@@ -143,6 +328,109 @@ def _stack_images(images: list[Any], engine: dict[str, Any]) -> Any:
         canvas.paste(image, ((width - image.width) // 2, top), image)
         top += image.height + gap
     return canvas
+
+
+def _png_from_specs(
+    specs: list[Any], *, engine: dict[str, Any], legend: bool
+) -> bytes | None:
+    renderer = engine["MatplotlibRenderer"]()
+    figures = list(renderer.render_all(specs))
+    legend_figure = None
+    if legend:
+        accumulator = engine["LegendAccumulator"]()
+        for spec in specs:
+            accumulator.add_from_spec(spec)
+        if accumulator.groups:
+            legend_figure = renderer.render_legend(accumulator)
+
+    try:
+        images = [_figure_image(figure, engine) for figure in figures]
+        if legend_figure is not None:
+            images.append(_figure_image(legend_figure, engine))
+        if not images:
+            return None
+        composed = _stack_images(images, engine)
+        buffer = io.BytesIO()
+        composed.save(buffer, format="PNG")
+        png = buffer.getvalue()
+    finally:
+        for figure in figures:
+            engine["plt"].close(figure)
+        if legend_figure is not None:
+            engine["plt"].close(legend_figure)
+
+    return png if png.startswith(PNG_SIGNATURE) else None
+
+
+def normalize_settings(settings: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate the small shared settings surface exposed to the dashboard."""
+
+    if settings is None:
+        settings = {}
+    if not isinstance(settings, dict):
+        raise ValueError("settings must be an object")
+    allowed = {"title", "x_label", "y_label", "width", "height"}
+    unknown = sorted(str(key) for key in settings if key not in allowed)
+    if unknown:
+        raise ValueError(f"unsupported settings: {', '.join(unknown)}")
+    for key in ("title", "x_label", "y_label"):
+        value = settings.get(key)
+        if value is not None and (not isinstance(value, str) or len(value) > 120):
+            raise ValueError(f"{key} must be a string of at most 120 chars")
+    width = settings.get("width", 900)
+    height = settings.get("height", 300)
+    if isinstance(width, bool) or not isinstance(width, int):
+        raise ValueError("width must be an integer")
+    if isinstance(height, bool) or not isinstance(height, int):
+        raise ValueError("height must be an integer")
+    if not MIN_WIDTH <= width <= MAX_WIDTH:
+        raise ValueError(f"width must be between {MIN_WIDTH} and {MAX_WIDTH}")
+    if not MIN_HEIGHT <= height <= MAX_HEIGHT:
+        raise ValueError(f"height must be between {MIN_HEIGHT} and {MAX_HEIGHT}")
+    return {
+        "title": settings.get("title") or "",
+        "x_label": settings.get("x_label") or "",
+        "y_label": settings.get("y_label") or "",
+        "width": width,
+        "height": height,
+    }
+
+
+def render_png(
+    rows: list[dict[str, Any]],
+    *,
+    site_timezone: str,
+    template: str,
+    mapping: dict[str, str],
+    settings: dict[str, Any] | None = None,
+) -> bytes | None:
+    """Render bucketed rows with any supported geofig template."""
+
+    frame = frame_from_mapping(rows, site_timezone=site_timezone, mapping=mapping)
+    if frame is None:
+        return None
+    options = normalize_settings(settings)
+    engine = _engine()
+    renderer_settings: dict[str, Any] = {
+        "figsize": (options["width"] / 100.0, options["height"] / 100.0),
+        "title": options["title"],
+        "xlabel": options["x_label"],
+        "ylabel": options["y_label"],
+        "time_format": "%Y-%m-%d",
+        "grid": True,
+    }
+    with _RENDER_LOCK:
+        specs = engine["build_template_specs"](
+            frame,
+            template,
+            mapping=mapping,
+            settings=renderer_settings,
+        )
+        return _png_from_specs(
+            specs,
+            engine=engine,
+            legend=bool(group_columns_for_mapping(mapping)),
+        )
 
 
 def render_timeseries_png(
@@ -193,36 +481,30 @@ def render_timeseries_png(
             mapping=mapping,
             settings=settings,
         )
-        renderer = engine["MatplotlibRenderer"]()
-        figures = list(renderer.render_all(specs))
-        legend_figure = None
-        if grouped:
-            accumulator = engine["LegendAccumulator"]()
-            for spec in specs:
-                accumulator.add_from_spec(spec)
-            if accumulator.groups:
-                legend_figure = renderer.render_legend(accumulator)
-
-        try:
-            images = [_figure_image(figure, engine) for figure in figures]
-            if legend_figure is not None:
-                images.append(_figure_image(legend_figure, engine))
-            composed = _stack_images(images, engine)
-            buffer = io.BytesIO()
-            composed.save(buffer, format="PNG")
-            png = buffer.getvalue()
-        finally:
-            for figure in figures:
-                engine["plt"].close(figure)
-            if legend_figure is not None:
-                engine["plt"].close(legend_figure)
-
-    return png if png.startswith(PNG_SIGNATURE) else None
+        return _png_from_specs(specs, engine=engine, legend=grouped)
 
 
 __all__ = [
+    "CATEGORY_COLUMNS",
+    "DATA_COLUMNS",
+    "DATA_COLUMNS_BY_KEY",
+    "DEFAULT_TEMPLATE",
+    "GeofigUnavailable",
+    "MIN_HEIGHT",
+    "MIN_WIDTH",
+    "MAX_HEIGHT",
+    "MAX_WIDTH",
+    "PNG_SIGNATURE",
     "X_COLUMNS",
     "Y_COLUMNS",
+    "describe_template",
+    "describe_templates",
+    "frame_from_mapping",
     "frame_from_rows",
+    "group_column_for_mapping",
+    "group_columns_for_mapping",
+    "normalize_settings",
+    "render_png",
     "render_timeseries_png",
+    "validate_mapping",
 ]

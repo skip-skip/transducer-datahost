@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -212,6 +214,89 @@ def test_chart_png_forwards_params_and_returns_bytes() -> None:
         "group_by": "identification",
         "width": "640",
     }
+
+
+def test_chart_templates_forwards_the_bearer_token() -> None:
+    seen = {}
+    catalog = {"schema": "geofig-engine/template-description", "templates": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/charts/templates"
+        assert request.method == "GET"
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json=catalog)
+
+    client = make_client(handler)
+
+    assert client.chart_templates("secret") == catalog
+    assert seen == {"auth": "Bearer secret"}
+
+
+def test_chart_templates_rejects_a_non_object_payload() -> None:
+    client = make_client(lambda request: httpx.Response(200, json=[]))
+
+    with pytest.raises(ReadApiError, match="invalid template catalog"):
+        client.chart_templates("t")
+
+
+def test_render_chart_png_forwards_query_and_json_body() -> None:
+    seen = {}
+    png = b"\x89PNG\r\n\x1a\nimage"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/charts/render.png"
+        assert request.method == "POST"
+        seen["params"] = dict(request.url.params)
+        seen["body"] = json.loads(request.content)
+        seen["auth"] = request.headers.get("authorization")
+        assert request.headers["content-type"].startswith("application/json")
+        return httpx.Response(200, content=png, headers={"content-type": "image/png"})
+
+    client = make_client(handler)
+
+    result = client.render_chart_png(
+        "secret",
+        params={"start": "a", "end": "b", "points": 50, "aggregation": "sum"},
+        payload={
+            "template": "timeseries",
+            "mapping": {"x": "ts", "y": "value"},
+            "settings": {"title": "Level"},
+        },
+    )
+
+    assert result == png
+    assert seen == {
+        "params": {"start": "a", "end": "b", "points": "50", "aggregation": "sum"},
+        "body": {
+            "template": "timeseries",
+            "mapping": {"x": "ts", "y": "value"},
+            "settings": {"title": "Level"},
+        },
+        "auth": "Bearer secret",
+    }
+
+
+def test_render_chart_png_treats_204_as_no_data() -> None:
+    client = make_client(lambda request: httpx.Response(204))
+
+    assert (
+        client.render_chart_png("t", params={}, payload={"template": "timeseries"})
+        is None
+    )
+
+
+def test_render_chart_png_reports_validation_errors() -> None:
+    client = make_client(
+        lambda request: httpx.Response(400, json={"detail": "unknown chart template"})
+    )
+
+    with pytest.raises(ReadApiError) as excinfo:
+        client.render_chart_png(
+            "t", params={}, payload={"template": "missing"}
+        )
+
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.detail == "unknown chart template"
 
 
 def test_chart_png_treats_204_as_no_data() -> None:

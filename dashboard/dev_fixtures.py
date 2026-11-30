@@ -375,12 +375,7 @@ def seed_state(store: StateStore, label: str = DEV_LABEL) -> None:
             title="Water level",
             x_label="Time",
             y_label="Water level (ft)",
-            mappings={
-                "x": "ts",
-                "y": "value",
-                "aggregation": "mean",
-                "color": "identification",
-            },
+            mappings={"x": "ts", "y": "value", "color": "identification"},
         )
         temperature = scenes.add_figure(data, scene["id"], 3, 0)
         scenes.update_figure(
@@ -390,12 +385,7 @@ def seed_state(store: StateStore, label: str = DEV_LABEL) -> None:
             title="Temperature",
             x_label="Time",
             y_label="Temperature (C)",
-            mappings={
-                "x": "ts",
-                "y": "value",
-                "aggregation": "mean",
-                "color": "identification",
-            },
+            mappings={"x": "ts", "y": "value", "color": "identification"},
         )
         scenes.set_ui(
             data,

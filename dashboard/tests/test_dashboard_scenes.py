@@ -102,10 +102,11 @@ def test_add_figure_places_a_default_size_figure() -> None:
     assert figure["title"] == scenes.DEFAULT_FIGURE_TITLE
     assert figure["x_label"] == "Time"
     assert figure["y_label"] == "Value"
+    assert figure["template"] == "timeseries"
+    assert figure["aggregation"] == "mean"
     assert figure["mappings"] == {
         "x": "ts",
         "y": "value",
-        "aggregation": "mean",
         "color": "identification",
     }
     assert scene["figures"] == [figure]
@@ -118,10 +119,11 @@ def test_add_figure_uses_the_default_mappings() -> None:
 
     figure = scenes.add_figure(state, scene["id"], 0, 0)
 
+    assert figure["template"] == "timeseries"
+    assert figure["aggregation"] == "mean"
     assert figure["mappings"] == {
         "x": "ts",
         "y": "value",
-        "aggregation": "mean",
         "color": "identification",
     }
 
@@ -197,10 +199,11 @@ def test_add_figure_at_keeps_the_painted_span() -> None:
     figure = scenes.add_figure_at(state, scene["id"], 2, 1, 5, 4)
 
     assert figure["layout"] == {"x": 2, "y": 1, "w": 5, "h": 4}
+    assert figure["template"] == "timeseries"
+    assert figure["aggregation"] == "mean"
     assert figure["mappings"] == {
         "x": "ts",
         "y": "value",
-        "aggregation": "mean",
         "color": "identification",
     }
     assert scene["figures"] == [figure]
@@ -289,16 +292,19 @@ def test_update_figure_changes_fields_and_preserves_unset_values() -> None:
         title="  Water level  ",
         x_label="  Local time  ",
         y_label="  Feet  ",
-        mappings={"x": "ts_utc", "y": "value", "aggregation": "max", "color": None},
+        template="bivariate",
+        aggregation="max",
+        mappings={"x": "ts_utc", "y": "value", "color": None},
     )
 
     assert updated["title"] == "Water level"
     assert updated["x_label"] == "Local time"
     assert updated["y_label"] == "Feet"
+    assert updated["template"] == "bivariate"
+    assert updated["aggregation"] == "max"
     assert updated["mappings"] == {
         "x": "ts_utc",
         "y": "value",
-        "aggregation": "max",
         "color": None,
     }
 
@@ -308,10 +314,11 @@ def test_update_figure_changes_fields_and_preserves_unset_values() -> None:
     assert stored["title"] == "Renamed"
     assert stored["x_label"] == "Local time"
     assert stored["y_label"] == "Feet"
+    assert stored["template"] == "bivariate"
+    assert stored["aggregation"] == "max"
     assert stored["mappings"] == {
         "x": "ts_utc",
         "y": "value",
-        "aggregation": "max",
         "color": None,
     }
     validate_state(state)
@@ -370,7 +377,7 @@ def test_update_figure_rejects_an_invalid_date_range() -> None:
         )
 
 
-def test_update_figure_rejects_blank_labels_and_bad_mappings() -> None:
+def test_update_figure_rejects_blank_labels_and_bad_fields() -> None:
     state = default_state()
     scene = make_scene(state)
     figure = scenes.add_figure(state, scene["id"], 0, 0)
@@ -379,31 +386,15 @@ def test_update_figure_rejects_blank_labels_and_bad_mappings() -> None:
         scenes.update_figure(state, scene["id"], figure["id"], title="   ")
     with pytest.raises(scenes.SceneError, match="blank"):
         scenes.update_figure(state, scene["id"], figure["id"], x_label=" ")
-    with pytest.raises(scenes.SceneError, match=r"x must be one of"):
+    with pytest.raises(scenes.SceneError, match="keys must be non-empty strings"):
         scenes.update_figure(
-            state,
-            scene["id"],
-            figure["id"],
-            mappings={
-                "x": "bad",
-                "y": "value",
-                "aggregation": "mean",
-                "color": None,
-            },
+            state, scene["id"], figure["id"], mappings={1: "ts"}
         )
     with pytest.raises(scenes.SceneError, match=r"aggregation must be one of"):
         scenes.update_figure(
-            state,
-            scene["id"],
-            figure["id"],
-            mappings={
-                "x": "ts",
-                "y": "value",
-                "aggregation": "median",
-                "color": None,
-            },
+            state, scene["id"], figure["id"], aggregation="median"
         )
-    assert figure["mappings"]["aggregation"] == "mean"
+    assert figure["aggregation"] == "mean"
 
 
 def test_update_figure_rejects_an_unknown_figure() -> None:

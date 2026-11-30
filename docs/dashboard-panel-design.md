@@ -9,6 +9,12 @@
 > channel) remain the current design. See
 > [roadmap.md](roadmap.md#phase-10--unified-results-schema).
 
+> **Template-driven extension:** Figures now carry an optional `template` and
+> figure-level `aggregation`; `mappings` fields come from the API's geofig template
+> catalog instead of the fixed X/Y/color widgets described below. The fixed widgets
+> remain only as the fallback catalog and legacy `/charts/timeseries.png` path. See
+> [dashboard.md](dashboard.md#4-ui) for current behavior.
+
 This document defines the replacement dashboard frontend. It supersedes the
 FastAPI + Jinja2 + HTMX + Plotly UI described in [dashboard.md](dashboard.md)
 once the implementation lands.

@@ -308,3 +308,263 @@ def test_chart_endpoint_hides_renderer_errors(monkeypatch) -> None:
 
     assert response.status_code == 500
     assert response.json() == {"detail": "chart rendering failed"}
+
+
+TIMESERIES_DESCRIPTION = {
+    "mapping": {
+        "allow_additional": True,
+        "fields": [
+            {
+                "key": "x",
+                "required": True,
+                "accepted_types": ["datetime", "number"],
+                "default": "x",
+            },
+            {
+                "key": "y",
+                "required": True,
+                "accepted_types": ["number"],
+                "default": "y",
+            },
+            {
+                "key": "color",
+                "required": False,
+                "accepted_types": ["category", "number"],
+                "default": None,
+            },
+        ],
+    }
+}
+
+
+def render_body(**overrides: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "template": "timeseries",
+        "mapping": {"x": "ts", "y": "value", "color": "identification"},
+        "settings": {"title": "Level", "x_label": "Time", "y_label": "Feet"},
+    }
+    body.update(overrides)
+    return body
+
+
+def stub_template_description(monkeypatch) -> None:
+    monkeypatch.setattr(
+        geofig_charts, "describe_template", lambda template: TIMESERIES_DESCRIPTION
+    )
+
+
+def test_validate_mapping_accepts_columns_and_template_defaults() -> None:
+    mapping = geofig_charts.validate_mapping(
+        TIMESERIES_DESCRIPTION,
+        {"x": "ts_utc", "y": "value", "color": None},
+    )
+
+    assert mapping == {"x": "ts_utc", "y": "value"}
+
+
+def test_validate_mapping_rejects_unknown_columns_and_bad_types() -> None:
+    with pytest.raises(ValueError, match="unsupported column"):
+        geofig_charts.validate_mapping(
+            TIMESERIES_DESCRIPTION, {"x": "bad", "y": "value"}
+        )
+    with pytest.raises(ValueError, match="number data"):
+        geofig_charts.validate_mapping(
+            TIMESERIES_DESCRIPTION, {"x": "ts", "y": "location"}
+        )
+
+
+def test_templates_endpoint_requires_a_token() -> None:
+    client = TestClient(create_app(make_settings()))
+
+    response = client.get("/charts/templates")
+
+    assert response.status_code == 401
+
+
+def test_templates_endpoint_returns_the_catalog_and_columns(monkeypatch) -> None:
+    monkeypatch.setattr(
+        geofig_charts,
+        "describe_templates",
+        lambda: {
+            "schema": "geofig-engine/template-description",
+            "schema_version": 1,
+            "templates": [],
+        },
+    )
+    client = TestClient(create_app(make_settings()))
+
+    response = client.get("/charts/templates", headers=auth_headers())
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["schema"] == "geofig-engine/template-description"
+    assert {column["key"] for column in payload["columns"]} >= {"ts", "value"}
+
+
+def test_templates_endpoint_returns_503_without_geofig(monkeypatch) -> None:
+    def unavailable():
+        raise geofig_charts.GeofigUnavailable("no metadata")
+
+    monkeypatch.setattr(geofig_charts, "describe_templates", unavailable)
+    client = TestClient(create_app(make_settings()))
+
+    response = client.get("/charts/templates", headers=auth_headers())
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "template catalog is unavailable"}
+
+
+def test_render_endpoint_requires_a_token() -> None:
+    client = TestClient(create_app(make_settings()))
+
+    response = client.post("/charts/render.png", params=chart_params(), json=render_body())
+
+    assert response.status_code == 401
+
+
+def test_render_endpoint_rejects_an_unknown_template(monkeypatch) -> None:
+    def describe(template: str):
+        raise KeyError(template)
+
+    monkeypatch.setattr(geofig_charts, "describe_template", describe)
+    client = TestClient(create_app(make_settings()))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(template="missing"),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "unknown chart template"}
+
+
+def test_render_endpoint_rejects_an_invalid_mapping(monkeypatch) -> None:
+    stub_template_description(monkeypatch)
+    client = TestClient(create_app(make_settings()))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(mapping={"x": "bad", "y": "value"}),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert "unsupported column" in response.json()["detail"]
+
+
+def test_render_endpoint_rejects_an_invalid_setting(monkeypatch) -> None:
+    stub_template_description(monkeypatch)
+    client = TestClient(create_app(make_settings()))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(settings={"title": "Level", "width": 10}),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert "width must be between" in response.json()["detail"]
+
+
+def test_render_endpoint_returns_204_when_there_are_no_points(monkeypatch) -> None:
+    stub_template_description(monkeypatch)
+    client = TestClient(create_app(make_settings()))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 204
+    assert response.headers["cache-control"] == "private, max-age=60"
+
+
+def test_render_endpoint_streams_a_template_png(monkeypatch) -> None:
+    rows = [
+        {"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"},
+        {"ts": "2026-11-10T01:00:00", "value": 2.0, "group": "a"},
+    ]
+    captured: dict[str, Any] = {}
+
+    def fake_render(*args, **kwargs):
+        captured.update(kwargs)
+        return PNG
+
+    settings = make_settings(rows)
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "render_png", fake_render)
+    client = TestClient(create_app(settings))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(aggregation="max"),
+        json=render_body(),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    assert response.content == PNG
+    assert captured["template"] == "timeseries"
+    assert captured["mapping"] == {
+        "x": "ts",
+        "y": "value",
+        "color": "identification",
+    }
+    assert captured["settings"] == {
+        "title": "Level",
+        "x_label": "Time",
+        "y_label": "Feet",
+        "width": 900,
+        "height": 300,
+    }
+    statements = settings.database.connection.cursor_instance.statements
+    assert any("GROUP BY bucket, grp" in statement for statement in statements)
+
+
+def test_render_endpoint_hides_renderer_errors(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.5}]
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("renderer exploded")
+
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "render_png", fail)
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "chart rendering failed"}
+
+
+def test_render_endpoint_returns_a_real_geofig_png() -> None:
+    engine = pytest.importorskip("geofig_engine")
+    if not hasattr(engine, "describe_templates"):
+        pytest.skip("geofig template descriptions are unavailable")
+    rows = [
+        {"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"},
+        {"ts": "2026-11-10T01:00:00", "value": 2.0, "group": "a"},
+    ]
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(mapping={"x": "ts", "y": "value"}),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.content.startswith(geofig_charts.PNG_SIGNATURE)

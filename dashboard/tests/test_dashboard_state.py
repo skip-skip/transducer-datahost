@@ -22,10 +22,11 @@ def make_figure(figure_id: str = "f1", **overrides: Any) -> dict[str, Any]:
         "title": "Figure",
         "x_label": "Time",
         "y_label": "Value",
+        "template": "timeseries",
+        "aggregation": "mean",
         "mappings": {
             "x": "ts",
             "y": "value",
-            "aggregation": "mean",
             "color": "identification",
         },
         "layout": {"x": 0, "y": 0, "w": MIN_FIGURE_WIDTH, "h": MIN_FIGURE_HEIGHT},
@@ -144,12 +145,8 @@ def test_accepts_all_supported_mappings(tmp_path) -> None:
             f"f{index}",
             x_label="UTC",
             y_label="Count",
-            mappings={
-                "x": "ts_utc",
-                "y": "value",
-                "aggregation": aggregation,
-                "color": None,
-            },
+            aggregation=aggregation,
+            mappings={"x": "ts_utc", "y": "value", "color": None},
         )
         for index, aggregation in enumerate(AGGREGATIONS, start=2)
     )
@@ -160,13 +157,55 @@ def test_accepts_all_supported_mappings(tmp_path) -> None:
     assert state["scenes"][0]["figures"][0]["mappings"] == {
         "x": "ts",
         "y": "value",
-        "aggregation": "mean",
         "color": "identification",
     }
-    assert [
-        figure["mappings"]["aggregation"]
-        for figure in state["scenes"][0]["figures"][1:]
-    ] == list(AGGREGATIONS)
+    assert [figure["aggregation"] for figure in state["scenes"][0]["figures"][1:]] == list(
+        AGGREGATIONS
+    )
+
+
+def test_legacy_figure_fields_are_normalized_without_rewriting_the_file(
+    tmp_path,
+) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    legacy = make_figure("f1")
+    del legacy["template"]
+    del legacy["aggregation"]
+    legacy["mappings"] = {
+        "x": "ts",
+        "y": "value",
+        "aggregation": "sum",
+        "color": "identification",
+    }
+    write_document(tmp_path, make_document(make_scene(figures=[legacy])))
+
+    loaded = store.load()["scenes"][0]["figures"][0]
+
+    assert loaded["template"] == "timeseries"
+    assert loaded["aggregation"] == "sum"
+    assert loaded["mappings"] == {
+        "x": "ts",
+        "y": "value",
+        "color": "identification",
+    }
+    assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) == (
+        make_document(make_scene(figures=[legacy]))
+    )
+
+
+def test_template_fields_accept_new_values_without_a_state_version_bump(
+    tmp_path,
+) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    figure = make_figure("f1", template="bivariate", mappings={"x": "value", "y": "n"})
+    write_document(tmp_path, make_document(make_scene(figures=[figure])))
+
+    loaded = store.load()["scenes"][0]["figures"][0]
+
+    assert loaded["template"] == "bivariate"
+    assert loaded["mappings"] == {"x": "value", "y": "n"}
 
 
 @pytest.mark.parametrize(
@@ -183,7 +222,7 @@ def test_accepts_all_supported_mappings(tmp_path) -> None:
 def test_result_color_columns_are_valid_mappings(color: str) -> None:
     from transducer_dashboard.state import validate_mappings
 
-    mappings = {"x": "ts", "y": "value", "aggregation": "mean", "color": color}
+    mappings = {"x": "ts", "y": "value", "color": color}
 
     assert validate_mappings(mappings)["color"] == color
 
@@ -211,43 +250,28 @@ def test_a_single_cell_is_a_valid_figure_size(tmp_path) -> None:
     [
         ({"x_label": ""}, "non-empty string"),
         (
-            {"mappings": {"x": "bad", "y": "value", "aggregation": "mean", "color": None}},
-            r"x must be one of",
+            {"mappings": {"x" * 121: "ts"}},
+            "at most 120 chars",
         ),
         (
-            {"mappings": {"x": "ts", "y": "bad", "aggregation": "mean", "color": None}},
-            r"y must be one of",
+            {"mappings": {"x": True}},
+            "column name or null",
         ),
         (
-            {"mappings": {"x": "ts", "y": "value", "aggregation": "bad", "color": None}},
+            {"aggregation": "bad"},
             r"aggregation must be one of",
         ),
         (
-            {"mappings": {"x": "ts", "y": "value", "color": None}},
-            "missing keys",
+            {"mappings": []},
+            "must be an object",
         ),
         (
-            {
-                "mappings": {
-                    "x": "ts",
-                    "y": "value",
-                    "aggregation": "mean",
-                    "color": "bad",
-                }
-            },
-            r"color must be one of",
+            {"mappings": {"color": 1}},
+            "column name or null",
         ),
         (
-            {
-                "mappings": {
-                    "x": "ts",
-                    "y": "value",
-                    "aggregation": "mean",
-                    "color": None,
-                    "extra": 1,
-                }
-            },
-            "unknown keys",
+            {"mappings": {"extra": {"not": "a column"}}},
+            "column name or null",
         ),
         ({"layout": {"x": 0, "y": 0, "w": 0, "h": 2}}, "at least 1"),
         ({"layout": {"x": 0, "y": 0, "w": 3, "h": 0}}, "at least 1"),

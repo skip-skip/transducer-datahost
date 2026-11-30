@@ -73,10 +73,11 @@ COLOR_COLUMNS = (
 )
 DEFAULT_X_LABEL = "Time"
 DEFAULT_Y_LABEL = "Value"
+DEFAULT_TEMPLATE = "timeseries"
+DEFAULT_AGGREGATION = "mean"
 DEFAULT_MAPPINGS = {
     "x": "ts",
     "y": "value",
-    "aggregation": "mean",
     "color": "identification",
 }
 
@@ -88,6 +89,8 @@ FIGURE_KEYS = frozenset(
         "title",
         "x_label",
         "y_label",
+        "template",
+        "aggregation",
         "mappings",
         "layout",
         "created_at",
@@ -97,8 +100,12 @@ FIGURE_KEYS = frozenset(
         "end_date",
     }
 )
-REQUIRED_FIGURE_KEYS = FIGURE_KEYS - {"start_date", "end_date"}
-MAPPINGS_KEYS = frozenset({"x", "y", "aggregation", "color"})
+REQUIRED_FIGURE_KEYS = FIGURE_KEYS - {
+    "template",
+    "aggregation",
+    "start_date",
+    "end_date",
+}
 LAYOUT_KEYS = frozenset({"x", "y", "w", "h"})
 UI_KEYS = frozenset(
     {"selected_scene_id", "selected_figure_id", "scenes_tray_collapsed"}
@@ -187,21 +194,59 @@ def validate_layout(layout: Any, where: str = "layout") -> None:
 
 
 def validate_mappings(mappings: Any, where: str = "mappings") -> dict[str, Any]:
+    """Validate the shape of a template's mapping dictionary.
+
+    The read API owns the per-template contract (required keys, accepted types,
+    and whitelisted columns). The dashboard only enforces JSON-safe column keys
+    and values here, so a new geofig template does not require a state version.
+    """
+
     if not isinstance(mappings, dict):
         raise StateError(f"{where} must be an object")
-    _check_keys(mappings, MAPPINGS_KEYS, where, required=True)
-    if mappings["x"] not in X_COLUMNS:
-        raise StateError(f"{where}.x must be one of {', '.join(X_COLUMNS)}")
-    if mappings["y"] not in Y_COLUMNS:
-        raise StateError(f"{where}.y must be one of {', '.join(Y_COLUMNS)}")
-    if mappings["aggregation"] not in AGGREGATIONS:
-        raise StateError(
-            f"{where}.aggregation must be one of {', '.join(AGGREGATIONS)}"
-        )
-    if mappings["color"] not in COLOR_COLUMNS:
-        allowed = ", ".join(str(value) for value in COLOR_COLUMNS)
-        raise StateError(f"{where}.color must be one of {allowed}")
+    for key, value in mappings.items():
+        if not isinstance(key, str) or not key or len(key) > 120:
+            raise StateError(
+                f"{where} keys must be non-empty strings of at most 120 chars"
+            )
+        if value is not None and (
+            not isinstance(value, str) or not value or len(value) > 120
+        ):
+            raise StateError(f"{where}.{key} must be a column name or null")
     return mappings
+
+
+def normalize_figure(figure: dict[str, Any]) -> dict[str, Any]:
+    """Return a v4 figure with template defaults applied.
+
+    Figures written before template-driven mappings stored ``aggregation``
+    inside ``mappings`` and had no ``template`` key. Normalization is read-only:
+    the stored document keeps its original shape until the figure is published.
+    """
+
+    normalized = dict(figure)
+    mappings = dict(figure.get("mappings") or {})
+    aggregation = normalized.get("aggregation")
+    if aggregation is None:
+        aggregation = mappings.get("aggregation", DEFAULT_AGGREGATION)
+    mappings.pop("aggregation", None)
+    normalized["template"] = normalized.get("template") or DEFAULT_TEMPLATE
+    normalized["aggregation"] = aggregation
+    normalized["mappings"] = mappings
+    return normalized
+
+
+def normalize_state(data: dict[str, Any]) -> dict[str, Any]:
+    """Return an in-memory state document with legacy figures normalized."""
+
+    normalized = dict(data)
+    normalized["scenes"] = [
+        {
+            **scene,
+            "figures": [normalize_figure(figure) for figure in scene["figures"]],
+        }
+        for scene in data["scenes"]
+    ]
+    return normalized
 
 
 def validate_figure_date(value: Any, where: str) -> str | None:
@@ -250,6 +295,13 @@ def _validate_figure(figure: Any, where: str) -> None:
     _non_empty_string(figure["title"], f"{where}.title")
     _non_empty_string(figure["x_label"], f"{where}.x_label")
     _non_empty_string(figure["y_label"], f"{where}.y_label")
+    if "template" in figure:
+        template = _optional_string(figure["template"], f"{where}.template")
+        if template is not None and len(template) > 120:
+            raise StateError(f"{where}.template must be at most 120 chars")
+    if "aggregation" in figure and figure["aggregation"] not in AGGREGATIONS:
+        allowed = ", ".join(AGGREGATIONS)
+        raise StateError(f"{where}.aggregation must be one of {allowed}")
     validate_mappings(figure["mappings"], f"{where}.mappings")
     validate_layout(figure["layout"], f"{where}.layout")
     validate_figure_date_range(
@@ -395,7 +447,7 @@ class StateStore:
                 fresh = default_state()
                 self._write_unlocked(fresh)
                 return fresh
-        return validate_state(data)
+        return normalize_state(validate_state(data))
 
     def _read_unlocked(self) -> dict[str, Any]:
         try:

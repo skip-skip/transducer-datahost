@@ -7,11 +7,12 @@ UI is a HoloViz Panel application mounted inside the FastAPI process
 the interaction and state design is in
 [dashboard-panel-design.md](dashboard-panel-design.md).
 
-> **Phase 10 (partial):** The v4 mappings and grouped logger points API described here
-> remain the current chart data path, now rendered server-side as a PNG. The read client
-> has a `result_points()` method and the color options include source type, parameter,
-> fraction, detection flag, quality flag, and method over `observation.v_result`, but
-> charts still render legacy `/points` buckets. Source-aware chart wiring and browser
+> **Phase 10 (partial):** The grouped logger points API described here remains the
+> current chart data path, now rendered server-side as a PNG. Figures name a geofig
+> template, and its mapping fields come from the API's template catalog; when that
+> metadata is unavailable, the v4 `timeseries` settings are kept as a fallback. The read
+> client also has a `result_points()` method over `observation.v_result`, but charts
+> still read legacy `/points` buckets. Source-aware chart wiring and browser
 > verification are pending. See
 > [roadmap.md](roadmap.md#phase-10--unified-results-schema).
 
@@ -121,7 +122,9 @@ in PostgreSQL.
           "title": "GC-1980 water level",
           "x_label": "Time",
           "y_label": "Level (m)",
-          "mappings": {"x": "ts", "y": "value", "aggregation": "mean", "color": "identification"},
+          "template": "timeseries",
+          "aggregation": "mean",
+          "mappings": {"x": "ts", "y": "value", "color": "identification"},
           "start_date": "2026-08-01",
           "end_date": "2026-08-13",
            "layout": {"x": 0, "y": 0, "w": 3, "h": 2},
@@ -147,13 +150,15 @@ Rules:
 
 - Scenes are shared between every valid read token; there are no personal
   scenes and no editor allowlist in the MVP.
-- A figure's `mappings` choose the x field, the y data column, the aggregation, and
-  the color grouping for its chart. `x` is `ts` (site-local) or `ts_utc` (default
-  `ts`); `y` is a data-column selector with only one option, `value` (default);
-  `aggregation` is `mean` (default), `min`, `max`, `count`, or `sum` and reduces the
-  values in each bucket into the `value` field returned by the API; `color` is
-  `none`, `location`, `series`, `serial`, `identification`, `unit`, `data_kind`, or
-  `channel` (default `identification`). `x_label` and `y_label` label the axes.
+- A figure's optional `template` names its chart recipe (default `timeseries`).
+  `mappings` bind that template's declared fields to whitelisted grouped-points
+  columns; keys are short strings and values are column names or `null`. The read
+  API validates each template's required fields and column types, so the dashboard
+  does not hard-code a per-template schema. `x_label` and `y_label` label the axes.
+- `aggregation` is figure-level: `mean` (default), `min`, `max`, `count`, or `sum`
+  reduces the values in each bucket into the `value` field returned by the API.
+  Older figures that stored `aggregation` inside `mappings` are normalized on load
+  without rewriting the state file.
 - There are no per-figure location or analyte settings. `start_date` and `end_date`
   are optional canonical `YYYY-MM-DD` values, set together or both null. A figure
   with dates uses that fixed range; a figure without them uses the global window
@@ -213,20 +218,22 @@ Scenes drawer:
   figures.
 - Its collapse state persists per token label.
 
-Figure settings drawer (three sections):
+Figure settings drawer (four sections):
 
 - **Figure settings**: `Title`, `X-label`, and `Y-label`.
 - **Data range**: optional `Start date` and `End date` for this figure. Set both
   to choose a fixed range, or leave both blank for the global
   `DASHBOARD_DEFAULT_WINDOW_DAYS` window. The span cannot exceed
   `DASHBOARD_MAX_RANGE_DAYS`.
-- **Mappings**: `X-data` (`ts` site-local or `ts_utc`, default `ts`), `Y-data`
-  (Value only, default `value`), `Aggregation method` (`mean` default, `min`, `max`,
-  `count`, or `sum`), and `Color` (`none`, `location`, `series`, `serial`,
-  `identification`, `unit`, `data_kind`, or `channel`, default `identification`).
-  Y-data now selects only the data column `value`; the former mean/min/max/count
-  choices are the separate Aggregation method setting. Location and Analyte
-  controls are removed.
+- **Chart**: `Template` comes from the API catalog, with `Aggregation method`
+  (`mean` default, `min`, `max`, `count`, or `sum`) applied to the bucketed values.
+- **Mappings**: one selector per field declared by the selected template. Choices
+  are columns the API says the field accepts, plus a blank **Template default**
+  for optional fields; literal constants are not offered. Changing templates keeps
+  mapping values that the new template still accepts. Without API metadata, the
+  drawer falls back to the v4 `timeseries` fields (`X-data` `ts`/`ts_utc`,
+  `Y-data` `value`, and categorical `Color`). The former fixed `X-data`, `Y-data`,
+  and `Color` attributes are replaced by these dynamic widgets.
 - Edits are held in a session-local draft. The form and that figure's chart show
   the draft immediately, and the figure card gets a yellow border (orange while
   selected) to mark it unpublished. The button reads `Publish` and is enabled
@@ -277,15 +284,22 @@ Charts:
 - Server-rendered PNGs for every figure in the selected scene, loaded when the
   scene opens. Cards show a loading placeholder while the requests run. No chart
   data or charting library runs in the browser.
-- `ReadClient.chart_png(...)` calls `GET /charts/timeseries.png` with the figure's
-  color mapping as `group_by` and forwards `x`, `y` (`value`), `aggregation`
-  (default `mean`), `x_label`/`y_label`, `DASHBOARD_MAX_POINTS`, and either the
-  figure's stored dates or the global window from
-  `DASHBOARD_DEFAULT_WINDOW_DAYS`. A stored `YYYY-MM-DD` range becomes
-  `YYYY-MM-DDT00:00:00` through `YYYY-MM-DDT23:59:59.999999`; the fallback window
-  uses `SITE_TIMEZONE`. The read API reuses its `/points` bucketing, renders the
-  fixed `geofig-engine` `timeseries` template, and returns `image/png`. Identical
-  requests are cached in the API for 60 seconds.
+- On startup `ReadClient.chart_templates()` fetches `GET /charts/templates`, a
+  data-free catalog of supported templates, their mapping fields, and the columns
+  available from grouped `/points` rows. Parsing failures leave the built-in v4
+  catalog in place. The dashboard has no direct geofig import.
+- With catalog metadata, `ReadClient.render_chart_png(...)` calls
+  `POST /charts/render.png` with the window, `DASHBOARD_MAX_POINTS`, timezone,
+  aggregation, and a JSON body of `template`, `mapping`, and `settings`. The API
+  validates the mapping against that template's description, renders it over the
+  same `/points` buckets, and returns `image/png`.
+- Without metadata (or on an older client), `ReadClient.chart_png(...)` calls
+  `GET /charts/timeseries.png` with the figure's color mapping as `group_by` and
+  forwards `x`, `y` (`value`), `aggregation`, `x_label`/`y_label`, and the same
+  window. That legacy endpoint keeps the fixed `timeseries` template.
+- A stored `YYYY-MM-DD` range becomes `YYYY-MM-DDT00:00:00` through
+  `YYYY-MM-DDT23:59:59.999999`; the fallback window uses `SITE_TIMEZONE`.
+  Identical render requests are cached in the API for 60 seconds.
 - A color grouping draws one colored line per distinct group value (values
   `a`/`b`/`c` produce three lines), with a legend in the image when there is more
   than one group. The mapped x and y labels are applied to the axes. As a rendered
@@ -304,7 +318,9 @@ All additions are read-only and require no schema change:
 | `GET /series/{id}` | One series with reading count and first/last timestamps |
 | `GET /locations/{id}/series` | Series with readings recorded at one location, with location-scoped counts (404 when the location is unknown) |
 | `GET /points?start=&end=&points=&tz=&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum` | Buckets readings across all series; optional `group_by` (`location`, `series`, `serial`, `identification`, `unit`, `data_kind`, `channel`) adds a `group` field; `y` selects the data column and `aggregation` selects the per-bucket reducer; optional filters restrict rows |
-| `GET /charts/timeseries.png?...` | Renders the same `/points` buckets as a PNG in the read API; returns `204` for an empty window |
+| `GET /charts/templates` | Data-free geofig template/column catalog for chart settings |
+| `POST /charts/render.png?...` | Validates a template mapping and renders the same `/points` buckets as a generic PNG |
+| `GET /charts/timeseries.png?...` | Legacy fixed-template PNG for older clients; returns `204` for an empty window |
 | `GET /series/{id}/points?start=&end=&points=&tz=&location_id=` | Same bucketing for one series; kept for compatibility |
 
 Both `/points` endpoints use `date_bin` with a width chosen so the inclusive
@@ -439,13 +455,14 @@ Automated coverage in `dashboard/tests` for the current design:
   self-hosted resources, and the absence of external CDN URLs.
 - Panel shell, grid, layout lock, canvas painting, settings-drawer callbacks,
   image-pane chart rendering, and site-time-zone windowing.
-- `ReadClient.chart_png(...)`, its `204`/invalid-PNG handling, and settings behavior.
+- Template-catalog parsing, dynamic mapping widgets, generic/legacy chart request
+  selection, and `ReadClient` `204`/invalid-PNG handling.
 - Dev fixtures, the demo seed, and the prod-like login path.
 
-Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 467
+Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 497
 tests with 5 skips using `geofig-engine==0.6.0`. `ruff check api dashboard ingest`,
-`mypy dashboard/transducer_dashboard`, and `pip check` are clean. Browser
-verification remains in the checklist below.
+`mypy dashboard/transducer_dashboard`, `mypy transducer_api` (from `api/`), and
+`pip check` are clean. Browser verification remains in the checklist below.
 
 Manual browser checklist:
 
@@ -470,7 +487,7 @@ Manual browser checklist:
    current open/closed state.
 8. Set title, axis labels, and mappings without publishing; the figure card gets
    a yellow border (orange while selected), the chart previews the draft with
-   the selected x/y fields, aggregation method, and color grouping, and the
+   the selected template's mapping fields and aggregation method, and the
    button reads `Publish`. Reload; the draft is gone and the card is unmarked.
 9. Publish; the button changes to `Published`, the border clears, the chart
    refreshes for the global window, and the change survives a reload. With a

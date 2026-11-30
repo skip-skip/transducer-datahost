@@ -23,6 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg import Connection
 from psycopg.rows import dict_row
+from pydantic import BaseModel, Field
 
 from . import geofig_charts
 from .auth import TokenIdentity, TokenRegistry, make_bearer_dependency
@@ -41,6 +42,16 @@ IMPORT_STATUSES = {
     "skipped_compensated",
 }
 INTERVALS = {"hour", "day"}
+
+
+class ChartRenderRequest(BaseModel):
+    """Template-driven mapping and presentation settings for one chart."""
+
+    template: str
+    mapping: dict[str, str | None] = Field(default_factory=dict)
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
 # User-facing mapping names mapped to curated-view columns. Only these columns
 # can become a chart's Color mapping, so the value can never be raw SQL.
 GROUP_BY_COLUMNS = {
@@ -137,8 +148,8 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(settings.cors_origins),
-            allow_methods=["GET"],
-            allow_headers=["Authorization"],
+            allow_methods=["GET", "POST"],
+            allow_headers=["Authorization", "Content-Type"],
         )
 
     # Charts are expensive to render and identical requests repeat when a scene
@@ -907,6 +918,134 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
                 y_label=y_label,
                 width=width,
                 height=height,
+            )
+        except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            raise HTTPException(status_code=500, detail="chart rendering failed") from exc
+        _chart_cache_put(cache_key, image)
+        return _chart_response(image)
+
+    @router.get("/charts/templates")
+    def chart_templates() -> dict[str, Any]:
+        """Return geofig's mapping descriptions without importing a renderer."""
+
+        try:
+            catalog = geofig_charts.describe_templates()
+            if "columns" not in catalog:
+                catalog["columns"] = [
+                    dict(column) for column in geofig_charts.DATA_COLUMNS
+                ]
+            return catalog
+        except geofig_charts.GeofigUnavailable as exc:
+            raise HTTPException(
+                status_code=503, detail="template catalog is unavailable"
+            ) from exc
+
+    def _validate_chart_request(
+        payload: ChartRenderRequest,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        template = payload.template.strip()
+        if not template or len(template) > 120:
+            raise HTTPException(status_code=400, detail="invalid chart template")
+        try:
+            description = geofig_charts.describe_template(template)
+        except geofig_charts.GeofigUnavailable as exc:
+            raise HTTPException(
+                status_code=503, detail="chart renderer is unavailable"
+            ) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail="unknown chart template") from exc
+        try:
+            mapping = geofig_charts.validate_mapping(description, payload.mapping)
+            chart_settings = geofig_charts.normalize_settings(payload.settings)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return template, mapping, chart_settings
+
+    @router.post("/charts/render.png")
+    def render_chart(
+        payload: ChartRenderRequest,
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> Response:
+        """Render a template's declared mappings over legacy ``/points`` buckets."""
+
+        if tz not in TZ_CHOICES:
+            raise HTTPException(status_code=400, detail="tz must be local or utc")
+        if aggregation not in AGGREGATE_FUNCTIONS:
+            allowed = ", ".join(AGGREGATE_FUNCTIONS)
+            raise HTTPException(
+                status_code=400, detail=f"aggregation must be one of {allowed}"
+            )
+        points = _limit(points, settings.max_rows)
+        template, mapping, chart_settings = _validate_chart_request(payload)
+
+        cache_params: dict[str, Any] = {
+            "template": template,
+            "mapping": mapping,
+            "settings": chart_settings,
+            "aggregation": aggregation,
+            "start": start,
+            "end": end,
+            "points": points,
+            "tz": tz,
+            "series_id": series_id,
+            "serial": serial,
+            "channel": channel,
+            "identification": identification,
+            "unit": unit,
+            "location_id": location_id,
+            "location": location,
+            "data_kind": data_kind,
+            "site_timezone": settings.site_timezone,
+        }
+        cache_key = json.dumps(
+            cache_params, sort_keys=True, separators=(",", ":"), default=str
+        )
+        cached, hit = _chart_cache_get(cache_key)
+        if hit:
+            return _chart_response(cached)
+
+        query = grouped_points(
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            group_by=geofig_charts.group_column_for_mapping(mapping),
+            y="value",
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+        rows = query["data"]
+        if not rows:
+            _chart_cache_put(cache_key, None)
+            return _chart_response(None)
+        try:
+            image = geofig_charts.render_png(
+                rows,
+                site_timezone=settings.site_timezone,
+                template=template,
+                mapping=mapping,
+                settings=chart_settings,
             )
         except Exception as exc:  # noqa: BLE001 - never expose renderer internals
             raise HTTPException(status_code=500, detail="chart rendering failed") from exc
