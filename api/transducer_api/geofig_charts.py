@@ -105,13 +105,22 @@ def describe_templates() -> dict[str, Any]:
 
 
 def describe_template(template: str) -> dict[str, Any]:
-    """Return one data-free geofig template description."""
+    """Return one data-free geofig template's description.
+
+    Geofig wraps the template in an envelope with catalog metadata. Callers
+    only need the mapping contract, so return the inner template object, which
+    matches the entries in :func:`describe_templates`.
+    """
 
     try:
         from geofig_engine import describe_template as engine_describe_template
     except (ImportError, AttributeError) as exc:  # old optional versions included
         raise GeofigUnavailable("template descriptions are unavailable") from exc
-    return engine_describe_template(template)
+    description = engine_describe_template(template)
+    template_payload = description.get("template")
+    if isinstance(template_payload, dict):
+        return template_payload
+    return description
 
 
 def validate_mapping(

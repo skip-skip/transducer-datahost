@@ -1,4 +1,6 @@
+import sys
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -371,6 +373,44 @@ def test_validate_mapping_rejects_unknown_columns_and_bad_types() -> None:
         geofig_charts.validate_mapping(
             TIMESERIES_DESCRIPTION, {"x": "ts", "y": "location"}
         )
+
+
+def test_describe_template_unwraps_the_engine_envelope(monkeypatch) -> None:
+    def engine_describe_template(template: str) -> dict[str, Any]:
+        return {
+            "schema": "geofig-engine/template-description",
+            "schema_version": 3,
+            "template": {"key": template, "mapping": {"fields": []}},
+        }
+
+    monkeypatch.setitem(
+        sys.modules,
+        "geofig_engine",
+        SimpleNamespace(describe_template=engine_describe_template),
+    )
+
+    assert geofig_charts.describe_template("timeseries") == {
+        "key": "timeseries",
+        "mapping": {"fields": []},
+    }
+
+
+def test_render_endpoint_rejects_a_bad_mapping_against_a_real_template() -> None:
+    engine = pytest.importorskip("geofig_engine")
+    if not hasattr(engine, "describe_template"):
+        pytest.skip("geofig template descriptions are unavailable")
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(mapping={"x": "location", "y": "value"}),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert "mapping.x" in response.json()["detail"]
 
 
 def test_templates_endpoint_requires_a_token() -> None:

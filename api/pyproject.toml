@@ -21,7 +21,7 @@ dev = [
 ]
 # Geofig is published on TestPyPI, so this extra must be installed with the
 # explicit index flags documented in api/README.md.
-geofig = ["geofig-engine[full]==0.6.0"]
+geofig = ["geofig-engine[full]==0.8.0"]
 
 [project.scripts]
 transducer-api = "transducer_api.app:main"
