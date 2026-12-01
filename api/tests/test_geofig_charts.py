@@ -152,6 +152,38 @@ def test_render_timeseries_png_produces_a_png_with_geofig() -> None:
     assert image.startswith(geofig_charts.PNG_SIGNATURE)
 
 
+@pytest.mark.parametrize(
+    ("x_column", "expected_time_format"),
+    [("value", None), ("ts", "%Y-%m-%d"), ("ts_utc", "%Y-%m-%d")],
+)
+def test_render_png_formats_time_only_for_a_datetime_x(
+    monkeypatch, x_column: str, expected_time_format: str | None
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_build(frame, template, *, mapping, settings):
+        captured.update(settings)
+        return []
+
+    monkeypatch.setattr(
+        geofig_charts, "frame_from_mapping", lambda *args, **kwargs: object()
+    )
+    monkeypatch.setattr(
+        geofig_charts, "_engine", lambda: {"build_template_specs": fake_build}
+    )
+    monkeypatch.setattr(geofig_charts, "_png_from_specs", lambda *args, **kwargs: PNG)
+
+    image = geofig_charts.render_png(
+        [],
+        site_timezone=SITE_TZ,
+        template="bivariate",
+        mapping={"x": x_column, "y": "value"},
+    )
+
+    assert image == PNG
+    assert captured["time_format"] == expected_time_format
+
+
 def test_chart_endpoint_requires_a_token() -> None:
     client = TestClient(create_app(make_settings()))
 

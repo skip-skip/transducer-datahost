@@ -420,12 +420,15 @@ def render_png(
         return None
     options = normalize_settings(settings)
     engine = _engine()
+    x_types = DATA_COLUMNS_BY_KEY.get(mapping.get("x", ""), {}).get("types", ())
     renderer_settings: dict[str, Any] = {
         "figsize": (options["width"] / 100.0, options["height"] / 100.0),
         "title": options["title"],
         "xlabel": options["x_label"],
         "ylabel": options["y_label"],
-        "time_format": "%Y-%m-%d",
+        # A template's default time formatter applies to any x axis, including
+        # numbers, so explicitly clear it unless the mapped column is a time.
+        "time_format": "%Y-%m-%d" if "datetime" in x_types else None,
         "grid": True,
     }
     with _RENDER_LOCK:
