@@ -323,6 +323,37 @@ def default_mapping(
     return mapping
 
 
+def setting_fields(catalog: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """Return the template-specific setting fields declared by geofig.
+
+    Today every shipped geofig template declares an empty ``settings.fields``
+    list, so callers should show an empty state rather than inventing controls.
+    """
+
+    template = catalog["templates"].get(key)
+    if template is None:
+        return []
+    fields: list[dict[str, Any]] = []
+    for field in template.get("settings", {}).get("fields") or ():
+        if not isinstance(field, dict) or not isinstance(field.get("key"), str):
+            continue
+        options = field.get("options") or ()
+        if not isinstance(options, (list, tuple)):
+            options = ()
+        fields.append(
+            {
+                "key": field["key"],
+                "label": str(field.get("label") or field["key"]),
+                "default": field.get("default"),
+                "options": list(options),
+                "required": bool(field.get("required")),
+                "description": str(field.get("description") or ""),
+                "binding": str(field.get("binding") or "value"),
+            }
+        )
+    return fields
+
+
 __all__ = [
     "DEFAULT_TEMPLATE",
     "CatalogError",
@@ -330,6 +361,7 @@ __all__ = [
     "fallback_catalog",
     "mapping_fields",
     "parse_catalog",
+    "setting_fields",
     "template_label",
     "template_options",
 ]

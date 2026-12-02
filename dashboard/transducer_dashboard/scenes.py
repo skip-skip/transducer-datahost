@@ -14,6 +14,7 @@ from typing import Any
 from .state import (
     AGGREGATIONS,
     DEFAULT_AGGREGATION,
+    DEFAULT_CHART_SETTINGS,
     DEFAULT_FIGURE_HEIGHT,
     DEFAULT_FIGURE_WIDTH,
     DEFAULT_MAPPINGS,
@@ -27,9 +28,12 @@ from .state import (
     UI_KEYS,
     StateError,
     default_ui,
+    normalize_chart_settings,
+    validate_chart_settings,
     validate_figure_date_range,
     validate_layout,
     validate_mappings,
+    validate_template_settings,
     validate_ui,
 )
 
@@ -259,6 +263,8 @@ def _append_figure(
         "template": DEFAULT_TEMPLATE,
         "aggregation": DEFAULT_AGGREGATION,
         "mappings": dict(DEFAULT_MAPPINGS),
+        "chart_settings": dict(DEFAULT_CHART_SETTINGS),
+        "template_settings": {},
         "start_date": None,
         "end_date": None,
         "layout": {"x": x, "y": y, "w": width, "h": height},
@@ -281,6 +287,8 @@ def update_figure(
     template: str | None = None,
     aggregation: str | None = None,
     mappings: dict[str, Any] | None = None,
+    chart_settings: dict[str, Any] | None = None,
+    template_settings: dict[str, Any] | None = None,
     start_date: Any = _UNSET,
     end_date: Any = _UNSET,
 ) -> dict[str, Any]:
@@ -314,6 +322,23 @@ def update_figure(
     if mappings is not None:
         try:
             figure["mappings"] = dict(validate_mappings(mappings))
+        except StateError as exc:
+            raise SceneError(str(exc)) from exc
+    if chart_settings is not None:
+        try:
+            settings = normalize_chart_settings(
+                validate_chart_settings(chart_settings)
+            )
+            if isinstance(settings["title"], str):
+                settings["title"] = settings["title"].strip()
+            figure["chart_settings"] = settings
+        except StateError as exc:
+            raise SceneError(str(exc)) from exc
+    if template_settings is not None:
+        try:
+            figure["template_settings"] = dict(
+                validate_template_settings(template_settings)
+            )
         except StateError as exc:
             raise SceneError(str(exc)) from exc
 

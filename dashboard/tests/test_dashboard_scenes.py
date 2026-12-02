@@ -109,6 +109,14 @@ def test_add_figure_places_a_default_size_figure() -> None:
         "y": "value",
         "color": "identification",
     }
+    assert figure["chart_settings"] == {
+        "title": "",
+        "grid": True,
+        "aspect": "auto",
+        "xscale": "linear",
+        "yscale": "linear",
+    }
+    assert figure["template_settings"] == {}
     assert scene["figures"] == [figure]
     validate_state(state)
 
@@ -295,6 +303,14 @@ def test_update_figure_changes_fields_and_preserves_unset_values() -> None:
         template="bivariate",
         aggregation="max",
         mappings={"x": "ts_utc", "y": "value", "color": None},
+        chart_settings={
+            "title": "  Head  ",
+            "grid": False,
+            "aspect": "16:9",
+            "xscale": "log",
+            "yscale": "log",
+        },
+        template_settings={"bivariate": {"line_width": 3.5}},
     )
 
     assert updated["title"] == "Water level"
@@ -307,6 +323,14 @@ def test_update_figure_changes_fields_and_preserves_unset_values() -> None:
         "y": "value",
         "color": None,
     }
+    assert updated["chart_settings"] == {
+        "title": "Head",
+        "grid": False,
+        "aspect": "16:9",
+        "xscale": "log",
+        "yscale": "log",
+    }
+    assert updated["template_settings"] == {"bivariate": {"line_width": 3.5}}
 
     scenes.update_figure(state, scene["id"], figure["id"], title="Renamed")
 
@@ -321,6 +345,8 @@ def test_update_figure_changes_fields_and_preserves_unset_values() -> None:
         "y": "value",
         "color": None,
     }
+    assert stored["chart_settings"] == updated["chart_settings"]
+    assert stored["template_settings"] == {"bivariate": {"line_width": 3.5}}
     validate_state(state)
 
 
@@ -393,6 +419,17 @@ def test_update_figure_rejects_blank_labels_and_bad_fields() -> None:
     with pytest.raises(scenes.SceneError, match=r"aggregation must be one of"):
         scenes.update_figure(
             state, scene["id"], figure["id"], aggregation="median"
+        )
+    with pytest.raises(scenes.SceneError, match="aspect must be one of"):
+        scenes.update_figure(
+            state,
+            scene["id"],
+            figure["id"],
+            chart_settings={"aspect": "5:4"},
+        )
+    with pytest.raises(scenes.SceneError, match="must be an object"):
+        scenes.update_figure(
+            state, scene["id"], figure["id"], template_settings=[]
         )
     assert figure["aggregation"] == "mean"
 

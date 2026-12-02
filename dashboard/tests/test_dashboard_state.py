@@ -245,6 +245,48 @@ def test_a_single_cell_is_a_valid_figure_size(tmp_path) -> None:
     }
 
 
+def test_chart_and_template_settings_normalize_without_rewriting_the_file(
+    tmp_path,
+) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    figure = make_figure(
+        "f1",
+        chart_settings={"grid": False},
+        template_settings={"bivariate": {"line_width": 3.5}},
+    )
+    write_document(tmp_path, make_document(make_scene(figures=[figure])))
+
+    loaded = store.load()["scenes"][0]["figures"][0]
+
+    assert loaded["chart_settings"] == {
+        "title": "",
+        "grid": False,
+        "aspect": "auto",
+        "xscale": "linear",
+        "yscale": "linear",
+    }
+    assert loaded["template_settings"] == {"bivariate": {"line_width": 3.5}}
+    assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) == (
+        make_document(make_scene(figures=[figure]))
+    )
+
+
+def test_default_figures_fill_in_chart_settings() -> None:
+    from transducer_dashboard.state import normalize_figure
+
+    normalized = normalize_figure(make_figure("f1"))
+
+    assert normalized["chart_settings"] == {
+        "title": "",
+        "grid": True,
+        "aspect": "auto",
+        "xscale": "linear",
+        "yscale": "linear",
+    }
+    assert normalized["template_settings"] == {}
+
+
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
@@ -288,6 +330,24 @@ def test_a_single_cell_is_a_valid_figure_size(tmp_path) -> None:
             {"start_date": "08/01/2026", "end_date": "2026-08-13"},
             "YYYY-MM-DD",
         ),
+        ({"chart_settings": []}, "must be an object"),
+        ({"chart_settings": {"title": 5}}, "title must be a string"),
+        ({"chart_settings": {"title": "x" * 121}}, "at most 120"),
+        ({"chart_settings": {"grid": "yes"}}, "grid must be a boolean"),
+        ({"chart_settings": {"aspect": "5:4"}}, "aspect must be one of"),
+        ({"chart_settings": {"xscale": "sqrt"}}, "xscale must be one of"),
+        ({"chart_settings": {"yscale": "symlog"}}, "yscale must be one of"),
+        ({"chart_settings": {"extra": 1}}, "unknown keys"),
+        ({"template_settings": []}, "must be an object"),
+        (
+            {"template_settings": {"bivariate": []}},
+            "bivariate must be an object",
+        ),
+        (
+            {"template_settings": {"bivariate": {"bad": {}}}},
+            "string, number, boolean or null",
+        ),
+        ({"template_settings": {"": {}}}, "keys must be non-empty strings"),
     ],
 )
 def test_rejects_invalid_figure_fields(

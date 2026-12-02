@@ -20,6 +20,7 @@ it pushes the figure settings ribbon (and the canvas) to the right.
 from __future__ import annotations
 
 import html
+import json
 from datetime import date, datetime
 from typing import Any
 
@@ -46,8 +47,11 @@ from .state import (
     GRID_WIDTH,
     StateError,
     StateStore,
+    normalize_chart_settings,
+    validate_chart_settings,
     validate_figure_date_range,
     validate_mappings,
+    validate_template_settings,
 )
 
 RAIL_TAB_WIDTH = 44
@@ -98,6 +102,15 @@ AGGREGATION_OPTIONS = {
     "Count": "count",
     "Sum": "sum",
 }
+ASPECT_OPTIONS = {
+    "Auto": "auto",
+    "4:3": "4:3",
+    "3:2": "3:2",
+    "16:9": "16:9",
+    "1:1": "1:1",
+    "2:1": "2:1",
+}
+SCALE_OPTIONS = {"Linear": "linear", "Log": "log"}
 # The notice is an HTML pane too, so it carries its own stylesheet. Fixing it to
 # the viewport keeps transient messages out of the shell's layout.
 NOTICE_CSS = """
@@ -298,6 +311,12 @@ class DashboardShell:
         self.settings_title: pn.widgets.TextInput | None = None
         self.settings_x_label: pn.widgets.TextInput | None = None
         self.settings_y_label: pn.widgets.TextInput | None = None
+        self.settings_chart_title: pn.widgets.TextInput | None = None
+        self.settings_chart_grid: pn.widgets.Checkbox | None = None
+        self.settings_chart_aspect: pn.widgets.Select | None = None
+        self.settings_chart_xscale: pn.widgets.Select | None = None
+        self.settings_chart_yscale: pn.widgets.Select | None = None
+        self.settings_template_settings: dict[str, Any] = {}
         self.settings_start_date: pn.widgets.DatePicker | None = None
         self.settings_end_date: pn.widgets.DatePicker | None = None
         self.settings_template: pn.widgets.Select | None = None
@@ -773,6 +792,16 @@ class DashboardShell:
                 for key, value in figure.get("mappings", {}).items()
             )
         )
+        chart_settings = json.dumps(
+            normalize_chart_settings(figure.get("chart_settings")),
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        template_settings = json.dumps(
+            figure.get("template_settings") or {},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         return (
             figure["title"],
             figure["x_label"],
@@ -782,6 +811,8 @@ class DashboardShell:
             mappings,
             figure.get("start_date"),
             figure.get("end_date"),
+            chart_settings,
+            template_settings,
         )
 
     def _find_figure(self, figure_id: str) -> dict[str, Any] | None:
@@ -840,7 +871,7 @@ class DashboardShell:
             cleaned = {
                 key: value
                 for key, value in draft.items()
-                if stored.get(key) != value
+                if self._stored_field_value(stored, key) != value
             }
             if cleaned:
                 self._drafts[figure_id] = cleaned
@@ -851,6 +882,16 @@ class DashboardShell:
         self._update_figure_indicators()
         if refresh_chart:
             self._refresh_figure_chart(figure_id)
+
+    @staticmethod
+    def _stored_field_value(figure: dict[str, Any], key: str) -> Any:
+        """Compare optional draft fields against their in-memory defaults."""
+
+        if key == "chart_settings":
+            return normalize_chart_settings(figure.get(key))
+        if key == "template_settings":
+            return figure.get(key) or {}
+        return figure.get(key)
 
     def _update_figure_indicators(self) -> None:
         for figure_id, card in self._figure_cards.items():
@@ -1271,6 +1312,7 @@ class DashboardShell:
 
     def _render_chart(self, figure: dict[str, Any]) -> Any:
         mappings = figure.get("mappings", {})
+        chart_settings = normalize_chart_settings(figure.get("chart_settings"))
         try:
             start_date, end_date = validate_figure_date_range(
                 figure.get("start_date"), figure.get("end_date")
@@ -1313,16 +1355,24 @@ class DashboardShell:
                 resolved = chart_templates.default_mapping(
                     self._catalog, template, current=mappings
                 )
+                template_settings = (
+                    figure.get("template_settings", {}).get(template) or {}
+                )
                 payload = {
                     "template": template,
                     "mapping": {
                         key: value for key, value in resolved.items() if value
                     },
                     "settings": {
-                        "title": figure["title"],
+                        "title": chart_settings["title"] or figure["title"],
                         "x_label": figure["x_label"],
                         "y_label": figure["y_label"],
+                        "grid": chart_settings["grid"],
+                        "aspect": chart_settings["aspect"],
+                        "xscale": chart_settings["xscale"],
+                        "yscale": chart_settings["yscale"],
                     },
+                    "template_settings": dict(template_settings),
                 }
                 image = render_template(
                     self.session.token, params=params, payload=payload
@@ -1378,6 +1428,12 @@ class DashboardShell:
             self.settings_title = None
             self.settings_x_label = None
             self.settings_y_label = None
+            self.settings_chart_title = None
+            self.settings_chart_grid = None
+            self.settings_chart_aspect = None
+            self.settings_chart_xscale = None
+            self.settings_chart_yscale = None
+            self.settings_template_settings = {}
             self.settings_start_date = None
             self.settings_end_date = None
             self.settings_template = None
@@ -1395,6 +1451,8 @@ class DashboardShell:
         figure = self._effective_figure(stored)
         figure_id = stored["id"]
         mappings = figure["mappings"]
+        chart_settings = normalize_chart_settings(figure.get("chart_settings"))
+        template_settings = figure.get("template_settings") or {}
 
         message = pn.pane.HTML("", visible=False, sizing_mode="stretch_width")
         self.settings_message = message
@@ -1419,6 +1477,45 @@ class DashboardShell:
             sizing_mode="stretch_width",
         )
         self.settings_y_label = y_label
+
+        chart_title = pn.widgets.TextInput(
+            label="Chart title",
+            value=chart_settings["title"],
+            placeholder=figure["title"],
+            sizing_mode="stretch_width",
+        )
+        self.settings_chart_title = chart_title
+
+        grid = pn.widgets.Checkbox(
+            label="Show grid",
+            value=bool(chart_settings["grid"]),
+            sizing_mode="stretch_width",
+        )
+        self.settings_chart_grid = grid
+
+        aspect = pn.widgets.Select(
+            label="Aspect ratio",
+            options=ASPECT_OPTIONS,
+            value=self._option_value(ASPECT_OPTIONS, chart_settings["aspect"]),
+            sizing_mode="stretch_width",
+        )
+        self.settings_chart_aspect = aspect
+
+        xscale = pn.widgets.Select(
+            label="X scale",
+            options=SCALE_OPTIONS,
+            value=self._option_value(SCALE_OPTIONS, chart_settings["xscale"]),
+            sizing_mode="stretch_width",
+        )
+        self.settings_chart_xscale = xscale
+
+        yscale = pn.widgets.Select(
+            label="Y scale",
+            options=SCALE_OPTIONS,
+            value=self._option_value(SCALE_OPTIONS, chart_settings["yscale"]),
+            sizing_mode="stretch_width",
+        )
+        self.settings_chart_yscale = yscale
 
         start_value = (
             date.fromisoformat(figure["start_date"])
@@ -1461,6 +1558,25 @@ class DashboardShell:
             sizing_mode="stretch_width",
         )
         self.settings_aggregation = aggregation
+
+        # Template-specific controls come from the catalog's settings.fields.
+        # Geofig 0.8.2 declares none, so show an honest empty state.
+        self.settings_template_settings = {}
+        template_setting_widgets: list[Any] = []
+        for field in chart_templates.setting_fields(self._catalog, template.value):
+            values = template_settings.get(template.value) or {}
+            widget = self._template_setting_widget(field, values.get(field["key"]))
+            self.settings_template_settings[field["key"]] = widget
+            template_setting_widgets.append(widget)
+        if template_setting_widgets:
+            template_settings_objects: list[Any] = list(template_setting_widgets)
+        else:
+            template_settings_objects = [
+                pn.pane.HTML(
+                    '<p class="td-muted">This template declares no additional '
+                    "settings.</p>"
+                )
+            ]
 
         # One widget per mapping field declared by the selected template. Empty
         # means "use the template default"; no literal constants are offered.
@@ -1548,11 +1664,56 @@ class DashboardShell:
         ) -> None:
             self._on_settings_mapping_change(event, field, target)
 
+        def on_chart_setting(
+            event: Any, field: str, target: str = figure_id
+        ) -> None:
+            self._on_settings_chart_setting_change(event, field, target)
+
+        def on_template_setting(
+            event: Any,
+            field: str,
+            template_key: str,
+            target: str = figure_id,
+        ) -> None:
+            self._on_settings_template_setting_change(
+                event, field, template_key, target
+            )
+
         # Watchers are attached after the widgets are populated so building the
         # form does not create drafts.
         title.param.watch(on_title, "value")
         x_label.param.watch(on_x_label, "value")
         y_label.param.watch(on_y_label, "value")
+        chart_title.param.watch(
+            lambda event, target=figure_id: on_chart_setting(
+                event, "title", target
+            ),
+            "value",
+        )
+        grid.param.watch(
+            lambda event, target=figure_id: on_chart_setting(
+                event, "grid", target
+            ),
+            "value",
+        )
+        aspect.param.watch(
+            lambda event, target=figure_id: on_chart_setting(
+                event, "aspect", target
+            ),
+            "value",
+        )
+        xscale.param.watch(
+            lambda event, target=figure_id: on_chart_setting(
+                event, "xscale", target
+            ),
+            "value",
+        )
+        yscale.param.watch(
+            lambda event, target=figure_id: on_chart_setting(
+                event, "yscale", target
+            ),
+            "value",
+        )
         start_date.param.watch(on_start_date, "value")
         end_date.param.watch(on_end_date, "value")
         template.param.watch(on_template, "value")
@@ -1564,26 +1725,81 @@ class DashboardShell:
                 ),
                 "value",
             )
+        for field_key, widget in self.settings_template_settings.items():
+            widget.param.watch(
+                lambda event, key=field_key, template_key=template.value,
+                target=figure_id: on_template_setting(
+                    event, key, template_key, target
+                ),
+                "value",
+            )
 
         self._update_publish_button()
 
         return [
             self._settings_heading("Figure settings"),
             title,
-            x_label,
-            y_label,
-            self._settings_heading("Data range"),
-            start_date,
-            end_date,
-            self._settings_heading("Chart"),
             template,
             aggregation,
+            start_date,
+            end_date,
+            self._settings_heading("Chart settings"),
+            chart_title,
+            x_label,
+            y_label,
+            grid,
+            aspect,
+            xscale,
+            yscale,
+            self._settings_heading("Template settings"),
+            *template_settings_objects,
             self._settings_heading("Mappings"),
             *mapping_widgets,
             publish,
             *delete_controls,
             message,
         ]
+
+    @staticmethod
+    def _template_setting_widget(field: dict[str, Any], value: Any) -> Any:
+        """Build one control for a template's declared setting field."""
+
+        default = field.get("default")
+        options = field.get("options") or []
+        if options:
+            option_map = {str(option): option for option in options}
+            current = value if value in option_map.values() else default
+            if current not in option_map.values():
+                current = next(iter(option_map.values()))
+            widget: Any = pn.widgets.Select(
+                label=field["label"],
+                options=option_map,
+                value=current,
+                sizing_mode="stretch_width",
+            )
+        elif isinstance(default, bool):
+            current = value if isinstance(value, bool) else default
+            widget = pn.widgets.Checkbox(
+                label=field["label"],
+                value=bool(current),
+                sizing_mode="stretch_width",
+            )
+        elif isinstance(default, (int, float)) and not isinstance(default, bool):
+            current = value if isinstance(value, (int, float)) else default
+            widget = pn.widgets.FloatInput(
+                label=field["label"],
+                value=float(current),
+                sizing_mode="stretch_width",
+            )
+        else:
+            widget = pn.widgets.TextInput(
+                label=field["label"],
+                value="" if value is None else str(value),
+                sizing_mode="stretch_width",
+            )
+        if field["description"]:
+            widget.description = field["description"]
+        return widget
 
     @staticmethod
     def _settings_heading(label: str) -> pn.pane.HTML:
@@ -1642,6 +1858,62 @@ class DashboardShell:
             return
         self._set_draft_field(
             figure_id, refresh_chart=True, **{field: (event.new or "").strip()}
+        )
+
+    def _on_settings_chart_setting_change(
+        self, event: Any, field: str, figure_id: str
+    ) -> None:
+        if self._suspend_settings:
+            return
+        stored = self._find_figure(figure_id)
+        if stored is None:
+            return
+        current = dict(
+            normalize_chart_settings(
+                self._effective_figure(stored).get("chart_settings")
+            )
+        )
+        value = event.new
+        if field == "title":
+            value = (value or "").strip()
+        current[field] = value
+        self._set_draft_field(
+            figure_id,
+            refresh_chart=True,
+            chart_settings=normalize_chart_settings(current),
+        )
+
+    def _on_settings_template_setting_change(
+        self, event: Any, field: str, template: str, figure_id: str
+    ) -> None:
+        if self._suspend_settings:
+            return
+        stored = self._find_figure(figure_id)
+        if stored is None:
+            return
+        current = dict(
+            self._effective_figure(stored).get("template_settings") or {}
+        )
+        values = dict(current.get(template) or {})
+        declared = {
+            item["key"]: item
+            for item in chart_templates.setting_fields(self._catalog, template)
+        }
+        value = event.new
+        if value is None or value == "":
+            values.pop(field, None)
+        elif field in declared and value == declared[field].get("default"):
+            values.pop(field, None)
+        else:
+            values[field] = value
+        if values:
+            current[template] = values
+        else:
+            current.pop(template, None)
+        self._set_draft_field(
+            figure_id,
+            refresh_chart=True,
+            template_settings=current,
         )
 
     def _on_settings_date_change(
@@ -1714,6 +1986,11 @@ class DashboardShell:
             return f"Aggregation must be one of {allowed}."
         try:
             validate_mappings(effective["mappings"])
+        except StateError as exc:
+            return str(exc)
+        try:
+            validate_chart_settings(effective.get("chart_settings") or {})
+            validate_template_settings(effective.get("template_settings") or {})
         except StateError as exc:
             return str(exc)
         try:
@@ -1807,6 +2084,8 @@ class DashboardShell:
                     ("mappings", 5, "Mappings"),
                     ("start_date", 6, "Start date"),
                     ("end_date", 7, "End date"),
+                    ("chart_settings", 8, "Chart settings"),
+                    ("template_settings", 9, "Template settings"),
                 )
                 changed = [
                     label
@@ -1828,6 +2107,8 @@ class DashboardShell:
                 "template",
                 "aggregation",
                 "mappings",
+                "chart_settings",
+                "template_settings",
                 "start_date",
                 "end_date",
             ):

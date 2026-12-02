@@ -54,6 +54,28 @@ def catalog_payload() -> dict[str, Any]:
                 },
             ],
         },
+        "settings": {
+            "fields": [
+                {
+                    "key": "line_width",
+                    "label": "Line width",
+                    "default": 2.0,
+                    "binding": "value",
+                    "options": [],
+                    "required": False,
+                    "description": "Width of the drawn line.",
+                },
+                {
+                    "key": "color_scale",
+                    "label": "Color scale",
+                    "default": "linear",
+                    "binding": "value",
+                    "options": ["linear", "log"],
+                    "required": False,
+                    "description": "",
+                },
+            ]
+        },
     }
     linkage = {
         "key": "dendrogram",
@@ -127,12 +149,25 @@ def test_default_mapping_fills_required_fields_without_reusing_a_column() -> Non
     assert "size" not in mapping
 
 
+def test_setting_fields_come_from_the_template_description() -> None:
+    catalog = chart_templates.parse_catalog(catalog_payload())
+
+    fields = chart_templates.setting_fields(catalog, "timeseries")
+
+    assert [field["key"] for field in fields] == ["line_width", "color_scale"]
+    assert fields[0]["default"] == 2.0
+    assert fields[0]["binding"] == "value"
+    assert fields[1]["options"] == ["linear", "log"]
+    assert chart_templates.setting_fields(catalog, "missing") == []
+
+
 def test_fallback_catalog_stays_available_without_api_metadata() -> None:
     catalog = chart_templates.fallback_catalog()
 
     assert catalog["source"] == "fallback"
     assert list(catalog["templates"]) == ["timeseries"]
     assert chart_templates.template_options(catalog) == {"Timeseries": "timeseries"}
+    assert chart_templates.setting_fields(catalog, "timeseries") == []
     assert list(chart_templates.mapping_fields(catalog, "timeseries"))[0][
         "options"
     ] == {"Time (site local)": "ts", "Time (UTC)": "ts_utc"}

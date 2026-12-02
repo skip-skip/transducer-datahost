@@ -64,13 +64,22 @@ Template-driven rendering is available through two additional endpoints:
   columns. It returns `503` when template descriptions are unavailable.
 - `POST /charts/render.png` takes the same window, filters, `points`, `tz`, and
   `aggregation` query parameters as `/charts/timeseries.png`, plus a JSON body of
-  `template`, `mapping`, and `settings`. Supported settings are `title`,
-  `x_label`, `y_label`, `width` (320–2400, default 900), and `height`
-  (160–1600, default 300). Mapping values must be whitelisted column names;
-  `null` on an optional field applies the template default. The renderer uses
-  grouped `/points` rows and the same cache, lock, `image/png` response, `204`
-  empty-window result, `400` validation errors, and generic `500` failure
-  behavior as the legacy endpoint.
+  `template`, `mapping`, `settings`, and `template_settings`. Supported generic
+  settings are `title`, `x_label`, `y_label`, `width` (320–2400, default 900),
+  `height` (160–1600, default 300), `grid` (boolean, default `true`), `aspect`
+  (`auto`, `4:3`, `3:2`, `16:9`, `1:1`, or `2:1`), and `xscale`/`yscale`
+  (`linear` or `log`). An aspect preset overrides the requested height while
+  staying inside the height bounds. Linear scales are matplotlib's default and are
+  not sent explicitly, so polar templates such as `pie` and `radar` render
+  normally; asking them for a log scale returns `400`. Mapping values must be
+  whitelisted column names; `null` on an optional field applies the template
+  default.
+  `template_settings` is a flat `{field: value}` map validated against the
+  selected template's `settings.fields`; unknown fields, unsupported options, and
+  missing required values without a default return `400`. Both settings objects
+  are part of the 60-second cache key. The renderer uses grouped `/points` rows
+  and the same cache, lock, `image/png` response, `204` empty-window result, `400`
+  validation errors, and generic `500` failure behavior as the legacy endpoint.
 
 `/series/{id}/points` keeps the same bucketing for one series (with an optional
 `location_id` scope) and remains available for compatibility.
@@ -138,8 +147,9 @@ curl -H "Authorization: Bearer $READ_API_TOKEN" \
 - Uses only the `transducer_read` role; no write or DDL capability. It can read
   `observation` reference tables and `v_result`, but not base `observation.result`.
 - Bearer authentication is applied at the router level, before any database connection.
-- Chart rendering uses whitelisted templates, mappings, and settings under a
-  process-wide lock; renderer errors are never returned to the caller.
+- Chart rendering uses whitelisted templates, mappings, generic settings, and
+  template settings under a process-wide lock; renderer errors are never returned
+  to the caller.
 - Parameterized queries; no string interpolation.
 - Pagination and maximum time-window limits enforced.
 - CORS is empty by default; set `API_CORS_ORIGINS` for browser dashboards.

@@ -23,6 +23,17 @@ MAX_WIDTH = 2400
 MIN_HEIGHT = 160
 MAX_HEIGHT = 1600
 
+# Generic chart settings shared by every template.
+ASPECT_RATIOS = {
+    "auto": None,
+    "4:3": 4 / 3,
+    "3:2": 3 / 2,
+    "16:9": 16 / 9,
+    "1:1": 1 / 1,
+    "2:1": 2 / 1,
+}
+AXIS_SCALES = ("linear", "log")
+
 # Columns the grouped legacy points query can supply. Template descriptions
 # declare the accepted types; this catalog is the whitelist that keeps user
 # mapping values away from SQL and out of template internals.
@@ -378,7 +389,17 @@ def normalize_settings(settings: dict[str, Any] | None) -> dict[str, Any]:
         settings = {}
     if not isinstance(settings, dict):
         raise ValueError("settings must be an object")
-    allowed = {"title", "x_label", "y_label", "width", "height"}
+    allowed = {
+        "title",
+        "x_label",
+        "y_label",
+        "width",
+        "height",
+        "grid",
+        "aspect",
+        "xscale",
+        "yscale",
+    }
     unknown = sorted(str(key) for key in settings if key not in allowed)
     if unknown:
         raise ValueError(f"unsupported settings: {', '.join(unknown)}")
@@ -396,13 +417,97 @@ def normalize_settings(settings: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError(f"width must be between {MIN_WIDTH} and {MAX_WIDTH}")
     if not MIN_HEIGHT <= height <= MAX_HEIGHT:
         raise ValueError(f"height must be between {MIN_HEIGHT} and {MAX_HEIGHT}")
+    grid = settings.get("grid", True)
+    if not isinstance(grid, bool):
+        raise ValueError("grid must be a boolean")
+    aspect = settings.get("aspect", "auto")
+    if aspect not in ASPECT_RATIOS:
+        allowed_aspects = ", ".join(ASPECT_RATIOS)
+        raise ValueError(f"aspect must be one of {allowed_aspects}")
+    ratio = ASPECT_RATIOS[aspect]
+    if ratio is not None:
+        # The preset wins over the requested height so the rendered image keeps
+        # the chosen shape; the card still scales the image to its own box.
+        height = max(MIN_HEIGHT, min(MAX_HEIGHT, round(width / ratio)))
+    scales: dict[str, str] = {}
+    for key in ("xscale", "yscale"):
+        value = settings.get(key, "linear")
+        if value not in AXIS_SCALES:
+            allowed_scales = ", ".join(AXIS_SCALES)
+            raise ValueError(f"{key} must be one of {allowed_scales}")
+        scales[key] = value
     return {
         "title": settings.get("title") or "",
         "x_label": settings.get("x_label") or "",
         "y_label": settings.get("y_label") or "",
         "width": width,
         "height": height,
+        "grid": grid,
+        "aspect": aspect,
+        "xscale": scales["xscale"],
+        "yscale": scales["yscale"],
     }
+
+
+def _setting_value(value: Any, where: str) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            raise ValueError(f"{where} must be finite")
+        return value
+    if isinstance(value, str) and len(value) <= 500:
+        return value
+    raise ValueError(f"{where} must be a string, number, boolean or null")
+
+
+def validate_template_settings(
+    description: dict[str, Any], settings: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Validate values for a template's declared ``settings.fields``.
+
+    Geofig 0.8.2 ships an empty field list for every template, so this is a
+    forward-compatible seam: unknown keys are rejected rather than passed into
+    the renderer, and a required field falls back to its declared default.
+    """
+
+    if settings is None:
+        settings = {}
+    if not isinstance(settings, dict):
+        raise ValueError("template_settings must be an object")
+    if len(settings) > 64:
+        raise ValueError("template_settings has too many fields")
+    fields = {
+        field["key"]: field
+        for field in description.get("settings", {}).get("fields") or ()
+        if isinstance(field, dict) and isinstance(field.get("key"), str)
+    }
+    cleaned: dict[str, Any] = {}
+    for key, value in settings.items():
+        if not isinstance(key, str) or not key or len(key) > 120:
+            raise ValueError(
+                "template_settings keys must be non-empty strings of at most 120 chars"
+            )
+        field = fields.get(key)
+        if field is None:
+            raise ValueError(f"template_settings.{key} is not accepted by this template")
+        if value is None:
+            continue
+        value = _setting_value(value, f"template_settings.{key}")
+        options = field.get("options") or ()
+        if options and value not in options:
+            raise ValueError(f"template_settings.{key} is not an allowed option")
+        cleaned[key] = value
+
+    for key, field in fields.items():
+        if not field.get("required") or key in cleaned:
+            continue
+        default = field.get("default")
+        if default is not None:
+            cleaned[key] = default
+        else:
+            raise ValueError(f"template_settings.{key} is required")
+    return cleaned
 
 
 def render_png(
@@ -412,6 +517,7 @@ def render_png(
     template: str,
     mapping: dict[str, str],
     settings: dict[str, Any] | None = None,
+    template_settings: dict[str, Any] | None = None,
 ) -> bytes | None:
     """Render bucketed rows with any supported geofig template."""
 
@@ -429,8 +535,16 @@ def render_png(
         # A template's default time formatter applies to any x axis, including
         # numbers, so explicitly clear it unless the mapped column is a time.
         "time_format": "%Y-%m-%d" if "datetime" in x_types else None,
-        "grid": True,
+        "grid": options["grid"],
     }
+    # Linear is matplotlib's own default. Sending it explicitly breaks polar
+    # templates (pie/radar), whose axes reject any xscale/yscale assignment.
+    for key in ("xscale", "yscale"):
+        if options[key] != "linear":
+            renderer_settings[key] = options[key]
+    # Template-specific values are validated against the template description
+    # before they reach the renderer, and intentionally override shared values.
+    renderer_settings.update(template_settings or {})
     with _RENDER_LOCK:
         specs = engine["build_template_specs"](
             frame,
@@ -497,6 +611,8 @@ def render_timeseries_png(
 
 
 __all__ = [
+    "ASPECT_RATIOS",
+    "AXIS_SCALES",
     "CATEGORY_COLUMNS",
     "DATA_COLUMNS",
     "DATA_COLUMNS_BY_KEY",
@@ -519,4 +635,5 @@ __all__ = [
     "render_png",
     "render_timeseries_png",
     "validate_mapping",
+    "validate_template_settings",
 ]

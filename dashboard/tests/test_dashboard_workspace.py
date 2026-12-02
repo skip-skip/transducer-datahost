@@ -1126,6 +1126,28 @@ def api_catalog() -> dict[str, Any]:
             "description": "Marker size.",
         }
     )
+    bivariate["settings"] = {
+        "fields": [
+            {
+                "key": "line_width",
+                "label": "Line width",
+                "default": 2.0,
+                "binding": "value",
+                "options": [],
+                "required": False,
+                "description": "Width of the drawn line.",
+            },
+            {
+                "key": "markers",
+                "label": "Markers",
+                "default": False,
+                "binding": "value",
+                "options": [],
+                "required": False,
+                "description": "Draw markers.",
+            },
+        ]
+    }
     catalog["templates"]["bivariate"] = bivariate
     return catalog
 
@@ -1149,6 +1171,17 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
     assert shell.settings_template is not None
     assert shell.settings_template.value == "timeseries"
     assert option_values(shell.settings_template) == ["timeseries"]
+    assert shell.settings_chart_title is not None
+    assert shell.settings_chart_title.value == ""
+    assert shell.settings_chart_grid is not None
+    assert shell.settings_chart_grid.value is True
+    assert shell.settings_chart_aspect is not None
+    assert shell.settings_chart_aspect.value == "auto"
+    assert shell.settings_chart_xscale is not None
+    assert shell.settings_chart_xscale.value == "linear"
+    assert shell.settings_chart_yscale is not None
+    assert shell.settings_chart_yscale.value == "linear"
+    assert shell.settings_template_settings == {}
     assert mapping_widget(shell, "x").value == "ts"
     assert option_values(mapping_widget(shell, "x")) == ["ts", "ts_utc"]
     assert mapping_widget(shell, "y").value == "value"
@@ -1182,10 +1215,14 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
     headings = [
         getattr(obj, "object", "") for obj in shell.settings_body.objects
     ]
+    joined = "\n".join(headings)
     assert "Figure settings" in headings[0]
-    assert any("Data range" in heading for heading in headings)
-    assert any("Chart" in heading for heading in headings)
-    assert any("Mappings" in heading for heading in headings)
+    assert joined.index("Figure settings") < joined.index("Chart settings")
+    assert joined.index("Chart settings") < joined.index("Template settings")
+    assert joined.index("Template settings") < joined.index("Mappings")
+    assert any(
+        "declares no additional settings" in heading for heading in headings
+    )
 
 
 def test_template_fields_come_from_the_api_catalog(tmp_path) -> None:
@@ -1222,8 +1259,149 @@ def test_generic_chart_request_uses_template_mapping(tmp_path) -> None:
     assert request["payload"] == {
         "template": "timeseries",
         "mapping": {"x": "ts", "y": "value", "color": "identification"},
-        "settings": {"title": "Untitled figure", "x_label": "Time", "y_label": "Value"},
+        "settings": {
+            "title": "Untitled figure",
+            "x_label": "Time",
+            "y_label": "Value",
+            "grid": True,
+            "aspect": "auto",
+            "xscale": "linear",
+            "yscale": "linear",
+        },
+        "template_settings": {},
     }
+
+
+def test_chart_settings_preview_and_publish(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, store = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_chart_title.value = "  Head  "
+    shell.settings_chart_grid.value = False
+    shell.settings_chart_aspect.value = "16:9"
+    shell.settings_chart_xscale.value = "log"
+    shell.settings_chart_yscale.value = "log"
+
+    expected = {
+        "title": "Head",
+        "grid": False,
+        "aspect": "16:9",
+        "xscale": "log",
+        "yscale": "log",
+    }
+    assert shell._drafts[figure["id"]]["chart_settings"] == expected
+    payload = client.render_calls[-1]["payload"]
+    assert payload["settings"] == {
+        "title": "Head",
+        "x_label": "Time",
+        "y_label": "Value",
+        "grid": False,
+        "aspect": "16:9",
+        "xscale": "log",
+        "yscale": "log",
+    }
+
+    shell.settings_publish.clicks += 1
+
+    stored = store.load()["scenes"][0]["figures"][0]
+    assert stored["chart_settings"] == expected
+    assert shell.has_unpublished_changes(figure["id"]) is False
+
+
+def test_reverting_chart_settings_to_the_default_clears_the_draft(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_chart_grid.value = False
+    assert shell.has_unpublished_changes(figure["id"]) is True
+
+    shell.settings_chart_grid.value = True
+
+    assert shell.has_unpublished_changes(figure["id"]) is False
+    assert shell.settings_publish.label == "Published"
+
+
+def test_chart_title_falls_back_to_the_card_title(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+
+    assert client.render_calls[-1]["payload"]["settings"]["title"] == (
+        "Untitled figure"
+    )
+
+
+def test_template_settings_follow_the_selected_template(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, store = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_template.value = "bivariate"
+
+    assert list(shell.settings_template_settings) == ["line_width", "markers"]
+    width = shell.settings_template_settings["line_width"]
+    markers = shell.settings_template_settings["markers"]
+    assert width.value == 2.0
+    assert markers.value is False
+
+    width.value = 3.5
+
+    assert shell._drafts[figure["id"]]["template_settings"] == {
+        "bivariate": {"line_width": 3.5}
+    }
+    assert client.render_calls[-1]["payload"]["template_settings"] == {
+        "line_width": 3.5
+    }
+
+    shell.settings_publish.clicks += 1
+
+    stored = store.load()["scenes"][0]["figures"][0]
+    assert stored["template_settings"] == {"bivariate": {"line_width": 3.5}}
+
+    shell.settings_template.value = "timeseries"
+    assert shell.settings_template_settings == {}
+    assert client.render_calls[-1]["payload"]["template_settings"] == {}
+    shell.settings_template.value = "bivariate"
+    assert shell.settings_template_settings["line_width"].value == 3.5
+    assert client.render_calls[-1]["payload"]["template_settings"] == {
+        "line_width": 3.5
+    }
+
+    markers = shell.settings_template_settings["markers"]
+    markers.value = True
+    assert shell._drafts[figure["id"]]["template_settings"] == {
+        "bivariate": {"line_width": 3.5, "markers": True}
+    }
+    markers.value = False
+    assert figure["id"] not in shell._drafts
+    assert shell.has_unpublished_changes(figure["id"]) is False
+
+
+def test_a_chart_settings_conflict_opens_the_modal(tmp_path) -> None:
+    shell_a, _ = make_shell(tmp_path, label="alice")
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+
+    shell_a.settings_chart_grid.value = False
+
+    shell_b, _ = make_shell(tmp_path, label="bob")
+    shell_b.select_figure(figure["id"])
+    shell_b.settings_chart_title.value = "From Bob"
+    shell_b.settings_publish.clicks += 1
+
+    shell_a.settings_publish.clicks += 1
+
+    assert shell_a.conflict_modal.open is True
+    assert "Chart settings" in shell_a.conflict_message.object
 
 
 def test_changing_template_preserves_compatible_mapping_values(tmp_path) -> None:

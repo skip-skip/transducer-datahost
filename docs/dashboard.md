@@ -125,6 +125,14 @@ in PostgreSQL.
           "template": "timeseries",
           "aggregation": "mean",
           "mappings": {"x": "ts", "y": "value", "color": "identification"},
+          "chart_settings": {
+            "title": "",
+            "grid": true,
+            "aspect": "auto",
+            "xscale": "linear",
+            "yscale": "linear"
+          },
+          "template_settings": {},
           "start_date": "2026-08-01",
           "end_date": "2026-08-13",
            "layout": {"x": 0, "y": 0, "w": 3, "h": 2},
@@ -159,11 +167,21 @@ Rules:
   reduces the values in each bucket into the `value` field returned by the API.
   Older figures that stored `aggregation` inside `mappings` are normalized on load
   without rewriting the state file.
+- `chart_settings` holds generic presentation shared by every template:
+  `title` (blank means use the card title), `grid`, `aspect` (`auto`, `4:3`,
+  `3:2`, `16:9`, `1:1`, or `2:1`), and `xscale`/`yscale` (`linear` or `log`).
+  The optional key is normalized to its defaults on load, so v4 documents written
+  before it existed stay valid. `x_label` and `y_label` remain figure-level for
+  backwards compatibility.
+- `template_settings` stores template-specific values as
+  `{template_key: {field_key: value}}`. Grouping by template lets a value survive
+  a switch away and back. Only fields declared in the template description are
+  stored or sent to the renderer; the key is optional and normalizes to `{}`.
 - There are no per-figure location or analyte settings. `start_date` and `end_date`
   are optional canonical `YYYY-MM-DD` values, set together or both null. A figure
   with dates uses that fixed range; a figure without them uses the global window
   from `DASHBOARD_DEFAULT_WINDOW_DAYS`. State version 4 remains unchanged because
-  both keys are optional and older figures stay valid.
+  these keys are optional and older figures stay valid.
 - The selected scene, selected figure, and scenes drawer collapse state are stored
   per token label under `ui`. The settings drawer collapse state and unpublished
   figure drafts are session-only and are not persisted.
@@ -218,15 +236,27 @@ Scenes drawer:
   figures.
 - Its collapse state persists per token label.
 
-Figure settings drawer (four sections):
+Figure settings drawer (four sections, in this order):
 
-- **Figure settings**: `Title`, `X-label`, and `Y-label`.
-- **Data range**: optional `Start date` and `End date` for this figure. Set both
-  to choose a fixed range, or leave both blank for the global
+- **Figure settings**: `Title`, `Template` from the API catalog, `Aggregation
+  method` (`mean` default, `min`, `max`, `count`, or `sum`) applied to the
+  bucketed values, and optional `Start date` and `End date`. Set both dates to
+  choose a fixed range, or leave both blank for the global
   `DASHBOARD_DEFAULT_WINDOW_DAYS` window. The span cannot exceed
   `DASHBOARD_MAX_RANGE_DAYS`.
-- **Chart**: `Template` comes from the API catalog, with `Aggregation method`
-  (`mean` default, `min`, `max`, `count`, or `sum`) applied to the bucketed values.
+- **Chart settings**: presentation shared by every template: an in-figure `Chart
+  title` (blank falls back to the card title), `X-label`, `Y-label`, `Show grid`,
+  `Aspect ratio` (`auto`, `4:3`, `3:2`, `16:9`, `1:1`, or `2:1`), and x/y axis
+  scale (`linear` or `log`). `auto` keeps the card's existing image shape; a
+  preset sets the rendered image shape and the card scales it to fit. Linear is
+  the default and is not forwarded to the renderer, so polar templates
+  (`pie`, `radar`) render normally; choosing a log scale for one reports an
+  unsupported-setting error.
+- **Template settings**: one control per field declared in the selected
+  template's geofig `settings.fields`. Values are stored per template, so
+  switching templates and back preserves them. The shipped geofig 0.8.2
+  catalog declares no fields for any template, so this section currently shows
+  an empty-state message instead of inventing controls.
 - **Mappings**: one selector per field declared by the selected template. Choices
   are columns the API says the field accepts, plus a blank **Template default**
   for optional fields; literal constants are not offered. Changing templates keeps
@@ -240,9 +270,9 @@ Figure settings drawer (four sections):
   while changes exist; it reads `Published` and is disabled when the figure
   matches the shared state. Reloading the page discards drafts.
 - `Publish` writes only the changed settings and rejects a blank title, an
-  unsupported mapping, or an incomplete/overlong date range. If another session
-  changed the same settings after the draft started, a modal offers **Overwrite**
-  or **Revert to server state**;
+  unsupported mapping, chart, or template setting, or an incomplete/overlong
+  date range. If another session changed the same settings after the draft
+  started, a modal offers **Overwrite** or **Revert to server state**;
   closing it keeps the draft.
 - `Delete figure` takes two clicks (delete, then confirm).
 - Its collapse state is per browser session and resets on reload. Selecting or
@@ -290,9 +320,11 @@ Charts:
   catalog in place. The dashboard has no direct geofig import.
 - With catalog metadata, `ReadClient.render_chart_png(...)` calls
   `POST /charts/render.png` with the window, `DASHBOARD_MAX_POINTS`, timezone,
-  aggregation, and a JSON body of `template`, `mapping`, and `settings`. The API
-  validates the mapping against that template's description, renders it over the
-  same `/points` buckets, and returns `image/png`.
+  aggregation, and a JSON body of `template`, `mapping`, `settings`, and
+  `template_settings`. `settings` carries the generic title/labels/grid/aspect/
+  scale values; `template_settings` is the selected template's flat field map.
+  The API validates both against that template's description, renders it over
+  the same `/points` buckets, and returns `image/png`.
 - Without metadata (or on an older client), `ReadClient.chart_png(...)` calls
   `GET /charts/timeseries.png` with the figure's color mapping as `group_by` and
   forwards `x`, `y` (`value`), `aggregation`, `x_label`/`y_label`, and the same
@@ -485,10 +517,11 @@ Manual browser checklist:
    reload; the settings drawer resets to open.
 7. Click a ribbon; the figure highlights and the settings drawer keeps its
    current open/closed state.
-8. Set title, axis labels, and mappings without publishing; the figure card gets
-   a yellow border (orange while selected), the chart previews the draft with
-   the selected template's mapping fields and aggregation method, and the
-   button reads `Publish`. Reload; the draft is gone and the card is unmarked.
+8. Set title, chart title, grid/aspect/scale, axis labels, template settings, and
+   mappings without publishing; the figure card gets a yellow border (orange
+   while selected), the chart previews the draft with the selected template's
+   mapping fields and aggregation method, and the button reads `Publish`.
+   Reload; the draft is gone and the card is unmarked.
 9. Publish; the button changes to `Published`, the border clears, the chart
    refreshes for the global window, and the change survives a reload. With a
    color mapping, confirm one line per group and a legend when multiple groups.

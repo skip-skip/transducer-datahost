@@ -16,6 +16,7 @@ method instead of a single series.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import threading
@@ -81,6 +82,19 @@ DEFAULT_MAPPINGS = {
     "color": "identification",
 }
 
+# Generic presentation options shared by every template. Template-specific
+# options live under ``template_settings[template_key][field_key]``.
+ASPECT_RATIOS = ("auto", "4:3", "3:2", "16:9", "1:1", "2:1")
+AXIS_SCALES = ("linear", "log")
+DEFAULT_CHART_SETTINGS = {
+    "title": "",
+    "grid": True,
+    "aspect": "auto",
+    "xscale": "linear",
+    "yscale": "linear",
+}
+CHART_SETTING_KEYS = frozenset(DEFAULT_CHART_SETTINGS)
+
 STATE_KEYS = frozenset({"version", "scenes", "ui"})
 SCENE_KEYS = frozenset({"id", "name", "figures", "created_at", "updated_at"})
 FIGURE_KEYS = frozenset(
@@ -92,6 +106,8 @@ FIGURE_KEYS = frozenset(
         "template",
         "aggregation",
         "mappings",
+        "chart_settings",
+        "template_settings",
         "layout",
         "created_at",
         "updated_at",
@@ -103,6 +119,8 @@ FIGURE_KEYS = frozenset(
 REQUIRED_FIGURE_KEYS = FIGURE_KEYS - {
     "template",
     "aggregation",
+    "chart_settings",
+    "template_settings",
     "start_date",
     "end_date",
 }
@@ -215,6 +233,98 @@ def validate_mappings(mappings: Any, where: str = "mappings") -> dict[str, Any]:
     return mappings
 
 
+def normalize_chart_settings(settings: Any) -> dict[str, Any]:
+    """Return generic chart settings with defaults filled in."""
+
+    normalized = dict(DEFAULT_CHART_SETTINGS)
+    if isinstance(settings, dict):
+        for key in CHART_SETTING_KEYS:
+            value = settings.get(key)
+            if value is not None:
+                normalized[key] = value
+    return normalized
+
+
+def validate_chart_settings(
+    settings: Any, where: str = "chart_settings"
+) -> dict[str, Any]:
+    """Validate the generic presentation settings shared by all templates."""
+
+    if not isinstance(settings, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(settings, CHART_SETTING_KEYS, where, required=False)
+    if "title" in settings:
+        title = settings["title"]
+        if not isinstance(title, str) or len(title) > 120:
+            raise StateError(f"{where}.title must be a string of at most 120 chars")
+    if "grid" in settings and not isinstance(settings["grid"], bool):
+        raise StateError(f"{where}.grid must be a boolean")
+    if "aspect" in settings and settings["aspect"] not in ASPECT_RATIOS:
+        allowed = ", ".join(ASPECT_RATIOS)
+        raise StateError(f"{where}.aspect must be one of {allowed}")
+    for key in ("xscale", "yscale"):
+        if key in settings and settings[key] not in AXIS_SCALES:
+            allowed = ", ".join(AXIS_SCALES)
+            raise StateError(f"{where}.{key} must be one of {allowed}")
+    return settings
+
+
+def _validate_setting_value(value: Any, where: str) -> None:
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            raise StateError(f"{where} must be finite")
+        return
+    if isinstance(value, str) and len(value) <= 500:
+        return
+    raise StateError(f"{where} must be a string, number, boolean or null")
+
+
+def validate_template_settings(
+    settings: Any, where: str = "template_settings"
+) -> dict[str, Any]:
+    """Validate per-template presentation values without knowing the template."""
+
+    if not isinstance(settings, dict):
+        raise StateError(f"{where} must be an object")
+    if len(settings) > 64:
+        raise StateError(f"{where} has too many templates")
+    for template_key, values in settings.items():
+        if not isinstance(template_key, str) or not template_key or len(template_key) > 120:
+            raise StateError(
+                f"{where} keys must be non-empty strings of at most 120 chars"
+            )
+        if not isinstance(values, dict):
+            raise StateError(f"{where}.{template_key} must be an object")
+        if len(values) > 64:
+            raise StateError(f"{where}.{template_key} has too many fields")
+        for field_key, value in values.items():
+            if not isinstance(field_key, str) or not field_key or len(field_key) > 120:
+                raise StateError(
+                    f"{where}.{template_key} keys must be non-empty strings "
+                    "of at most 120 chars"
+                )
+            _validate_setting_value(
+                value, f"{where}.{template_key}.{field_key}"
+            )
+    return settings
+
+
+def normalize_template_settings(settings: Any) -> dict[str, dict[str, Any]]:
+    """Return a copy of per-template values with any malformed entries dropped."""
+
+    if not isinstance(settings, dict):
+        return {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for template_key, values in settings.items():
+        if isinstance(template_key, str) and isinstance(values, dict):
+            normalized[template_key] = {
+                str(field_key): value for field_key, value in values.items()
+            }
+    return normalized
+
+
 def normalize_figure(figure: dict[str, Any]) -> dict[str, Any]:
     """Return a v4 figure with template defaults applied.
 
@@ -232,6 +342,12 @@ def normalize_figure(figure: dict[str, Any]) -> dict[str, Any]:
     normalized["template"] = normalized.get("template") or DEFAULT_TEMPLATE
     normalized["aggregation"] = aggregation
     normalized["mappings"] = mappings
+    normalized["chart_settings"] = normalize_chart_settings(
+        figure.get("chart_settings")
+    )
+    normalized["template_settings"] = normalize_template_settings(
+        figure.get("template_settings")
+    )
     return normalized
 
 
@@ -303,6 +419,12 @@ def _validate_figure(figure: Any, where: str) -> None:
         allowed = ", ".join(AGGREGATIONS)
         raise StateError(f"{where}.aggregation must be one of {allowed}")
     validate_mappings(figure["mappings"], f"{where}.mappings")
+    if "chart_settings" in figure:
+        validate_chart_settings(figure["chart_settings"], f"{where}.chart_settings")
+    if "template_settings" in figure:
+        validate_template_settings(
+            figure["template_settings"], f"{where}.template_settings"
+        )
     validate_layout(figure["layout"], f"{where}.layout")
     validate_figure_date_range(
         figure.get("start_date"), figure.get("end_date"), where

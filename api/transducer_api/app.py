@@ -50,6 +50,7 @@ class ChartRenderRequest(BaseModel):
     template: str
     mapping: dict[str, str | None] = Field(default_factory=dict)
     settings: dict[str, Any] = Field(default_factory=dict)
+    template_settings: dict[str, Any] = Field(default_factory=dict)
 
 
 # User-facing mapping names mapped to curated-view columns. Only these columns
@@ -942,7 +943,7 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
 
     def _validate_chart_request(
         payload: ChartRenderRequest,
-    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+    ) -> tuple[str, dict[str, str], dict[str, Any], dict[str, Any]]:
         template = payload.template.strip()
         if not template or len(template) > 120:
             raise HTTPException(status_code=400, detail="invalid chart template")
@@ -957,9 +958,12 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
         try:
             mapping = geofig_charts.validate_mapping(description, payload.mapping)
             chart_settings = geofig_charts.normalize_settings(payload.settings)
+            template_settings = geofig_charts.validate_template_settings(
+                description, payload.template_settings
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return template, mapping, chart_settings
+        return template, mapping, chart_settings, template_settings
 
     @router.post("/charts/render.png")
     def render_chart(
@@ -989,12 +993,15 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
                 status_code=400, detail=f"aggregation must be one of {allowed}"
             )
         points = _limit(points, settings.max_rows)
-        template, mapping, chart_settings = _validate_chart_request(payload)
+        template, mapping, chart_settings, template_settings = _validate_chart_request(
+            payload
+        )
 
         cache_params: dict[str, Any] = {
             "template": template,
             "mapping": mapping,
             "settings": chart_settings,
+            "template_settings": template_settings,
             "aggregation": aggregation,
             "start": start,
             "end": end,
@@ -1046,7 +1053,15 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
                 template=template,
                 mapping=mapping,
                 settings=chart_settings,
+                template_settings=template_settings,
             )
+        except NotImplementedError as exc:
+            # Polar templates reject axis-scale assignment; that is a request
+            # problem, not an internal renderer failure.
+            raise HTTPException(
+                status_code=400,
+                detail="chart settings are not supported by this template",
+            ) from exc
         except Exception as exc:  # noqa: BLE001 - never expose renderer internals
             raise HTTPException(status_code=500, detail="chart rendering failed") from exc
         _chart_cache_put(cache_key, image)

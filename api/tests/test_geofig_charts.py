@@ -184,6 +184,162 @@ def test_render_png_formats_time_only_for_a_datetime_x(
     assert captured["time_format"] == expected_time_format
 
 
+def test_render_png_merges_template_settings_into_renderer_settings(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_build(frame, template, *, mapping, settings):
+        captured.update(settings)
+        return []
+
+    monkeypatch.setattr(
+        geofig_charts, "frame_from_mapping", lambda *args, **kwargs: object()
+    )
+    monkeypatch.setattr(
+        geofig_charts, "_engine", lambda: {"build_template_specs": fake_build}
+    )
+    monkeypatch.setattr(geofig_charts, "_png_from_specs", lambda *args, **kwargs: PNG)
+
+    image = geofig_charts.render_png(
+        [],
+        site_timezone=SITE_TZ,
+        template="bivariate",
+        mapping={"x": "ts", "y": "value"},
+        settings={
+            "grid": False,
+            "aspect": "16:9",
+            "width": 800,
+            "height": 300,
+        },
+        template_settings={"line_width": 3.5},
+    )
+
+    assert image == PNG
+    assert captured["grid"] is False
+    # Linear is matplotlib's default and would break polar templates.
+    assert "xscale" not in captured
+    assert "yscale" not in captured
+    assert captured["line_width"] == 3.5
+    # The 16:9 preset wins over the requested height (800 / (16 / 9) = 450).
+    assert captured["figsize"] == (8.0, 4.5)
+
+
+def test_render_png_forwards_non_linear_scales(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_build(frame, template, *, mapping, settings):
+        captured.update(settings)
+        return []
+
+    monkeypatch.setattr(
+        geofig_charts, "frame_from_mapping", lambda *args, **kwargs: object()
+    )
+    monkeypatch.setattr(
+        geofig_charts, "_engine", lambda: {"build_template_specs": fake_build}
+    )
+    monkeypatch.setattr(geofig_charts, "_png_from_specs", lambda *args, **kwargs: PNG)
+
+    image = geofig_charts.render_png(
+        [],
+        site_timezone=SITE_TZ,
+        template="bivariate",
+        mapping={"x": "ts", "y": "value"},
+        settings={"xscale": "log", "yscale": "log"},
+    )
+
+    assert image == PNG
+    assert captured["xscale"] == "log"
+    assert captured["yscale"] == "log"
+
+
+def test_normalize_settings_fills_defaults_and_applies_aspect() -> None:
+    settings = geofig_charts.normalize_settings({"width": 800, "aspect": "1:1"})
+
+    assert settings == {
+        "title": "",
+        "x_label": "",
+        "y_label": "",
+        "width": 800,
+        "height": 800,
+        "grid": True,
+        "aspect": "1:1",
+        "xscale": "linear",
+        "yscale": "linear",
+    }
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("grid", "yes"),
+        ("aspect", "5:4"),
+        ("xscale", "sqrt"),
+        ("yscale", "symlog"),
+    ],
+)
+def test_normalize_settings_rejects_unsupported_values(key: str, value: Any) -> None:
+    with pytest.raises(ValueError):
+        geofig_charts.normalize_settings({key: value})
+
+
+SETTINGS_DESCRIPTION = {
+    "mapping": {
+        "fields": [
+            {"key": "x", "required": True, "accepted_types": ["datetime", "number"]},
+            {"key": "y", "required": True, "accepted_types": ["number"]},
+        ]
+    },
+    "settings": {
+        "fields": [
+            {
+                "key": "line_width",
+                "default": 2.0,
+                "required": False,
+                "options": [],
+            },
+            {
+                "key": "color_scale",
+                "default": "linear",
+                "required": False,
+                "options": ["linear", "log"],
+            },
+            {
+                "key": "units",
+                "default": "ft",
+                "required": True,
+                "options": [],
+            },
+        ]
+    },
+}
+
+
+def test_validate_template_settings_accepts_declared_fields() -> None:
+    assert geofig_charts.validate_template_settings(
+        SETTINGS_DESCRIPTION,
+        {"line_width": 3.5, "color_scale": "log", "units": "m"},
+    ) == {"line_width": 3.5, "color_scale": "log", "units": "m"}
+
+
+def test_validate_template_settings_fills_a_required_default() -> None:
+    assert geofig_charts.validate_template_settings(SETTINGS_DESCRIPTION, {}) == {
+        "units": "ft"
+    }
+
+
+def test_validate_template_settings_rejects_unknown_fields() -> None:
+    with pytest.raises(ValueError, match="not accepted by this template"):
+        geofig_charts.validate_template_settings(
+            SETTINGS_DESCRIPTION, {"bogus": 1}
+        )
+
+
+def test_validate_template_settings_rejects_an_unsupported_option() -> None:
+    with pytest.raises(ValueError, match="not an allowed option"):
+        geofig_charts.validate_template_settings(
+            SETTINGS_DESCRIPTION, {"color_scale": "sqrt"}
+        )
+
+
 def test_chart_endpoint_requires_a_token() -> None:
     client = TestClient(create_app(make_settings()))
 
@@ -542,6 +698,84 @@ def test_render_endpoint_rejects_an_invalid_setting(monkeypatch) -> None:
     assert "width must be between" in response.json()["detail"]
 
 
+def test_render_endpoint_rejects_an_invalid_template_setting(monkeypatch) -> None:
+    monkeypatch.setattr(
+        geofig_charts,
+        "describe_template",
+        lambda template: SETTINGS_DESCRIPTION,
+    )
+    client = TestClient(create_app(make_settings()))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(template_settings={"bogus": 1}),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert "not accepted by this template" in response.json()["detail"]
+
+
+def test_render_endpoint_passes_validated_template_settings(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+    captured: dict[str, Any] = {}
+
+    def fake_render(*args, **kwargs):
+        captured.update(kwargs)
+        return PNG
+
+    monkeypatch.setattr(
+        geofig_charts,
+        "describe_template",
+        lambda template: SETTINGS_DESCRIPTION,
+    )
+    monkeypatch.setattr(geofig_charts, "render_png", fake_render)
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(template_settings={"line_width": 3.5}),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 200
+    assert captured["template_settings"] == {
+        "line_width": 3.5,
+        "units": "ft",
+    }
+
+
+def test_render_endpoint_cache_key_includes_template_settings(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+    calls: list[dict[str, Any]] = []
+
+    def fake_render(*args, **kwargs):
+        calls.append(kwargs)
+        return PNG
+
+    monkeypatch.setattr(
+        geofig_charts,
+        "describe_template",
+        lambda template: SETTINGS_DESCRIPTION,
+    )
+    monkeypatch.setattr(geofig_charts, "render_png", fake_render)
+    client = TestClient(create_app(make_settings(rows)))
+
+    for units in ("ft", "m"):
+        response = client.post(
+            "/charts/render.png",
+            params=chart_params(),
+            json=render_body(template_settings={"units": units}),
+            headers=auth_headers(),
+        )
+        assert response.status_code == 200
+
+    assert len(calls) == 2
+    assert [call["template_settings"]["units"] for call in calls] == ["ft", "m"]
+
+
 def test_render_endpoint_returns_204_when_there_are_no_points(monkeypatch) -> None:
     stub_template_description(monkeypatch)
     client = TestClient(create_app(make_settings()))
@@ -595,7 +829,12 @@ def test_render_endpoint_streams_a_template_png(monkeypatch) -> None:
         "y_label": "Feet",
         "width": 900,
         "height": 300,
+        "grid": True,
+        "aspect": "auto",
+        "xscale": "linear",
+        "yscale": "linear",
     }
+    assert captured["template_settings"] == {}
     statements = settings.database.connection.cursor_instance.statements
     assert any("GROUP BY bucket, grp" in statement for statement in statements)
 
@@ -619,6 +858,29 @@ def test_render_endpoint_hides_renderer_errors(monkeypatch) -> None:
 
     assert response.status_code == 500
     assert response.json() == {"detail": "chart rendering failed"}
+
+
+def test_render_endpoint_rejects_unsupported_chart_settings(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.5}]
+
+    def fail(*args, **kwargs):
+        raise NotImplementedError("The xscale cannot be set on a polar plot")
+
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "render_png", fail)
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(settings={"title": "Level", "xscale": "log"}),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": "chart settings are not supported by this template"
+    }
 
 
 def test_render_endpoint_returns_a_real_geofig_png() -> None:
