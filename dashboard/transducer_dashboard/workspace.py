@@ -289,8 +289,10 @@ class DashboardShell:
         self._pending_publish: tuple[str, str] | None = None
 
         # The catalog is fetched from the read API. A minimal built-in catalog
-        # keeps the v4 settings usable when geofig metadata is unavailable.
+        # keeps the v4 settings usable when geofig metadata is unavailable, and
+        # the reason is surfaced in the settings drawer instead of failing silently.
         self._catalog: dict[str, Any] = chart_templates.fallback_catalog()
+        self._catalog_error: str | None = None
 
         self._scene_buttons: dict[str, pn.widgets.Button] = {}
         self.confirm_delete_button: pn.widgets.Button | None = None
@@ -421,12 +423,19 @@ class DashboardShell:
 
         fetch = getattr(self.client, "chart_templates", None)
         if fetch is None:
+            self._catalog = chart_templates.fallback_catalog()
+            self._catalog_error = "the read API client has no template endpoint"
             return
         try:
             payload = fetch(self.session.token)
             self._catalog = chart_templates.parse_catalog(payload)
-        except (ReadApiError, chart_templates.CatalogError, TypeError, ValueError):
+            self._catalog_error = None
+        except ReadApiError as exc:
             self._catalog = chart_templates.fallback_catalog()
+            self._catalog_error = f"read API error {exc.status_code}: {exc.detail}"
+        except (chart_templates.CatalogError, TypeError, ValueError) as exc:
+            self._catalog = chart_templates.fallback_catalog()
+            self._catalog_error = str(exc) or exc.__class__.__name__
 
     def _resolve_scene(self, stored: str | None) -> str | None:
         if stored is not None and scenes.find_scene(self._state, stored) is not None:
@@ -620,14 +629,27 @@ class DashboardShell:
             return "7d"
         return "30d"
 
+    def _default_figure_dates(self) -> tuple[str, str]:
+        return time_windows.default_figure_dates(
+            site_timezone=self.settings.site_timezone
+        )
+
     def create_figure(self, x: int, y: int) -> dict[str, Any] | None:
         scene_id = self._selected_scene_id
         if scene_id is None or self._locked:
             return None
         label = self.session.label
+        start_date, end_date = self._default_figure_dates()
 
         def operation(data: dict[str, Any]) -> dict[str, Any]:
-            figure = scenes.add_figure(data, scene_id, x, y)
+            figure = scenes.add_figure(
+                data,
+                scene_id,
+                x,
+                y,
+                start_date=start_date,
+                end_date=end_date,
+            )
             scenes.set_ui(
                 data,
                 label,
@@ -654,9 +676,19 @@ class DashboardShell:
         if scene_id is None or self._locked:
             return None
         label = self.session.label
+        start_date, end_date = self._default_figure_dates()
 
         def operation(data: dict[str, Any]) -> dict[str, Any]:
-            figure = scenes.add_figure_at(data, scene_id, x, y, width, height)
+            figure = scenes.add_figure_at(
+                data,
+                scene_id,
+                x,
+                y,
+                width,
+                height,
+                start_date=start_date,
+                end_date=end_date,
+            )
             scenes.set_ui(
                 data,
                 label,
@@ -1422,6 +1454,20 @@ class DashboardShell:
             return
         self.settings_body.objects = self._settings_objects()
 
+    def _catalog_warning(self) -> pn.pane.HTML | None:
+        if self._catalog_error is None:
+            return None
+        message = (
+            "Chart template catalog unavailable"
+            f" ({self._catalog_error}). Only the built-in time-series template "
+            "is available; check the read-api logs and rebuild it with "
+            "docker-compose.geofig.yml."
+        )
+        return pn.pane.HTML(
+            f'<p class="td-status td-status-error">{html.escape(message)}</p>',
+            sizing_mode="stretch_width",
+        )
+
     def _settings_objects(self) -> list[Any]:
         stored = self._selected_figure()
         if stored is None:
@@ -1444,9 +1490,14 @@ class DashboardShell:
             self.settings_delete = None
             self.settings_confirm_delete = None
             self.settings_cancel_delete = None
-            return [
+            objects: list[Any] = []
+            warning = self._catalog_warning()
+            if warning is not None:
+                objects.append(warning)
+            objects.append(
                 pn.pane.HTML('<p class="td-muted">Select a figure to edit it.</p>')
-            ]
+            )
+            return objects
 
         figure = self._effective_figure(stored)
         figure_id = stored["id"]
@@ -1736,7 +1787,7 @@ class DashboardShell:
 
         self._update_publish_button()
 
-        return [
+        objects = [
             self._settings_heading("Figure settings"),
             title,
             template,
@@ -1759,6 +1810,10 @@ class DashboardShell:
             *delete_controls,
             message,
         ]
+        warning = self._catalog_warning()
+        if warning is not None:
+            objects.insert(0, warning)
+        return objects
 
     @staticmethod
     def _template_setting_widget(field: dict[str, Any], value: Any) -> Any:

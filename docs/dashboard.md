@@ -178,9 +178,11 @@ Rules:
   a switch away and back. Only fields declared in the template description are
   stored or sent to the renderer; the key is optional and normalizes to `{}`.
 - There are no per-figure location or analyte settings. `start_date` and `end_date`
-  are optional canonical `YYYY-MM-DD` values, set together or both null. A figure
-  with dates uses that fixed range; a figure without them uses the global window
-  from `DASHBOARD_DEFAULT_WINDOW_DAYS`. State version 4 remains unchanged because
+  are optional canonical `YYYY-MM-DD` values, set together or both null. New
+  figures default to the trailing 30 days ending today in `SITE_TIMEZONE`; a
+  figure with dates uses that fixed range, and a figure without them (including
+  figures created before the default) uses the global window from
+  `DASHBOARD_DEFAULT_WINDOW_DAYS`. State version 4 remains unchanged because
   these keys are optional and older figures stay valid.
 - The selected scene, selected figure, and scenes drawer collapse state are stored
   per token label under `ui`. The settings drawer collapse state and unpublished
@@ -240,10 +242,10 @@ Figure settings drawer (four sections, in this order):
 
 - **Figure settings**: `Title`, `Template` from the API catalog, `Aggregation
   method` (`mean` default, `min`, `max`, `count`, or `sum`) applied to the
-  bucketed values, and optional `Start date` and `End date`. Set both dates to
-  choose a fixed range, or leave both blank for the global
-  `DASHBOARD_DEFAULT_WINDOW_DAYS` window. The span cannot exceed
-  `DASHBOARD_MAX_RANGE_DAYS`.
+  bucketed values, and `Start date` and `End date`. New figures start with the
+  trailing 30 days ending today in `SITE_TIMEZONE`. Set both dates to choose a
+  fixed range, or clear both for the global `DASHBOARD_DEFAULT_WINDOW_DAYS`
+  window. The span cannot exceed `DASHBOARD_MAX_RANGE_DAYS`.
 - **Chart settings**: presentation shared by every template: an in-figure `Chart
   title` (blank falls back to the card title), `X-label`, `Y-label`, `Show grid`,
   `Aspect ratio` (`auto`, `4:3`, `3:2`, `16:9`, `1:1`, or `2:1`), and x/y axis
@@ -333,9 +335,9 @@ Charts:
   `YYYY-MM-DDT23:59:59.999999`; the fallback window uses `SITE_TIMEZONE`.
   Identical render requests are cached in the API for 60 seconds.
 - A color grouping draws one colored line per distinct group value (values
-  `a`/`b`/`c` produce three lines), with a legend in the image when there is more
-  than one group. The mapped x and y labels are applied to the axes. As a rendered
-  image, the chart has no client-side hover tooltips.
+  `a`/`b`/`c` produce three lines). The separate legend image below the figure is
+  temporarily disabled; the mapped x and y labels are still applied to the axes.
+  As a rendered image, the chart has no client-side hover tooltips.
 - `204 No Content` says no data is available; the dashboard draws a chart-shaped
   empty figure with the title, labels, and requested range. A read API failure
   shows an inline error without breaking the rest of the scene.
@@ -378,7 +380,7 @@ read role needs no new table grants.
 | `DASHBOARD_SECRET_KEY` | required | Signs the session cookie; at least 16 characters |
 | `DASHBOARD_STATE_DIR` | `/var/lib/transducer-dashboard` | State directory |
 | `DASHBOARD_SESSION_MAX_AGE` | `28800` | Session lifetime (seconds) |
-| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Fallback window when a figure has no dates |
+| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Fallback window for figures without dates (new figures default to the past 30 days) |
 | `DASHBOARD_MAX_RANGE_DAYS` | `430` | Maximum stored figure date span |
 | `DASHBOARD_MAX_POINTS` | `2000` | Chart point cap per figure |
 | `DASHBOARD_COOKIE_SECURE` | `true` | `false` only for local HTTP development |
@@ -524,7 +526,8 @@ Manual browser checklist:
    Reload; the draft is gone and the card is unmarked.
 9. Publish; the button changes to `Published`, the border clears, the chart
    refreshes for the global window, and the change survives a reload. With a
-   color mapping, confirm one line per group and a legend when multiple groups.
+   color mapping, confirm one line per group; the separate legend is currently
+   omitted.
 10. In a second session, edit the same setting and publish, then publish the first
     session's draft; the conflict modal appears. Overwrite keeps the first
     session's value; Revert restores the second session's value.

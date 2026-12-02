@@ -20,6 +20,28 @@ def test_window_covers_each_configured_range() -> None:
     assert start == "2026-10-18T12:30:00"
 
 
+def test_default_figure_dates_cover_the_past_month() -> None:
+    now = datetime(2026, 12, 2, 9, 15, 0)
+
+    start, end = time_windows.default_figure_dates(
+        now=now, site_timezone=SITE_TZ
+    )
+
+    assert start == "2026-11-02"
+    assert end == "2026-12-02"
+
+
+def test_default_figure_dates_use_the_site_date() -> None:
+    now = datetime(2026, 12, 2, 2, 0, tzinfo=ZoneInfo("UTC"))
+
+    start, end = time_windows.default_figure_dates(
+        now=now, site_timezone=SITE_TZ
+    )
+
+    assert start == "2026-11-01"
+    assert end == "2026-12-01"
+
+
 def test_window_falls_back_to_the_default_range() -> None:
     now = datetime(2026, 11, 17, 12, 0)
 

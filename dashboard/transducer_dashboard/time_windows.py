@@ -17,6 +17,26 @@ RANGE_WINDOWS = {
     "7d": timedelta(days=7),
     "30d": timedelta(days=30),
 }
+DEFAULT_FIGURE_RANGE_DAYS = 30
+
+
+def default_figure_dates(
+    *,
+    now: datetime | None = None,
+    site_timezone: str,
+) -> tuple[str, str]:
+    """Return the inclusive past-month ``(start, end)`` dates for a new figure."""
+
+    zone = ZoneInfo(site_timezone)
+    if now is None:
+        end = datetime.now(zone)
+    elif now.tzinfo is None:
+        end = now.replace(tzinfo=zone)
+    else:
+        end = now.astimezone(zone)
+    end_date = end.date()
+    start_date = end_date - timedelta(days=DEFAULT_FIGURE_RANGE_DAYS)
+    return start_date.isoformat(), end_date.isoformat()
 
 
 def window(
@@ -40,4 +60,11 @@ def window(
     return start.isoformat(), end.isoformat()
 
 
-__all__ = ["RANGE_WINDOWS", "RANGES", "DEFAULT_RANGE", "window"]
+__all__ = [
+    "DEFAULT_FIGURE_RANGE_DAYS",
+    "DEFAULT_RANGE",
+    "RANGES",
+    "RANGE_WINDOWS",
+    "default_figure_dates",
+    "window",
+]

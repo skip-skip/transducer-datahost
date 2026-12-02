@@ -301,8 +301,9 @@ Figure-level `aggregation` selects `mean` (the default), `min`, `max`, `count`, 
 optionally grouped rows from `GET /api/points` with `y` and `aggregation` query
 params; the endpoint returns the aggregated `value` and echoes both params. Those
 rows draw from `v_reading` and `v_reading_utc`, so the read role needs no new grants.
-A figure may override the global `DASHBOARD_DEFAULT_WINDOW_DAYS` window with its own
-`start_date`/`end_date`.
+New figures start with a `start_date`/`end_date` for the trailing 30 days ending
+today in the site time zone. A figure may override that range, and a figure with
+both dates cleared uses the global `DASHBOARD_DEFAULT_WINDOW_DAYS` window.
 
 A version 3 document is archived as `state.v3.json` and replaced with a fresh empty
 version 4 document on first load; version 1 and version 2 documents are archived as

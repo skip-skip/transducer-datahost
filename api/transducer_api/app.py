@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import math
 import time
 from collections import OrderedDict
@@ -28,6 +29,8 @@ from pydantic import BaseModel, Field
 from . import geofig_charts
 from .auth import TokenIdentity, TokenRegistry, make_bearer_dependency
 from .settings import ReadSettings
+
+logger = logging.getLogger(__name__)
 
 TZ_CHOICES = {"local", "utc"}
 CHART_CACHE_TTL_SECONDS = 60
@@ -921,6 +924,7 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
                 height=height,
             )
         except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            logger.exception("legacy chart rendering failed")
             raise HTTPException(status_code=500, detail="chart rendering failed") from exc
         _chart_cache_put(cache_key, image)
         return _chart_response(image)
@@ -937,6 +941,7 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
                 ]
             return catalog
         except geofig_charts.GeofigUnavailable as exc:
+            logger.exception("template catalog is unavailable")
             raise HTTPException(
                 status_code=503, detail="template catalog is unavailable"
             ) from exc
@@ -1063,6 +1068,7 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
                 detail="chart settings are not supported by this template",
             ) from exc
         except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            logger.exception("template chart rendering failed")
             raise HTTPException(status_code=500, detail="chart rendering failed") from exc
         _chart_cache_put(cache_key, image)
         return _chart_response(image)

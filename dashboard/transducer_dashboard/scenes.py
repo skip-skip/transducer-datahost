@@ -190,6 +190,9 @@ def add_figure(
     scene_id: str,
     x: int,
     y: int,
+    *,
+    start_date: Any = None,
+    end_date: Any = None,
 ) -> dict[str, Any]:
     """Add a default-size figure at the cell, falling back to the first free slot."""
 
@@ -214,7 +217,9 @@ def add_figure(
             raise SceneFull("the scene has no room for another figure")
         x, y = slot
 
-    return _append_figure(scene, x, y, width, height)
+    return _append_figure(
+        scene, x, y, width, height, start_date=start_date, end_date=end_date
+    )
 
 
 def add_figure_at(
@@ -224,6 +229,9 @@ def add_figure_at(
     y: int,
     width: int,
     height: int,
+    *,
+    start_date: Any = None,
+    end_date: Any = None,
 ) -> dict[str, Any]:
     """Add a figure with the exact layout the user painted."""
 
@@ -244,7 +252,9 @@ def add_figure_at(
     figures = scene.setdefault("figures", [])
     if not _cell_is_free(figures, x, y, width, height):
         raise SceneError("the selected cells are already occupied")
-    return _append_figure(scene, x, y, width, height)
+    return _append_figure(
+        scene, x, y, width, height, start_date=start_date, end_date=end_date
+    )
 
 
 def _append_figure(
@@ -253,7 +263,14 @@ def _append_figure(
     y: int,
     width: int,
     height: int,
+    *,
+    start_date: Any = None,
+    end_date: Any = None,
 ) -> dict[str, Any]:
+    try:
+        start_date, end_date = validate_figure_date_range(start_date, end_date)
+    except StateError as exc:
+        raise SceneError(str(exc)) from exc
     now = _now()
     figure = {
         "id": new_id(),
@@ -265,8 +282,8 @@ def _append_figure(
         "mappings": dict(DEFAULT_MAPPINGS),
         "chart_settings": dict(DEFAULT_CHART_SETTINGS),
         "template_settings": {},
-        "start_date": None,
-        "end_date": None,
+        "start_date": start_date,
+        "end_date": end_date,
         "layout": {"x": x, "y": y, "w": width, "h": height},
         "created_at": now,
         "updated_at": now,

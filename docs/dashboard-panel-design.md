@@ -606,8 +606,8 @@ grid is discarded. The selected scene is stored in per-user UI state.
   `x_label` and `y_label` are applied to the axes. The rendered image has no
   client-side hover tooltip.
 - Color grouping draws one colored line per distinct `group` value: group values
-  `a`/`b`/`c` create three lines. The legend is included in the image when there
-  is more than one group; `color = none` draws a single ungrouped line.
+  `a`/`b`/`c` create three lines. The separate legend image below the figure is
+  temporarily disabled; `color = none` draws a single ungrouped line.
 - `204 No Content` shows "No data available." A failed chart shows an inline
   error and does not break the scene.
 - Charts for every figure in the selected scene are loaded on scene open. Lazy
@@ -670,8 +670,8 @@ Manual browser checklist:
 6. Click a ribbon; the figure highlights and the settings drawer keeps its
    current open/closed state.
 7. Set title, axis labels, and mappings; the chart uses the selected x/y fields,
-   applies the labels, and draws one line per color group with a legend when
-   multiple groups exist.
+   applies the labels, and draws one line per color group. The separate legend
+   image is currently omitted.
 8. Delete a figure; the scene updates and the selection clears.
 9. Log in with a second token; the same scenes are visible.
 10. No `POSTGRES_*` variables in the dashboard container.

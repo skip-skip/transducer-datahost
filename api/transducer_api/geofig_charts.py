@@ -23,6 +23,10 @@ MAX_WIDTH = 2400
 MIN_HEIGHT = 160
 MAX_HEIGHT = 1600
 
+# The dashboard shows one figure per image. Legends used to be appended as a
+# second image below that figure, so leave them out for now.
+INCLUDE_CHART_LEGEND = False
+
 # Generic chart settings shared by every template.
 ASPECT_RATIOS = {
     "auto": None,
@@ -555,7 +559,8 @@ def render_png(
         return _png_from_specs(
             specs,
             engine=engine,
-            legend=bool(group_columns_for_mapping(mapping)),
+            legend=INCLUDE_CHART_LEGEND
+            and bool(group_columns_for_mapping(mapping)),
         )
 
 
@@ -607,7 +612,9 @@ def render_timeseries_png(
             mapping=mapping,
             settings=settings,
         )
-        return _png_from_specs(specs, engine=engine, legend=grouped)
+        return _png_from_specs(
+            specs, engine=engine, legend=INCLUDE_CHART_LEGEND and grouped
+        )
 
 
 __all__ = [

@@ -6,7 +6,7 @@ from typing import Any
 import panel as pn
 import pytest
 
-from transducer_dashboard import chart_templates, scenes
+from transducer_dashboard import chart_templates, scenes, time_windows
 from transducer_dashboard.auth import Session
 from transducer_dashboard.grid import GRID_BACKGROUND
 from transducer_dashboard.read_client import ReadApiError
@@ -87,10 +87,16 @@ PNG = base64.b64decode(
 
 
 class FakeReadClient:
-    def __init__(self, catalog: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        catalog: dict[str, Any] | None = None,
+        *,
+        catalog_error: bool = False,
+    ) -> None:
         self.chart_calls: list[dict[str, Any]] = []
         self.render_calls: list[dict[str, Any]] = []
         self.catalog = catalog
+        self.catalog_error = catalog_error
 
     def whoami(self, token: str) -> str:
         return "alice"
@@ -126,9 +132,9 @@ class FakeReadClient:
         return [dict(row) for row in POINTS]
 
     def chart_templates(self, token: str) -> dict[str, Any]:
-        if self.catalog is None:
+        if self.catalog_error:
             raise ReadApiError(503, "template catalog is unavailable")
-        return self.catalog
+        return self.catalog or chart_templates.fallback_catalog()
 
     def chart_png(
         self, token: str, *, params: dict[str, Any]
@@ -1152,7 +1158,12 @@ def api_catalog() -> dict[str, Any]:
     return catalog
 
 
-def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
+def test_the_settings_card_shows_the_selected_figure(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        time_windows,
+        "default_figure_dates",
+        lambda **_: ("2026-11-02", "2026-12-02"),
+    )
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
@@ -1165,9 +1176,9 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
     assert shell.settings_y_label is not None
     assert shell.settings_y_label.value == "Value"
     assert shell.settings_start_date is not None
-    assert shell.settings_start_date.value is None
+    assert shell.settings_start_date.value == date(2026, 11, 2)
     assert shell.settings_end_date is not None
-    assert shell.settings_end_date.value is None
+    assert shell.settings_end_date.value == date(2026, 12, 2)
     assert shell.settings_template is not None
     assert shell.settings_template.value == "timeseries"
     assert option_values(shell.settings_template) == ["timeseries"]
@@ -1243,6 +1254,38 @@ def test_template_fields_come_from_the_api_catalog(tmp_path) -> None:
         "value",
         "min_value",
     ]
+
+
+def test_settings_warns_when_the_catalog_is_unavailable(tmp_path) -> None:
+    client = FakeReadClient(catalog_error=True)
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+
+    text = "\n".join(
+        getattr(obj, "object", "") for obj in shell.settings_body.objects
+    )
+    assert "Chart template catalog unavailable" in text
+    assert "read API error 503: template catalog is unavailable" in text
+
+
+def test_a_new_figure_starts_with_the_past_month(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        time_windows,
+        "default_figure_dates",
+        lambda **_: ("2026-11-02", "2026-12-02"),
+    )
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    stored = scenes.find_figure(
+        scenes.find_scene(store.load(), shell.selected_scene_id), figure["id"]
+    )
+    assert stored is not None
+    assert stored["start_date"] == "2026-11-02"
+    assert stored["end_date"] == "2026-12-02"
 
 
 def test_generic_chart_request_uses_template_mapping(tmp_path) -> None:
@@ -1677,6 +1720,12 @@ def test_a_chart_requests_the_configured_window_and_point_cap(
     shell, _ = make_shell(tmp_path, default_window_days=days)
     shell.create_scene()
     shell.create_figure(0, 0)
+    # New figures default to the past month; clear the dates to exercise the
+    # fallback window used by figures created before the default existed.
+    assert shell.settings_start_date is not None
+    assert shell.settings_end_date is not None
+    shell.settings_start_date.value = None
+    shell.settings_end_date.value = None
 
     shell.load_charts(shell.selected_scene_id)  # type: ignore[arg-type]
 

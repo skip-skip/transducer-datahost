@@ -359,6 +359,37 @@ def test_add_figure_seeds_an_empty_date_range() -> None:
     assert figure["end_date"] is None
 
 
+def test_add_figure_accepts_a_default_date_range() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    figure = scenes.add_figure(
+        state,
+        scene["id"],
+        0,
+        0,
+        start_date="2026-11-02",
+        end_date="2026-12-02",
+    )
+
+    assert figure["start_date"] == "2026-11-02"
+    assert figure["end_date"] == "2026-12-02"
+    validate_state(state)
+
+
+def test_add_figure_rejects_a_partial_default_date_range() -> None:
+    state = default_state()
+    scene = make_scene(state)
+
+    with pytest.raises(scenes.SceneError, match="both start_date and end_date"):
+        scenes.add_figure(
+            state,
+            scene["id"],
+            0,
+            0,
+            start_date="2026-11-02",
+        )
+
+
 def test_update_figure_sets_and_clears_a_date_range() -> None:
     state = default_state()
     scene = make_scene(state)

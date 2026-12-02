@@ -152,6 +152,71 @@ def test_render_timeseries_png_produces_a_png_with_geofig() -> None:
     assert image.startswith(geofig_charts.PNG_SIGNATURE)
 
 
+class _GroupedSeries:
+    def nunique(self) -> int:
+        return 2
+
+
+class _GroupedFrame(dict):
+    def __init__(self) -> None:
+        super().__init__(series=_GroupedSeries())
+
+
+def test_render_png_omits_the_separate_legend(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_png(specs, *, engine, legend):
+        captured["legend"] = legend
+        return PNG
+
+    monkeypatch.setattr(
+        geofig_charts, "frame_from_mapping", lambda *args, **kwargs: object()
+    )
+    monkeypatch.setattr(
+        geofig_charts,
+        "_engine",
+        lambda: {"build_template_specs": lambda *args, **kwargs: []},
+    )
+    monkeypatch.setattr(geofig_charts, "_png_from_specs", fake_png)
+
+    image = geofig_charts.render_png(
+        [],
+        site_timezone=SITE_TZ,
+        template="timeseries",
+        mapping={"x": "ts", "y": "value", "color": "identification"},
+    )
+
+    assert image == PNG
+    assert captured["legend"] is False
+
+
+def test_render_timeseries_png_omits_the_separate_legend(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_png(specs, *, engine, legend):
+        captured["legend"] = legend
+        return PNG
+
+    monkeypatch.setattr(
+        geofig_charts, "frame_from_rows", lambda *args, **kwargs: _GroupedFrame()
+    )
+    monkeypatch.setattr(
+        geofig_charts,
+        "_engine",
+        lambda: {"build_template_specs": lambda *args, **kwargs: []},
+    )
+    monkeypatch.setattr(geofig_charts, "_png_from_specs", fake_png)
+
+    image = geofig_charts.render_timeseries_png(
+        [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}],
+        site_timezone=SITE_TZ,
+        color_column="identification",
+    )
+
+    assert image == PNG
+    assert captured["legend"] is False
+
+
 @pytest.mark.parametrize(
     ("x_column", "expected_time_format"),
     [("value", None), ("ts", "%Y-%m-%d"), ("ts_utc", "%Y-%m-%d")],
