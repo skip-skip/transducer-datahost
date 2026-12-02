@@ -59,7 +59,7 @@ leaking internals. The JSON endpoints are unchanged.
 
 Template-driven rendering is available through two additional endpoints:
 
-- `GET /charts/templates` returns `geofig-engine==0.8.0`'s data-free template
+- `GET /charts/templates` returns `geofig-engine==0.8.2`'s data-free template
   descriptions, each field's accepted types, and the whitelisted grouped-points
   columns. It returns `503` when template descriptions are unavailable.
 - `POST /charts/render.png` takes the same window, filters, `points`, `tz`, and
@@ -157,14 +157,14 @@ READ_API_TOKENS=local:token READ_PASSWORD=... POSTGRES_HOST=127.0.0.1 \
 
 Compose uses the same factory command on port 8080 behind Caddy. Geofig is an
 optional extra, not part of that default install. To exercise the chart endpoint,
-install it from TestPyPI (the published wheel is `geofig-engine==0.8.0`, SHA-256
-`48a3b34935d80c8ad41336d64a492caaf81f421f72d20c25decd66d209606939`):
+install it from TestPyPI (the published wheel is `geofig-engine==0.8.2`, SHA-256
+`a1a42a790a5095c40e49d41aa4b75e3de720ffe0d942108738bca0db4e5cd0ac`):
 
 ```bash
 python -m pip install --no-cache-dir \
   --index-url https://test.pypi.org/simple/ \
   --extra-index-url https://pypi.org/simple/ \
-  "geofig-engine[full]==0.8.0"
+  "geofig-engine[full]==0.8.2"
 ```
 
 Keep this as a separate install. Do not combine it with `-e ".[geofig]"` in one
@@ -174,7 +174,7 @@ test-only container image installs the API dependencies from PyPI first and
 then installs geofig with `--no-deps`.
 
 The chart endpoints need this extra (`/charts/templates` specifically requires
-0.8.0); all other endpoints work without it. The default `api/Dockerfile` is
+0.8.2); all other endpoints work without it. The default `api/Dockerfile` is
 unchanged. For a container test build, use
 `api/Dockerfile.geofig` through the repository overlay:
 
