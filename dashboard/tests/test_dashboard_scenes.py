@@ -592,6 +592,7 @@ def test_ui_defaults_and_updates() -> None:
     assert scenes.get_ui(state, "alice") == {
         "selected_scene_id": None,
         "selected_figure_id": None,
+        "selected_legend_id": None,
         "scenes_tray_collapsed": False,
     }
 
@@ -671,3 +672,181 @@ def test_scene_changes_persist_through_the_store(tmp_path) -> None:
     assert reloaded["scenes"][0]["name"] == "Scene 1"
     assert reloaded["scenes"][0]["figures"][0]["id"] == figure["id"]
     assert reloaded["ui"]["alice"]["selected_figure_id"] == figure["id"]
+
+
+def test_add_legend_links_the_first_figure_and_uses_the_painted_cell() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    figure = scenes.add_figure(state, scene["id"], 0, 0)
+
+    legend = scenes.add_legend(state, scene["id"], 0, 2)
+
+    assert legend["title"] == scenes.DEFAULT_LEGEND_TITLE
+    assert legend["figure_id"] == figure["id"]
+    assert legend["hidden_channels"] == []
+    assert legend["layout"] == {
+        "x": 0,
+        "y": 2,
+        "w": DEFAULT_FIGURE_WIDTH,
+        "h": DEFAULT_FIGURE_HEIGHT,
+    }
+    assert scene["legends"] == [legend]
+    validate_state(state)
+
+
+def test_add_legend_requires_a_figure_to_link() -> None:
+    state = default_state()
+    scene = make_scene(state)
+
+    with pytest.raises(scenes.SceneError, match="add a figure"):
+        scenes.add_legend(state, scene["id"], 0, 0)
+
+
+def test_add_legend_at_keeps_the_painted_span() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    figure = scenes.add_figure(state, scene["id"], 0, 0)
+
+    legend = scenes.add_legend_at(
+        state, scene["id"], 6, 0, 6, 2, figure_id=figure["id"], title="  Sites "
+    )
+
+    assert legend["layout"] == {"x": 6, "y": 0, "w": 6, "h": 2}
+    assert legend["title"] == "Sites"
+    validate_state(state)
+
+
+def test_add_legend_at_rejects_an_occupied_span() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    scenes.add_figure(state, scene["id"], 0, 0)
+
+    with pytest.raises(scenes.SceneError, match="already occupied"):
+        scenes.add_legend_at(state, scene["id"], 0, 0, 3, 2)
+
+
+def test_update_legend_changes_each_field() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    first = scenes.add_figure(state, scene["id"], 0, 0)
+    second = scenes.add_figure(state, scene["id"], 3, 0)
+    legend = scenes.add_legend(state, scene["id"], 0, 2)
+
+    updated = scenes.update_legend(
+        state,
+        scene["id"],
+        legend["id"],
+        title="  Sites  ",
+        figure_id=second["id"],
+        hidden_channels=["marker", "color", "marker"],
+    )
+
+    assert updated["title"] == "Sites"
+    assert updated["figure_id"] == second["id"]
+    assert updated["hidden_channels"] == ["marker", "color"]
+    assert updated["id"] != first["id"]
+    validate_state(state)
+
+
+def test_update_legend_rejects_bad_values() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    scenes.add_figure(state, scene["id"], 0, 0)
+    legend = scenes.add_legend(state, scene["id"], 0, 2)
+
+    with pytest.raises(scenes.SceneError, match="blank"):
+        scenes.update_legend(state, scene["id"], legend["id"], title="  ")
+    with pytest.raises(scenes.SceneError, match="not in the scene"):
+        scenes.update_legend(
+            state, scene["id"], legend["id"], figure_id="missing"
+        )
+    with pytest.raises(scenes.SceneError, match="hidden channels"):
+        scenes.update_legend(
+            state, scene["id"], legend["id"], hidden_channels=["size"]
+        )
+
+
+def test_delete_legend_clears_the_selection() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    scenes.add_figure(state, scene["id"], 0, 0)
+    legend = scenes.add_legend(state, scene["id"], 0, 2)
+    scenes.set_ui(
+        state,
+        "alice",
+        selected_scene_id=scene["id"],
+        selected_legend_id=legend["id"],
+    )
+
+    scenes.delete_legend(state, scene["id"], legend["id"])
+
+    assert scene["legends"] == []
+    assert scenes.get_ui(state, "alice")["selected_legend_id"] is None
+    validate_state(state)
+
+
+def test_deleting_a_figure_also_deletes_its_legends() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    first = scenes.add_figure(state, scene["id"], 0, 0)
+    second = scenes.add_figure(state, scene["id"], 3, 0)
+    first_legend = scenes.add_legend(state, scene["id"], 0, 2)
+    second_legend = scenes.add_legend(
+        state, scene["id"], 3, 2, figure_id=second["id"]
+    )
+    scenes.set_ui(
+        state,
+        "alice",
+        selected_scene_id=scene["id"],
+        selected_legend_id=first_legend["id"],
+    )
+
+    scenes.delete_figure(state, scene["id"], first["id"])
+
+    assert [legend["id"] for legend in scene["legends"]] == [
+        second_legend["id"]
+    ]
+    assert scenes.get_ui(state, "alice")["selected_legend_id"] is None
+    validate_state(state)
+
+
+def test_update_layout_moves_figures_and_legends_together() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    figure = scenes.add_figure(state, scene["id"], 0, 0)
+    legend = scenes.add_legend(state, scene["id"], 3, 0)
+
+    scenes.update_layout(
+        state,
+        scene["id"],
+        {
+            figure["id"]: {"x": 6, "y": 0, "w": 3, "h": 2},
+            legend["id"]: {"x": 9, "y": 0, "w": 3, "h": 2},
+        },
+    )
+
+    assert figure["layout"] == {"x": 6, "y": 0, "w": 3, "h": 2}
+    assert legend["layout"] == {"x": 9, "y": 0, "w": 3, "h": 2}
+    validate_state(state)
+
+
+def test_set_ui_selecting_a_legend_clears_the_figure() -> None:
+    state = default_state()
+    scene = make_scene(state)
+    figure = scenes.add_figure(state, scene["id"], 0, 0)
+    legend = scenes.add_legend(state, scene["id"], 0, 2)
+    scenes.set_ui(
+        state,
+        "alice",
+        selected_scene_id=scene["id"],
+        selected_figure_id=figure["id"],
+    )
+
+    ui = scenes.set_ui(state, "alice", selected_legend_id=legend["id"])
+
+    assert ui["selected_legend_id"] == legend["id"]
+    assert ui["selected_figure_id"] is None
+
+    with pytest.raises(scenes.SceneError, match="not in the selected scene"):
+        scenes.set_ui(state, "alice", selected_legend_id="missing")
+    validate_state(state)

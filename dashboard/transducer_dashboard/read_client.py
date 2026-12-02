@@ -225,6 +225,46 @@ class ReadClient:
         )
         return self._png_bytes(response)
 
+    def render_legend_png(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> bytes | None:
+        """Fetch a linked figure's legend image, or ``None`` when it is empty."""
+
+        response = self._post(
+            token,
+            "/charts/legend.png",
+            params=params,
+            payload=payload,
+        )
+        return self._png_bytes(response)
+
+    def legend_entries(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Fetch a linked figure's legend groups and supported channels."""
+
+        response = self._post(
+            token,
+            "/charts/legend",
+            params=params,
+            payload=payload,
+        )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise ReadApiError(502, "read API returned invalid JSON") from exc
+        if not isinstance(data, dict):
+            raise ReadApiError(502, "read API returned an invalid legend")
+        return data
+
     def result_points(
         self,
         token: str,

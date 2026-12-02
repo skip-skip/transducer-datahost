@@ -276,10 +276,21 @@ Figure settings drawer (four sections, in this order):
   date range. If another session changed the same settings after the draft
   started, a modal offers **Overwrite** or **Revert to server state**;
   closing it keeps the draft.
-- `Delete figure` takes two clicks (delete, then confirm).
+- `Delete figure` takes two clicks (delete, then confirm). Deleting a figure also
+  deletes every legend pane linked to it.
 - Its collapse state is per browser session and resets on reload. Selecting or
   creating a figure updates the drawer contents without changing its open state;
   only the drawer tab toggles it.
+
+Legend settings drawer (shown when a legend pane is selected):
+
+- **Legend settings**: `Title`, a `Linked figure` selector, and one checkbox per
+  legend channel the linked figure actually produces (`Color`, `Marker`, and
+  `Style` when present). Checking a channel shows its legend subgroup; clearing
+  it hides only that subgroup. Switching the linked figure re-reads its
+  supported channels.
+- Every change (title, linked figure, or channel) saves immediately; legend panes
+  have no draft or Publish step. `Delete legend` takes two clicks.
 
 Scene canvas (right of the drawers):
 
@@ -289,27 +300,34 @@ Scene canvas (right of the drawers):
   and creating figures never changes its size or card density.
 - The canvas is light gray with 1 px grid lines on the cell boundaries, so
   empty cells read as a working grid behind the white figure cards.
-- A **Lock** / **Unlock** button fixed to the bottom-right overlays the canvas.
-  The lock is session-local: it is not saved and resets to unlocked on reload.
-  The button stays visible but is disabled while no scene is selected.
-- While unlocked, the canvas is editable: figures move and resize, and painting
-  an empty rectangle creates a figure. Hovering an empty cell shows a one-cell
-  preview; click to create a single-cell figure, or drag to grow the highlight
-  toward the cursor. The span stops at the first occupied cell. Releasing
-  creates a figure with exactly that span and selects it. A drag that starts on
-  a figure moves or selects it instead.
+- A three-option tool SpeedDial fixed to the bottom-right overlays the canvas:
+  **Lock**, **Figure**, and **Legend**. The active tool is session-local: it is
+  not saved and starts on **Figure** after a reload. The dial stays visible but
+  is disabled while no scene is selected.
+- **Figure** is the editing tool: figures move and resize, and painting an empty
+  rectangle creates a figure. Hovering an empty cell shows a one-cell preview;
+  click to create a single-cell figure, or drag to grow the highlight toward the
+  cursor. The span stops at the first occupied cell. Releasing creates a figure
+  with exactly that span and selects it. A drag that starts on a figure moves or
+  selects it instead.
+- **Legend** uses the same painting gestures to create a legend pane. A new pane
+  links to the first figure in the scene; its settings drawer can link it to
+  another figure and choose which of that figure's legend channels appear.
+  Legend panes reuse the same geofig legend generation as the chart, so clearing
+  a channel removes only those legend entries while the linked figure keeps
+  every series.
 - After release, the painted cells immediately show a card-shaped “Creating
-  figure…” placeholder while the backend persists the figure. It is replaced by
-  the real card as soon as the figure arrives, without rebuilding the rest of
-  the shell.
-- **Lock** disables moving, resizing, painting, and figure selection.
-- Each figure has a title ribbon and a chart. Click the ribbon to select and
-  highlight the figure; drag the ribbon to move it; drag the lower-right corner
-  to resize. Resizing snaps to whole cells as you drag, so the chart reflows to
-  the cell grid rather than to the exact pointer position. Layouts persist
-  immediately and survive reloads and restarts. Figures stay inside the fixed
-  canvas; when it fills up, creating another figure reports that the scene has
-  no room instead of growing the grid.
+  figure…” or “Creating legend…” placeholder while the backend persists the
+  item. It is replaced by the real card as soon as the item arrives, without
+  rebuilding the rest of the shell.
+- **Lock** disables moving, resizing, painting, selection, and both draw tools.
+- Each figure and legend pane has a title ribbon and a rendered image. Click the
+  ribbon to select and highlight it; drag the ribbon to move it; drag the
+  lower-right corner to resize. Resizing snaps to whole cells as you drag, so
+  the image reflows to the cell grid rather than to the exact pointer position.
+  Layouts persist immediately and survive reloads and restarts. Items stay
+  inside the fixed canvas; when it fills up, creating another item reports that
+  the scene has no room instead of growing the grid.
 
 Charts:
 
@@ -335,9 +353,17 @@ Charts:
   `YYYY-MM-DDT23:59:59.999999`; the fallback window uses `SITE_TIMEZONE`.
   Identical render requests are cached in the API for 60 seconds.
 - A color grouping draws one colored line per distinct group value (values
-  `a`/`b`/`c` produce three lines). The separate legend image below the figure is
-  temporarily disabled; the mapped x and y labels are still applied to the axes.
-  As a rendered image, the chart has no client-side hover tooltips.
+  `a`/`b`/`c` produce three lines). The figure image itself carries no separate
+  legend; add a **Legend** pane to show the linked figure's legend groups. The
+  mapped x and y labels are applied to the figure's axes. As a rendered image,
+  the chart has no client-side hover tooltips.
+- A legend pane renders through `ReadClient.render_legend_png(...)`, which calls
+  `POST /charts/legend.png` with the linked figure's window, template, mapping,
+  settings, hidden channels, and font size. `ReadClient.legend_entries(...)`
+  calls `POST /charts/legend` to learn which channels that figure actually
+  produces, so the drawer only offers relevant checkboxes. Both endpoints reuse
+  `LegendAccumulator` and `MatplotlibRenderer.render_legend`; a pane with every
+  channel hidden, or with no data, renders a legend-shaped empty state.
 - `204 No Content` says no data is available; the dashboard draws a chart-shaped
   empty figure with the title, labels, and requested range. A read API failure
   shows an inline error without breaking the rest of the scene.
@@ -354,6 +380,8 @@ All additions are read-only and require no schema change:
 | `GET /points?start=&end=&points=&tz=&group_by=&y=value&aggregation=mean\|min\|max\|count\|sum` | Buckets readings across all series; optional `group_by` (`location`, `series`, `serial`, `identification`, `unit`, `data_kind`, `channel`) adds a `group` field; `y` selects the data column and `aggregation` selects the per-bucket reducer; optional filters restrict rows |
 | `GET /charts/templates` | Data-free geofig template/column catalog for chart settings |
 | `POST /charts/render.png?...` | Validates a template mapping and renders the same `/points` buckets as a generic PNG |
+| `POST /charts/legend.png?...` | Renders only the legend groups of the same template mapping, honoring hidden channels and a font size |
+| `POST /charts/legend?...` | Returns the legend groups plus the channels a linked figure actually produces |
 | `GET /charts/timeseries.png?...` | Legacy fixed-template PNG for older clients; returns `204` for an empty window |
 | `GET /series/{id}/points?start=&end=&points=&tz=&location_id=` | Same bucketing for one series; kept for compatibility |
 
@@ -484,16 +512,19 @@ Automated coverage in `dashboard/tests` for the current design:
 
 - State v4 validation, round-trip, backup, v3 (and earlier) archive, concurrent
   mutations.
-- Scene and figure operations, layout bounds, minimum size, selection cleanup.
+- Scene and figure operations, layout bounds, minimum size, selection cleanup,
+  legend CRUD, linked-figure cascade deletion, and mixed item layouts.
 - FastAPI auth, health, security headers, the per-route CSP, Panel mount,
   self-hosted resources, and the absence of external CDN URLs.
-- Panel shell, grid, layout lock, canvas painting, settings-drawer callbacks,
-  image-pane chart rendering, and site-time-zone windowing.
+- Panel shell, grid tool SpeedDial, canvas painting for figures and legends,
+  settings-drawer callbacks, image-pane chart rendering, legend rendering and
+  channel toggles, and site-time-zone windowing.
 - Template-catalog parsing, dynamic mapping widgets, generic/legacy chart request
-  selection, and `ReadClient` `204`/invalid-PNG handling.
+  selection, legend channel discovery, and `ReadClient` `204`/invalid-PNG
+  handling.
 - Dev fixtures, the demo seed, and the prod-like login path.
 
-Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 502
+Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 600
 tests with 5 skips using `geofig-engine==0.8.2`. `ruff check api dashboard ingest`,
 `mypy dashboard/transducer_dashboard`, `mypy transducer_api` (from `api/`), and
 `pip check` are clean. Browser verification remains in the checklist below.
@@ -502,45 +533,50 @@ Manual browser checklist:
 
 1. Log in with a valid read token; an invalid token is rejected.
 2. Create and delete scenes; a container restart preserves the remaining scenes.
-3. While unlocked, drag a ribbon to move a figure and drag its corner to resize;
-   the layout survives a reload and a restart.
+3. With the Figure tool active, drag a ribbon to move a figure and drag its
+   corner to resize; the layout survives a reload and a restart.
 4. A plain click on an empty cell creates a 1 x 1 figure. Hover to see the
    one-cell preview, then drag to paint a larger footprint and release; the
    painted cells instantly show a “Creating figure…” card that is replaced by
    the real figure with that exact span, selected. Painting stops at an existing
-   figure, and a drag that starts on a figure moves or selects it. The grid
-   keeps the same size, row count, and card density before and after the figure
+   item, and a drag that starts on a figure moves or selects it. The grid keeps
+   the same size, row count, and card density before and after the figure
    appears. Resizing the window does not change card sizes; a narrow window
    scrolls the canvas horizontally while the rail stays in place.
-5. Click Lock; figures no longer move, resize, or respond to selection, and
-   painting is unavailable. Click Unlock to edit again. Reload; the canvas
-   starts unlocked.
-6. Collapse each drawer independently. The scenes drawer stays collapsed after a
+5. Choose Legend and paint an empty span; a “Creating legend…” placeholder is
+   replaced by a legend card linked to the first figure. Change the linked figure,
+   clear a channel, and edit the title; each change saves immediately and the
+   card re-renders with only the chosen subgroups. Deleting the linked figure
+   removes the legend pane.
+6. Choose Lock; figures and legend panes no longer move, resize, or respond to
+   selection, and neither painting tool is available. Choose Figure to edit
+   again. Reload; the tool resets to Figure.
+7. Collapse each drawer independently. The scenes drawer stays collapsed after a
    reload; the settings drawer resets to open.
-7. Click a ribbon; the figure highlights and the settings drawer keeps its
+8. Click a ribbon; the figure highlights and the settings drawer keeps its
    current open/closed state.
-8. Set title, chart title, grid/aspect/scale, axis labels, template settings, and
+9. Set title, chart title, grid/aspect/scale, axis labels, template settings, and
    mappings without publishing; the figure card gets a yellow border (orange
    while selected), the chart previews the draft with the selected template's
    mapping fields and aggregation method, and the button reads `Publish`.
    Reload; the draft is gone and the card is unmarked.
-9. Publish; the button changes to `Published`, the border clears, the chart
-   refreshes for the global window, and the change survives a reload. With a
-   color mapping, confirm one line per group; the separate legend is currently
-   omitted.
-10. In a second session, edit the same setting and publish, then publish the first
+10. Publish; the button changes to `Published`, the border clears, the chart
+    refreshes for the global window, and the change survives a reload. With a
+    color mapping, confirm one line per group and add a linked Legend pane to
+    confirm the matching groups.
+11. In a second session, edit the same setting and publish, then publish the first
     session's draft; the conflict modal appears. Overwrite keeps the first
     session's value; Revert restores the second session's value.
-11. Delete a figure; the scene updates, the selection clears, and any draft for
+12. Delete a figure; the scene updates, the selection clears, and any draft for
     it is dropped.
-12. Log in with a second token; the same scenes are visible.
-13. Confirm no `POSTGRES_*` variables in the dashboard container.
-14. Confirm no external network requests in the browser network log. The
+13. Log in with a second token; the same scenes are visible.
+14. Confirm no `POSTGRES_*` variables in the dashboard container.
+15. Confirm no external network requests in the browser network log. The
     `cdn.jsdelivr.net/*.map` messages that appear with devtools open are blocked
     source-map fetches from local bundle comments, not code loads.
-15. Confirm the console has no `EvalError` and no blocked `blob:` script, and that
+16. Confirm the console has no `EvalError` and no blocked `blob:` script, and that
     `/login` still returns the strict CSP without `'unsafe-eval'`.
-16. Test backup and restore of the volume.
+17. Test backup and restore of the volume.
 
 ## 9. Boundaries
 

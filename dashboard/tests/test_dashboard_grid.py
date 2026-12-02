@@ -232,19 +232,39 @@ def test_the_render_script_ignores_gestures_while_a_figure_is_pending() -> None:
 
 def test_figure_span_reports_the_painted_span_and_resets() -> None:
     grid = SceneGrid(ncols=GRID_COLUMNS, nrows=6)
-    calls: list[tuple[int, int, int, int]] = []
-    grid.set_figure_span_handler(lambda x, y, w, h: calls.append((x, y, w, h)))
+    calls: list[tuple[str, int, int, int, int]] = []
+    grid.set_span_handler(
+        lambda kind, x, y, w, h: calls.append((kind, x, y, w, h))
+    )
 
-    grid.figure_span = json.dumps({"x": 2, "y": 1, "w": 5, "h": 4, "n": 1})
+    grid.figure_span = json.dumps(
+        {"kind": "figure", "x": 2, "y": 1, "w": 5, "h": 4, "n": 1}
+    )
 
-    assert calls == [(2, 1, 5, 4)]
+    assert calls == [("figure", 2, 1, 5, 4)]
     assert grid.figure_span == ""
+
+
+def test_legend_span_reports_the_legend_kind() -> None:
+    grid = SceneGrid(ncols=GRID_COLUMNS, nrows=6, tool="legend")
+    calls: list[tuple[str, int, int, int, int]] = []
+    grid.set_span_handler(
+        lambda kind, x, y, w, h: calls.append((kind, x, y, w, h))
+    )
+
+    grid.figure_span = json.dumps(
+        {"kind": "legend", "x": 0, "y": 2, "w": 3, "h": 4, "n": 1}
+    )
+
+    assert calls == [("legend", 0, 2, 3, 4)]
 
 
 def test_figure_span_ignores_invalid_payloads() -> None:
     grid = SceneGrid(ncols=GRID_COLUMNS, nrows=6)
-    calls: list[tuple[int, int, int, int]] = []
-    grid.set_figure_span_handler(lambda x, y, w, h: calls.append((x, y, w, h)))
+    calls: list[tuple[str, int, int, int, int]] = []
+    grid.set_span_handler(
+        lambda kind, x, y, w, h: calls.append((kind, x, y, w, h))
+    )
 
     grid.figure_span = "not-json"
 

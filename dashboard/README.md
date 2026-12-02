@@ -17,26 +17,30 @@ Production URL: `https://<INGEST_HOSTNAME>:8443/dashboard/`.
 Layout state is a single version 4 JSON file on the Compose volume `dashboard_state`,
 mounted at `/var/lib/transducer-dashboard/state.json`. It contains:
 
-- `scenes`: shared scenes visible to every read key. Each scene has a name and a
-  list of figures.
+- `scenes`: shared scenes visible to every read key. Each scene has a name, a
+  list of figures, and a list of legend panes.
 - Each figure stores `id`, `title`, `x_label`, `y_label`, `mappings` (`x`, `y`,
   `aggregation`, `color`), and a grid layout (`x`, `y`, `w`, `h`), with `created_at`
   and `updated_at`. There are no per-figure location, analyte, or range fields.
-- `ui[<token label>]`: the selected scene, selected figure, and scenes drawer
-  collapse state for each user. The settings drawer collapse state and
+- Each legend pane stores its own `id`, `title`, `figure_id`, `hidden_channels`,
+  and grid layout. A legend must link to a figure in the same scene; deleting
+  the figure deletes its legend panes. `hidden_channels` may name only `color`,
+  `marker`, and `style`.
+- `ui[<token label>]`: the selected scene, selected figure or legend, and scenes
+  drawer collapse state for each user. The settings drawer collapse state and
   unpublished figure drafts are per session and are not stored.
 
 Scenes are shared between all users; there are no personal scenes. The grid is
 12 columns wide with 110 px rows, and a figure can be as small as one cell.
 
-In the browser, the bottom-right **Lock** button freezes the layout; **Unlock**
-restores editing. While unlocked, figures move and resize, and painting an empty
-rectangle creates a figure. Click a figure's title ribbon to select it, and drag
-the ribbon or its lower-right corner. Locking also disables selection. The lock
-is per session and resets to unlocked on reload. Layout changes are saved
-immediately to the shared state. The settings drawer opens only from its
-tab; selecting or creating a figure updates its contents without changing
-whether it is open.
+In the browser, the bottom-right SpeedDial offers **Lock**, **Figure**, and
+**Legend**. Figure and Legend are the editing tools: items move and resize, and
+painting an empty rectangle creates a figure or a legend pane. Lock freezes the
+layout and disables selection and both draw tools. Click a card's title ribbon to
+select it, and drag the ribbon or its lower-right corner. The active tool is per
+session and resets to Figure on reload. Layout changes are saved immediately to
+the shared state. The settings drawer opens only from its tab; selecting or
+creating an item updates its contents without changing whether it is open.
 
 The header banner shows the brand on the left, the selected scene name and figure
 count in the center, and the signed-in user with Sign out on the right. The
@@ -75,22 +79,34 @@ publishing opens a modal that offers **Overwrite** or **Revert to server state**
 closing the modal keeps the draft. Changes to other settings are merged because the
 publish only writes the fields that were edited. Layout drags and resizes still save
 immediately and are not part of a draft. Deleting a figure takes two clicks (delete,
-then confirm).
+then confirm) and also deletes legend panes linked to it.
 
-Every figure in the selected scene loads a server-rendered PNG chart. Charts use
-`ReadClient.chart_png(...)`, which calls `GET /charts/timeseries.png` with the color
-mapping as `group_by` and forwards the mapped `x`, `y` (always `value`), `aggregation`
-(default `mean`), and axis labels. The read API reuses its `/points` bucketing, renders
-the fixed `geofig-engine` `timeseries` template, and returns `image/png`; the dashboard
-does not construct charts in the browser. Color grouping draws one colored line per
-distinct group value (values `a`/`b`/`c` produce three lines); the separate legend
-image below the figure is temporarily disabled. Charts start from a loading
-placeholder; `204` renders a
-chart-shaped "No data in range" figure, and a read-API failure shows an inline error
-without breaking the rest of the scene. A stored figure date range is sent as
-`YYYY-MM-DDT00:00:00` through `YYYY-MM-DDT23:59:59.999999`; the fallback global window
-uses `SITE_TIMEZONE`. Each request is capped at `DASHBOARD_MAX_POINTS`, and a figure
-range cannot exceed `DASHBOARD_MAX_RANGE_DAYS`.
+Selecting a legend pane shows a legend settings drawer instead: Title, a Linked
+figure selector, and one checkbox per channel the linked figure actually produces
+(Color, Marker, Style). Clearing a channel hides only that legend subgroup; the
+linked figure keeps every series. Every legend change saves immediately, with no
+draft or Publish step. Deleting a legend takes two clicks.
+
+Every figure in the selected scene loads a server-rendered PNG chart. With catalog
+metadata, charts use `ReadClient.render_chart_png(...)` and
+`POST /charts/render.png` with the template, mapping, settings, template settings,
+and window; the legacy `ReadClient.chart_png(...)` path calls
+`GET /charts/timeseries.png` with the color mapping as `group_by` and forwards the
+mapped `x`, `y` (always `value`), `aggregation` (default `mean`), and axis labels.
+The read API reuses its `/points` bucketing, renders the selected `geofig-engine`
+template, and returns `image/png`; the dashboard does not construct charts in the
+browser. Color grouping draws one colored line per distinct group value (values
+`a`/`b`/`c` produce three lines). The figure image carries no separate legend; add
+a Legend pane to show the linked figure's legend groups. A legend pane calls
+`ReadClient.render_legend_png(...)` (`POST /charts/legend.png`) using the same
+template specs and `LegendAccumulator`, and `ReadClient.legend_entries(...)`
+(`POST /charts/legend`) to discover the available channels. Charts and legends
+start from a loading placeholder; `204` renders a matching "No data in range"
+card, and a read-API failure shows an inline error without breaking the rest of
+the scene. A stored figure date range is sent as `YYYY-MM-DDT00:00:00` through
+`YYYY-MM-DDT23:59:59.999999`; the fallback global window uses `SITE_TIMEZONE`.
+Each request is capped at `DASHBOARD_MAX_POINTS`, and a figure range cannot exceed
+`DASHBOARD_MAX_RANGE_DAYS`.
 
 Writes take a process-wide lock plus a file lock, fsync a temporary file, copy
 the previous version to `state.json.bak`, and atomically replace `state.json`.

@@ -23,6 +23,7 @@ from .state import (
     DEFAULT_Y_LABEL,
     GRID_COLUMNS,
     GRID_ROWS,
+    LEGEND_CHANNELS,
     MIN_FIGURE_HEIGHT,
     MIN_FIGURE_WIDTH,
     UI_KEYS,
@@ -38,6 +39,7 @@ from .state import (
 )
 
 DEFAULT_FIGURE_TITLE = "Untitled figure"
+DEFAULT_LEGEND_TITLE = "Legend"
 # Distinguishes "not supplied" from an explicit null when clearing a date.
 _UNSET = object()
 DEFAULT_SCENE_PREFIX = "Scene"
@@ -52,6 +54,10 @@ class SceneNotFound(SceneError):
 
 
 class FigureNotFound(SceneError):
+    pass
+
+
+class LegendNotFound(SceneError):
     pass
 
 
@@ -103,6 +109,23 @@ def get_figure(
     return figure
 
 
+def find_legend(scene: dict[str, Any], legend_id: str) -> dict[str, Any] | None:
+    for legend in scene.get("legends", []):
+        if legend.get("id") == legend_id:
+            return legend
+    return None
+
+
+def get_legend(
+    state: dict[str, Any], scene_id: str, legend_id: str
+) -> dict[str, Any]:
+    scene = get_scene(state, scene_id)
+    legend = find_legend(scene, legend_id)
+    if legend is None:
+        raise LegendNotFound("legend not found")
+    return legend
+
+
 def next_scene_name(state: dict[str, Any]) -> str:
     names = {scene.get("name") for scene in state.get("scenes", [])}
     index = 1
@@ -124,6 +147,7 @@ def create_scene(state: dict[str, Any], name: str | None = None) -> dict[str, An
         "id": new_id(),
         "name": cleaned,
         "figures": [],
+        "legends": [],
         "created_at": now,
         "updated_at": now,
     }
@@ -143,12 +167,18 @@ def delete_scene(state: dict[str, Any], scene_id: str) -> None:
     removed_figures = {
         figure.get("id") for figure in removed.get("figures", [])
     }
+    removed_legends = {
+        legend.get("id") for legend in removed.get("legends", [])
+    }
     for ui in state.setdefault("ui", {}).values():
         if ui.get("selected_scene_id") == scene_id:
             ui["selected_scene_id"] = None
             ui["selected_figure_id"] = None
+            ui["selected_legend_id"] = None
         elif ui.get("selected_figure_id") in removed_figures:
             ui["selected_figure_id"] = None
+        elif ui.get("selected_legend_id") in removed_legends:
+            ui["selected_legend_id"] = None
 
 
 def _overlaps(first: dict[str, Any], second: dict[str, Any]) -> bool:
@@ -161,10 +191,16 @@ def _overlaps(first: dict[str, Any], second: dict[str, Any]) -> bool:
 
 
 def _cell_is_free(
-    figures: list[dict[str, Any]], x: int, y: int, width: int, height: int
+    items: list[dict[str, Any]], x: int, y: int, width: int, height: int
 ) -> bool:
     candidate = {"x": x, "y": y, "w": width, "h": height}
-    return not any(_overlaps(candidate, figure["layout"]) for figure in figures)
+    return not any(_overlaps(candidate, item["layout"]) for item in items)
+
+
+def _scene_items(scene: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every positioned item in a scene: figures first, then legend panes."""
+
+    return [*scene.get("figures", []), *scene.get("legends", [])]
 
 
 def find_free_slot(
@@ -183,6 +219,21 @@ def find_free_slot(
             if _cell_is_free(figures, x, y, width, height):
                 return x, y
     return None
+
+
+def _validate_span(x: int, y: int, width: int, height: int) -> None:
+    if isinstance(x, bool) or not isinstance(x, int) or x < 0:
+        raise SceneError("x must be a non-negative integer")
+    if isinstance(y, bool) or not isinstance(y, int) or y < 0:
+        raise SceneError("y must be a non-negative integer")
+    if isinstance(width, bool) or not isinstance(width, int) or width < MIN_FIGURE_WIDTH:
+        raise SceneError(f"w must be at least {MIN_FIGURE_WIDTH}")
+    if isinstance(height, bool) or not isinstance(height, int) or height < MIN_FIGURE_HEIGHT:
+        raise SceneError(f"h must be at least {MIN_FIGURE_HEIGHT}")
+    if x + width > GRID_COLUMNS:
+        raise SceneError(f"x + w must not exceed {GRID_COLUMNS}")
+    if y + height > GRID_ROWS:
+        raise SceneError(f"y + h must not exceed {GRID_ROWS}")
 
 
 def add_figure(
@@ -204,15 +255,15 @@ def add_figure(
     if x >= GRID_COLUMNS:
         raise SceneError(f"x must be less than {GRID_COLUMNS}")
 
-    figures = scene.setdefault("figures", [])
+    items = _scene_items(scene)
     width = DEFAULT_FIGURE_WIDTH
     height = DEFAULT_FIGURE_HEIGHT
     if (
         x + width > GRID_COLUMNS
         or y + height > GRID_ROWS
-        or not _cell_is_free(figures, x, y, width, height)
+        or not _cell_is_free(items, x, y, width, height)
     ):
-        slot = find_free_slot(figures, width, height)
+        slot = find_free_slot(items, width, height)
         if slot is None:
             raise SceneFull("the scene has no room for another figure")
         x, y = slot
@@ -236,21 +287,9 @@ def add_figure_at(
     """Add a figure with the exact layout the user painted."""
 
     scene = get_scene(state, scene_id)
-    if isinstance(x, bool) or not isinstance(x, int) or x < 0:
-        raise SceneError("x must be a non-negative integer")
-    if isinstance(y, bool) or not isinstance(y, int) or y < 0:
-        raise SceneError("y must be a non-negative integer")
-    if isinstance(width, bool) or not isinstance(width, int) or width < MIN_FIGURE_WIDTH:
-        raise SceneError(f"w must be at least {MIN_FIGURE_WIDTH}")
-    if isinstance(height, bool) or not isinstance(height, int) or height < MIN_FIGURE_HEIGHT:
-        raise SceneError(f"h must be at least {MIN_FIGURE_HEIGHT}")
-    if x + width > GRID_COLUMNS:
-        raise SceneError(f"x + w must not exceed {GRID_COLUMNS}")
-    if y + height > GRID_ROWS:
-        raise SceneError(f"y + h must not exceed {GRID_ROWS}")
+    _validate_span(x, y, width, height)
 
-    figures = scene.setdefault("figures", [])
-    if not _cell_is_free(figures, x, y, width, height):
+    if not _cell_is_free(_scene_items(scene), x, y, width, height):
         raise SceneError("the selected cells are already occupied")
     return _append_figure(
         scene, x, y, width, height, start_date=start_date, end_date=end_date
@@ -291,6 +330,164 @@ def _append_figure(
     scene.setdefault("figures", []).append(figure)
     scene["updated_at"] = now
     return figure
+
+
+def _default_legend_figure(scene: dict[str, Any]) -> str:
+    figures = scene.get("figures", [])
+    if not figures:
+        raise SceneError("add a figure before adding a legend")
+    return figures[0]["id"]
+
+
+def add_legend(
+    state: dict[str, Any],
+    scene_id: str,
+    x: int,
+    y: int,
+    *,
+    figure_id: str | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Add a default-size legend pane linked to a figure in the scene."""
+
+    scene = get_scene(state, scene_id)
+    if isinstance(x, bool) or not isinstance(x, int) or x < 0:
+        raise SceneError("x must be a non-negative integer")
+    if isinstance(y, bool) or not isinstance(y, int) or y < 0:
+        raise SceneError("y must be a non-negative integer")
+    if x >= GRID_COLUMNS:
+        raise SceneError(f"x must be less than {GRID_COLUMNS}")
+
+    items = _scene_items(scene)
+    width = DEFAULT_FIGURE_WIDTH
+    height = DEFAULT_FIGURE_HEIGHT
+    if (
+        x + width > GRID_COLUMNS
+        or y + height > GRID_ROWS
+        or not _cell_is_free(items, x, y, width, height)
+    ):
+        slot = find_free_slot(items, width, height)
+        if slot is None:
+            raise SceneFull("the scene has no room for another legend")
+        x, y = slot
+
+    return _append_legend(
+        scene, x, y, width, height, figure_id=figure_id, title=title
+    )
+
+
+def add_legend_at(
+    state: dict[str, Any],
+    scene_id: str,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    *,
+    figure_id: str | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Add a legend pane with the exact layout the user painted."""
+
+    scene = get_scene(state, scene_id)
+    _validate_span(x, y, width, height)
+
+    if not _cell_is_free(_scene_items(scene), x, y, width, height):
+        raise SceneError("the selected cells are already occupied")
+    return _append_legend(
+        scene, x, y, width, height, figure_id=figure_id, title=title
+    )
+
+
+def _append_legend(
+    scene: dict[str, Any],
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    *,
+    figure_id: str | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    link = figure_id or _default_legend_figure(scene)
+    if find_figure(scene, link) is None:
+        raise SceneError("linked figure is not in the scene")
+    if title is None:
+        cleaned = DEFAULT_LEGEND_TITLE
+    else:
+        if not isinstance(title, str) or not title.strip():
+            raise SceneError("legend title must not be blank")
+        cleaned = title.strip()
+
+    now = _now()
+    legend = {
+        "id": new_id(),
+        "title": cleaned,
+        "figure_id": link,
+        "hidden_channels": [],
+        "layout": {"x": x, "y": y, "w": width, "h": height},
+        "created_at": now,
+        "updated_at": now,
+    }
+    scene.setdefault("legends", []).append(legend)
+    scene["updated_at"] = now
+    return legend
+
+
+def update_legend(
+    state: dict[str, Any],
+    scene_id: str,
+    legend_id: str,
+    *,
+    title: str | None = None,
+    figure_id: str | None = None,
+    hidden_channels: list[str] | None = None,
+) -> dict[str, Any]:
+    scene = get_scene(state, scene_id)
+    legend = get_legend(state, scene_id, legend_id)
+
+    if title is not None:
+        if not isinstance(title, str) or not title.strip():
+            raise SceneError("legend title must not be blank")
+        legend["title"] = title.strip()
+    if figure_id is not None:
+        if find_figure(scene, figure_id) is None:
+            raise SceneError("linked figure is not in the scene")
+        legend["figure_id"] = figure_id
+    if hidden_channels is not None:
+        if not isinstance(hidden_channels, list):
+            raise SceneError("hidden channels must be a list")
+        cleaned: list[str] = []
+        for channel in hidden_channels:
+            if channel not in LEGEND_CHANNELS:
+                allowed = ", ".join(LEGEND_CHANNELS)
+                raise SceneError(f"hidden channels must be among {allowed}")
+            if channel not in cleaned:
+                cleaned.append(channel)
+        legend["hidden_channels"] = cleaned
+
+    now = _now()
+    legend["updated_at"] = now
+    scene["updated_at"] = now
+    return legend
+
+
+def delete_legend(
+    state: dict[str, Any], scene_id: str, legend_id: str
+) -> None:
+    scene = get_scene(state, scene_id)
+    legends = scene.setdefault("legends", [])
+    for index, legend in enumerate(legends):
+        if legend.get("id") == legend_id:
+            del legends[index]
+            break
+    else:
+        raise LegendNotFound("legend not found")
+
+    scene["updated_at"] = _now()
+    for ui in state.setdefault("ui", {}).values():
+        if ui.get("selected_legend_id") == legend_id:
+            ui["selected_legend_id"] = None
 
 
 def update_figure(
@@ -377,10 +574,24 @@ def delete_figure(
     else:
         raise FigureNotFound("figure not found")
 
+    # A legend pane cannot outlive the figure it describes.
+    removed_legends = {
+        legend["id"]
+        for legend in scene.setdefault("legends", [])
+        if legend.get("figure_id") == figure_id
+    }
+    scene["legends"] = [
+        legend
+        for legend in scene["legends"]
+        if legend.get("figure_id") != figure_id
+    ]
+
     scene["updated_at"] = _now()
     for ui in state.setdefault("ui", {}).values():
         if ui.get("selected_figure_id") == figure_id:
             ui["selected_figure_id"] = None
+        if ui.get("selected_legend_id") in removed_legends:
+            ui["selected_legend_id"] = None
 
 
 def update_layout(
@@ -390,17 +601,16 @@ def update_layout(
     if not isinstance(layouts, dict):
         raise SceneError("layouts must be an object")
 
-    figures = scene.setdefault("figures", [])
-    by_id = {figure["id"]: figure for figure in figures}
+    by_id = {item["id"]: item for item in _scene_items(scene)}
     pending: dict[str, dict[str, int]] = {}
-    for figure_id, layout in layouts.items():
-        if figure_id not in by_id:
-            raise FigureNotFound(f"figure not found: {figure_id}")
+    for item_id, layout in layouts.items():
+        if item_id not in by_id:
+            raise FigureNotFound(f"figure or legend not found: {item_id}")
         try:
-            validate_layout(layout, f"layout[{figure_id!r}]")
+            validate_layout(layout, f"layout[{item_id!r}]")
         except StateError as exc:
             raise SceneError(str(exc)) from exc
-        pending[figure_id] = {
+        pending[item_id] = {
             "x": layout["x"],
             "y": layout["y"],
             "w": layout["w"],
@@ -408,22 +618,22 @@ def update_layout(
         }
 
     final: dict[str, dict[str, int]] = {
-        figure_id: dict(figure["layout"]) for figure_id, figure in by_id.items()
+        item_id: dict(item["layout"]) for item_id, item in by_id.items()
     }
     final.update(pending)
     items = list(final.items())
-    for index, (figure_id, layout) in enumerate(items):
+    for index, (item_id, layout) in enumerate(items):
         for other_id, other in items[index + 1 :]:
             if _overlaps(layout, other):
-                raise SceneError(f"figures {figure_id} and {other_id} overlap")
+                raise SceneError(f"items {item_id} and {other_id} overlap")
 
     if not pending:
         return
 
     now = _now()
-    for figure_id, layout in pending.items():
-        by_id[figure_id]["layout"] = layout
-        by_id[figure_id]["updated_at"] = now
+    for item_id, layout in pending.items():
+        by_id[item_id]["layout"] = layout
+        by_id[item_id]["updated_at"] = now
     scene["updated_at"] = now
 
 
@@ -446,6 +656,11 @@ def set_ui(state: dict[str, Any], label: str, **changes: Any) -> dict[str, Any]:
 
     ui = get_ui(state, label)
     ui.update(changes)
+    # A figure and a legend are alternative settings-drawer selections.
+    if changes.get("selected_figure_id") is not None:
+        ui["selected_legend_id"] = None
+    elif changes.get("selected_legend_id") is not None:
+        ui["selected_figure_id"] = None
     try:
         validate_ui(ui, f"ui[{label!r}]")
     except StateError as exc:
@@ -453,15 +668,20 @@ def set_ui(state: dict[str, Any], label: str, **changes: Any) -> dict[str, Any]:
 
     scene_id = ui["selected_scene_id"]
     figure_id = ui["selected_figure_id"]
+    legend_id = ui["selected_legend_id"]
     if scene_id is None:
         if figure_id is not None:
             raise SceneError("a figure cannot be selected without a scene")
+        if legend_id is not None:
+            raise SceneError("a legend cannot be selected without a scene")
     else:
         scene = find_scene(state, scene_id)
         if scene is None:
             raise SceneError("selected scene not found")
         if figure_id is not None and find_figure(scene, figure_id) is None:
             raise SceneError("selected figure is not in the selected scene")
+        if legend_id is not None and find_legend(scene, legend_id) is None:
+            raise SceneError("selected legend is not in the selected scene")
 
     state.setdefault("ui", {})[label] = ui
     return ui

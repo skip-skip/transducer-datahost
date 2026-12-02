@@ -317,10 +317,13 @@ Shell (custom pn.Row / pn.Column with self-hosted CSS)
 │           └── Delete figure
 └── Center scene canvas
     └── SceneGrid (Panel GridStack subclass)
-        └── FigureCard
+        ├── FigureCard
+        │   ├── FigureRibbon (Button; drag handle; click to select)
+        │   └── ChartPane (Image pane or placeholder)
+        └── LegendCard
             ├── FigureRibbon (Button; drag handle; click to select)
-            └── ChartPane (Bokeh figure or placeholder)
-└── Lock toggle (fixed bottom-right; Lock / Unlock)
+            └── LegendPane (Image pane or placeholder)
+└── Tool SpeedDial (fixed bottom-right; Lock / Figure / Legend)
 ```
 
 The header is a single `pn.pane.HTML` using a CSS grid (`1fr auto 1fr`) so the
@@ -373,10 +376,13 @@ nested Bokeh shadow roots, where shell stylesheets do not reach.
 
 `SceneGrid` subclasses `panel.layout.GridStack` and extends its render script to:
 
-- set the GridStack `handle` option to `.figure-ribbon`;
+- set the GridStack `handle` option to `.figure-ribbon` (shared by figure and
+  legend cards);
 - set `minW = 1` and `minH = 1`;
-- toggle moving and resizing from the layout lock;
-- paint a free rectangle while unlocked and report it to Python;
+- toggle moving and resizing from the active tool (editable for `figure` and
+  `legend`, frozen for `lock`);
+- paint a free rectangle while a draw tool is active and report it, with its
+  kind, to Python;
 - publish the measured cell width and height as CSS variables for the grid
   background.
 
@@ -451,57 +457,63 @@ the cell size GridStack actually snaps to rather than a fixed guess. The rule
 lives in `GRID_CSS` because the canvas is inside the grid component's shadow
 root, where the shell stylesheet cannot reach.
 
-### Layout lock
+### Tool dial
 
-The bottom-right corner holds a single **Lock** / **Unlock** button. The lock is
-session-local: it is not written to the state file and resets to unlocked on
-reload.
+The bottom-right corner holds a `pn.widgets.SpeedDial` with exactly three
+options: **Lock**, **Figure**, and **Legend**. The active tool is session-local:
+it is not written to the state file and resets to **Figure** on reload.
 
-While unlocked, the canvas is in its edit state: figures move and resize, and
-painting an empty rectangle creates a new figure. While locked, moving,
-resizing, painting, and figure selection are all disabled.
+`Figure` and `Legend` are the edit tools: items move and resize, and painting an
+empty rectangle creates a figure or a legend pane respectively. `Lock` disables
+moving, resizing, painting, selection, and both draw tools.
 
-`SceneGrid.locked` is a `param.Boolean`. Its script calls
-`gridstack.enableMove()` and `enableResize()` with the inverse of the lock and
+`SceneGrid.tool` is a `param.Selector` over `figure`, `legend`, and `lock`
+(`locked` remains a derived compatibility flag). Its script calls
+`gridstack.enableMove()` and `enableResize()` while a draw tool is active and
 toggles the `td-mode-edit` / `td-mode-lock` classes that set the cursor and
-suppress selection. The shell keeps the authoritative flag and passes it to each
-new grid after a refresh, so rebuilding the canvas does not drop the lock.
-`FigureCard.set_locked` disables the ribbon button, which prevents selecting a
-figure, and `DashboardShell.select_figure` also returns early while locked.
+suppress selection. The shell keeps the authoritative tool and passes it to each
+new grid after a refresh, so rebuilding the canvas does not drop it.
+`FigureCard.set_locked` and `LegendCard.set_locked` disable their ribbon buttons,
+which prevents selection, and `DashboardShell.select_figure` and
+`select_legend` also return early while locked.
 
-The button is a fixed `pn.Column` wrapper around one `pn.widgets.Button`. It is
-always rendered but disabled while no scene is selected. The toast sits to its
-left at `right: 7.5rem` so the two do not overlap.
+The dial is a fixed `pn.Column` wrapper around the `SpeedDial`. It is always
+rendered but disabled while no scene is selected. The toast sits to its left at
+`right: 7.5rem` so the two do not overlap. `set_locked` remains as a
+compatibility shim: `True` maps to `tool="lock"` and `False` to
+`tool="figure"`.
 
 ### Canvas painting
 
 1. `pointerdown` on empty canvas converts the pointer position to a cell with
    GridStack's `getCellFromPixel({left, top}, true)`. The handler returns early
-   while the layout is locked.
+   while the tool is `lock`.
 2. The anchor cell must be inside the grid and free. Otherwise the gesture is
-   ignored. The anchor is a single cell, so a plain click creates a 1 x 1
-   figure.
+   ignored. The anchor is a single cell, so a plain click creates a 1 x 1 item.
 3. A `.td-paint` overlay shows the footprint. It is absolutely positioned from
-   the measured cell width and height, sits behind the figure cards, and has
+   the measured cell width and height, sits behind the cards, and has
    `pointer-events: none`.
 4. While dragging, the rectangle grows toward the cursor one row or column at a
-   time. It stops at the first occupied cell, so a span never overlaps a figure
+   time. It stops at the first occupied cell, so a span never overlaps an item
    or leaves the grid. Growing left or up moves the origin with it.
-5. `pointerup` writes the span to the `figure_span` string parameter as JSON and
-   leaves a card-shaped `.td-pending-figure` placeholder in the painted cells.
-   The placeholder has a ribbon bar and a “Creating figure…” body with a subtle
-   pulse, so the empty grid is not exposed while the figure is persisted.
+5. `pointerup` writes the span and its `kind` (`figure` or `legend`) to the
+   `figure_span` string parameter as JSON and leaves a card-shaped
+   `.td-pending-figure` placeholder in the painted cells. The placeholder has a
+   ribbon bar and a “Creating figure…” or “Creating legend…” body with a subtle
+   pulse, so the empty grid is not exposed while the item is persisted.
 6. A Python watcher clears the parameter and calls
-   `DashboardShell.create_figure_span`, which runs `scenes.add_figure_at` inside
-   one `StateStore.mutate`. The new figure keeps the exact painted layout, is
-   selected, and is persisted immediately.
-7. `add_figure_at` validates the bounds, the one-cell minimum, and occupancy. A
-   painted span never falls back to a free slot; a conflicting write reports
-   instead of creating a figure.
+   `DashboardShell.create_span`, which dispatches to `create_figure_span` or
+   `create_legend_span`. Each runs `scenes.add_figure_at` or
+   `scenes.add_legend_at` inside one `StateStore.mutate`. The new item keeps the
+   exact painted layout, is selected, and is persisted immediately.
+7. The scene functions validate the bounds, the one-cell minimum, occupancy, and
+   (for a legend) that the scene has a figure to link. A painted span never
+   falls back to a free slot; a conflicting write reports instead of creating an
+   item.
 8. The placeholder clears when a real `.grid-stack-item[data-id]` is added to
    the grid, which is detected with a `MutationObserver`. A 15-second fallback
    timeout clears it if the backend never answers. Locking the canvas also
-   clears it. New paint gestures and hover previews are ignored while a figure
+   clears it. New paint gestures and hover previews are ignored while an item
    is pending.
 
 Hovering without pressing shows a one-cell preview.
@@ -509,14 +521,14 @@ Hovering without pressing shows a one-cell preview.
 ### Targeted refresh after create
 
 `DashboardShell._refresh_after_create` avoids a full-shell `refresh()` when a
-figure is created:
+figure or legend is created:
 
-- `_append_figure_card` places the card directly in the live `SceneGrid`,
-  records it in `_figure_cards` and `_grid_figure_ids`, and leaves every
-  existing card untouched.
+- `_append_figure_card` or `_append_legend_card` places the card directly in the
+  live `SceneGrid`, records it in the matching card map and shared grid-id map,
+  and leaves every existing card untouched.
 - The header is re-rendered for the new figure count, the selection and settings
-  drawer are updated, and only the new figure's chart is loaded.
-- The grid keeps the same row count and height, so creating a figure never
+  drawer are updated, and only the new item is rendered.
+- The grid keeps the same row count and height, so creating an item never
   changes the canvas geometry or the card density. Scene operations reject
   layouts that would extend past the fixed grid and fall back to the first free
   slot when a requested cell does not fit.
@@ -590,28 +602,39 @@ grid is discarded. The selected scene is stored in per-user UI state.
 
 ## 8. Chart specification
 
-- PNG bytes from `GET /charts/timeseries.png` wrapped in `pn.pane.Image` with
+- PNG bytes from the API wrapped in `pn.pane.Image` with
   `sizing_mode="stretch_both"`. No Bokeh figure is built in the dashboard.
-- Data comes from `ReadClient.chart_png(...)`, which calls the PNG endpoint with
-  the figure's `mappings.color` as `group_by` and forwards `mappings.x`,
-  `mappings.y` (`value`), `mappings.aggregation` (default `mean`), `x_label`/
-  `y_label`, the global window from `DASHBOARD_DEFAULT_WINDOW_DAYS`, the site time
-  zone, and `DASHBOARD_MAX_POINTS`. The points budget is shared across groups.
-- The endpoint reuses the `/points` whitelists and bucketing: `y=value` and
-  `aggregation` in `mean`, `min`, `max`, `count`, `sum`. It renders the fixed
-  `geofig-engine` `timeseries` template in the API process under a lock and
-  returns `image/png` with a 60-second private cache lifetime.
-- `mappings.x` chooses `ts` or `ts_utc`; `mappings.y` is `value` and
+- With catalog metadata, `ReadClient.render_chart_png(...)` calls
+  `POST /charts/render.png` with the figure's window, template, mapping,
+  generic settings, template settings, timezone, aggregation, and
+  `DASHBOARD_MAX_POINTS`. Without metadata, `ReadClient.chart_png(...)` keeps
+  the legacy `GET /charts/timeseries.png` path with `group_by` and forwards
+  `mappings.x`, `mappings.y` (`value`), `mappings.aggregation` (default `mean`),
+  `x_label`/`y_label`, the global window, and the site time zone. The points
+  budget is shared across groups.
+- Both endpoints reuse the `/points` whitelists and bucketing: `y=value` and
+  `aggregation` in `mean`, `min`, `max`, `count`, `sum`. They render the selected
+  `geofig-engine` template in the API process under a lock and return
+  `image/png` with a 60-second private cache lifetime.
+- `mappings.x` chooses the x column, `mappings.y` is `value`, and
   `mappings.aggregation` selects the reducer behind the plotted `value`.
   `x_label` and `y_label` are applied to the axes. The rendered image has no
   client-side hover tooltip.
 - Color grouping draws one colored line per distinct `group` value: group values
-  `a`/`b`/`c` create three lines. The separate legend image below the figure is
-  temporarily disabled; `color = none` draws a single ungrouped line.
+  `a`/`b`/`c` create three lines. The figure image carries no separate legend;
+  `color = none` draws a single ungrouped line.
 - `204 No Content` shows "No data available." A failed chart shows an inline
   error and does not break the scene.
-- Charts for every figure in the selected scene are loaded on scene open. Lazy
-  viewport loading is a follow-up.
+- A legend pane is a second card type. `ReadClient.render_legend_png(...)` calls
+  `POST /charts/legend.png` with the linked figure's request plus hidden channels
+  and a font size; `ReadClient.legend_entries(...)` calls `POST /charts/legend`
+  to discover which channels the figure actually produces. The API builds the
+  same template specs as the chart, feeds them to `LegendAccumulator` restricted
+  to the visible channels, and renders them with
+  `MatplotlibRenderer.render_legend`. The linked figure keeps every series.
+- Charts and legends for every item in the selected scene are loaded on scene
+  open and re-rendered after publishing a linked figure. Lazy viewport loading is
+  a follow-up.
 
 ## 9. Concurrency and persistence
 
@@ -645,38 +668,45 @@ Automated:
 
 - State v4 validation, round-trip, backup/restore, and the v3 (plus v1/v2)
   archive behavior.
-- Scene and figure domain operations, layout bounds, minimum size, and UI
-  selection cleanup.
+- Scene and figure domain operations, layout bounds, minimum size, legend CRUD,
+  linked-figure cascade deletion, mixed layouts, and UI selection cleanup.
 - FastAPI auth, health, security headers, Panel mount, and `root_path`.
 - Panel app construction and callbacks with a fake session and read client.
-- Read-client `chart_png` parameter forwarding, `204`, and invalid-PNG handling.
-- API renderer normalization, grouping, PNG output, authentication, and cache tests.
-- Workspace image-pane, empty-data, and failed-chart tests.
+- Read-client `chart_png`/`render_legend_png` parameter forwarding, `204`, invalid
+  PNG, and legend channel discovery.
+- API renderer normalization, grouping, PNG output, hidden-channel handling,
+  legend models, authentication, and cache tests.
+- Workspace image-pane, empty-data, failed-chart, legend creation, channel
+  toggles, linked-figure switching, and legend delete tests.
 
 Manual browser checklist:
 
 1. Log in with a valid read token; an invalid token is rejected.
 2. Create and delete scenes; a restart preserves the remaining scenes.
-3. While unlocked, drag a ribbon to move a figure and drag its corner to resize;
-   the layout survives a reload and a container restart.
+3. With **Figure** active, drag a ribbon to move a figure and drag its corner to
+   resize; the layout survives a reload and a container restart.
 4. A plain click on an empty cell creates a 1 x 1 figure. Hover to see the
    one-cell preview, then drag to paint a larger footprint and release. The
-   figure appears with exactly that span. Painting stops at an existing figure,
-   and a drag that starts on a figure moves or selects it instead. The grid
-   keeps the same size and card density before and after the figure appears.
-5. Click **Lock**: figures no longer move, resize, or respond to selection, and
-   painting is unavailable. Click **Unlock** to edit again. Reload; the canvas
-   starts unlocked.
-6. Click a ribbon; the figure highlights and the settings drawer keeps its
-   current open/closed state.
-7. Set title, axis labels, and mappings; the chart uses the selected x/y fields,
-   applies the labels, and draws one line per color group. The separate legend
-   image is currently omitted.
-8. Delete a figure; the scene updates and the selection clears.
-9. Log in with a second token; the same scenes are visible.
-10. No `POSTGRES_*` variables in the dashboard container.
-11. No external CDN requests; the page works under the final CSP.
-12. `state.json` backup and restore work.
+   figure appears with exactly that span. Painting stops at an existing item,
+   and a drag that starts on a card moves or selects it instead. The grid keeps
+   the same size and card density before and after the figure appears.
+5. Choose **Legend** and paint an empty span; a legend card appears linked to the
+   first figure. Change the linked figure, clear a channel, and edit the title;
+   each change saves immediately and re-renders only the chosen subgroups.
+6. Choose **Lock**: items no longer move, resize, or respond to selection, and
+   neither painting tool is available. Choose **Figure** to edit again. Reload;
+   the tool resets to Figure.
+7. Click a ribbon; the item highlights and the settings drawer keeps its current
+   open/closed state.
+8. Set title, axis labels, and mappings; the figure uses the selected x/y fields,
+   applies the labels, and draws one line per color group. Add a legend pane to
+   confirm the matching groups.
+9. Delete a figure; the scene updates, the selection clears, and linked legend
+   panes are removed.
+10. Log in with a second token; the same scenes are visible.
+11. No `POSTGRES_*` variables in the dashboard container.
+12. No external CDN requests; the page works under the final CSP.
+13. `state.json` backup and restore work.
 
 The `node --check` step is removed because there is no dashboard JavaScript
 asset.
@@ -693,11 +723,12 @@ asset.
    tabs whose bodies open to the right and push the next drawer, scene
    create/delete.
 5. **Grid canvas:** `SceneGrid`, ribbon drag/click, selection, layout
-   persistence, the bottom-right lock toggle, and canvas painting.
+   persistence, the bottom-right tool SpeedDial, and canvas painting for figures
+   and legends.
 6. **Figure settings and charts:** title/axis labels/mappings/delete, the
-   session-local draft and publish/conflict flow, `GET /charts/timeseries.png`
-   with `ReadClient.chart_png(...)`, API-rendered colored lines with a legend
-   when multiple groups exist, loading and error states.
+   session-local draft and publish/conflict flow, template rendering with
+   `ReadClient.render_chart_png(...)` and the legacy `chart_png(...)` fallback,
+   linked legend panes with channel toggles, loading and error states.
 7. **Hardening:** cookie validation, CSP, in-process lock, restart/restore
    coverage.
 8. **Docs closeout:** rewrite `dashboard.md`, update `dashboard/README.md`, and
@@ -724,8 +755,9 @@ Acceptance criteria:
 - **Cookie visibility:** `pn.state.cookies` must expose the existing signed
   cookie inside the mounted app. If it does not, authentication needs a small
   redesign before proceeding.
-- **GridStack customization:** ribbon-only dragging, the layout lock, and canvas
-  painting need a `ReactiveHTML` subclass and JavaScript-to-Python bridges. This is the most custom UI work. Painting is pointer-based, so the
+- **GridStack customization:** ribbon-only dragging, the tool dial, and canvas
+  painting for figures and legends need a `ReactiveHTML` subclass and
+  JavaScript-to-Python bridges. This is the most custom UI work. Painting is pointer-based, so the
   manual browser checklist covers it; headless tests assert the script contents
   and the Python side of the bridge.
 - **CSP:** resolved. The GridStack `ReactiveHTML` layout and the ESM shim require

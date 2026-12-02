@@ -95,6 +95,8 @@ class FakeReadClient:
     ) -> None:
         self.chart_calls: list[dict[str, Any]] = []
         self.render_calls: list[dict[str, Any]] = []
+        self.legend_calls: list[dict[str, Any]] = []
+        self.legend_entries_calls: list[dict[str, Any]] = []
         self.catalog = catalog
         self.catalog_error = catalog_error
 
@@ -153,6 +155,30 @@ class FakeReadClient:
             {"params": dict(params), "payload": json.loads(json.dumps(payload))}
         )
         return PNG
+
+    def render_legend_png(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> bytes | None:
+        self.legend_calls.append(
+            {"params": dict(params), "payload": json.loads(json.dumps(payload))}
+        )
+        return PNG
+
+    def legend_entries(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        self.legend_entries_calls.append(
+            {"params": dict(params), "payload": json.loads(json.dumps(payload))}
+        )
+        return {"channels": ["color", "marker"], "groups": []}
 
 
 def make_shell(
@@ -325,47 +351,64 @@ def test_the_notice_is_a_fixed_toast(tmp_path) -> None:
     assert "animation: td-notice-dismiss 3s" in styles
 
 
-def test_the_lock_button_starts_unlocked(tmp_path) -> None:
+def test_the_tool_dial_starts_on_figure(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
 
+    assert shell.tool == "figure"
     assert shell.locked is False
-    assert shell.lock_button.label == "Lock"
-    assert shell.lock_button.button_type == "light"
-    assert shell.view.objects[-1] is shell.lock_control
-    styles = " ".join(str(sheet) for sheet in shell.lock_control.stylesheets)
+    assert shell.tool_button.label == "Figure"
+    assert shell.tool_button.icon == "chart-line"
+    assert shell.view.objects[-1] is shell.tool_dial
+    assert shell.tool_options.visible is False
+    styles = " ".join(str(sheet) for sheet in shell.tool_dial.stylesheets)
     assert "position: fixed" in styles
     assert "right: 1rem" in styles
     assert "bottom: 1rem" in styles
 
 
-def test_the_lock_button_is_disabled_until_a_scene_is_selected(tmp_path) -> None:
+def test_the_tool_dial_is_disabled_until_a_scene_is_selected(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
 
-    assert shell.lock_button.disabled is True
+    assert shell.tool_button.disabled is True
 
     shell.create_scene()
 
-    assert shell.lock_button.disabled is False
+    assert shell.tool_button.disabled is False
 
 
-def test_the_lock_button_toggles_the_layout_lock(tmp_path) -> None:
+def test_the_tool_dial_switches_between_figure_legend_and_lock(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
 
-    shell.lock_button.clicks += 1
+    shell.tool_button.clicks += 1
+    assert shell.tool_options.visible is True
 
-    assert shell.locked is True
-    assert shell.lock_button.label == "Unlock"
-    assert shell.lock_button.button_type == "warning"
+    shell.tool_buttons["legend"].clicks += 1
+
+    assert shell.tool == "legend"
+    assert shell.locked is False
+    assert shell.tool_button.label == "Legend"
+    assert shell.tool_options.visible is False
     assert shell.grid is not None
+    assert shell.grid.tool == "legend"
+    assert shell.grid.locked is False
+
+    shell.tool_buttons["lock"].clicks += 1
+
+    assert shell.tool == "lock"
+    assert shell.locked is True
+    assert shell.tool_button.label == "Lock"
+    assert shell.tool_button.button_type == "warning"
+    assert shell.grid is not None
+    assert shell.grid.tool == "lock"
     assert shell.grid.locked is True
 
-    shell.lock_button.clicks += 1
+    shell.tool_buttons["figure"].clicks += 1
 
+    assert shell.tool == "figure"
     assert shell.locked is False
-    assert shell.lock_button.label == "Lock"
-    assert shell.lock_button.button_type == "light"
     assert shell.grid is not None
+    assert shell.grid.tool == "figure"
     assert shell.grid.locked is False
 
 
@@ -2099,3 +2142,276 @@ def test_publishing_a_remotely_deleted_figure_reports_it(tmp_path) -> None:
     assert shell.notice.visible is True
     assert "deleted" in shell.notice.object.lower()
     assert shell.has_unpublished_changes(figure["id"]) is False
+
+
+def test_creating_a_legend_with_the_legend_tool_links_the_figure(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+
+    assert legend is not None
+    assert shell.grid is not None
+    assert shell.grid.tool == "legend"
+    assert legend["figure_id"] == figure["id"]
+    assert legend["layout"] == {"x": 0, "y": 2, "w": 3, "h": 2}
+    assert shell.selected_legend_id == legend["id"]
+    assert shell.selected_figure_id is None
+    assert legend["id"] in shell.legend_cards
+    card = shell.legend_cards[legend["id"]]
+    assert isinstance(card.chart, pn.pane.Image)
+    assert card.ribbon.label == "Legend"
+
+    stored = store.load()["scenes"][0]["legends"]
+    assert [item["id"] for item in stored] == [legend["id"]]
+    assert shell.client.legend_calls[-1]["payload"]["hidden_channels"] == []
+
+
+def test_creating_a_legend_without_a_figure_reports_it(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.set_tool("legend")
+
+    legend = shell.create_legend_span(0, 0, 3, 2)
+
+    assert legend is None
+    assert shell.notice.visible is True
+    assert "add a figure" in shell.notice.object
+    assert store.load()["scenes"][0]["legends"] == []
+
+
+def test_the_legend_drawer_offers_the_linked_figures_channels(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    assert "Legend settings" in shell.settings_card.header.object
+    assert set(shell.settings_legend_channels) == {"color", "marker"}
+    assert shell.settings_legend_channels["color"].value is True
+    assert shell.settings_legend_channels["marker"].value is True
+    assert shell.settings_legend_figure.value == legend["figure_id"]
+
+
+def test_the_legend_drawer_falls_back_when_channel_discovery_fails(
+    tmp_path, monkeypatch
+) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    def fail(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise ReadApiError(503, "legend inspection is unavailable")
+
+    shell._legend_channel_support.clear()
+    monkeypatch.setattr(shell.client, "legend_entries", fail)
+    shell.select_legend(legend["id"])
+
+    assert set(shell.settings_legend_channels) == {"color", "marker", "style"}
+
+
+def test_the_legend_drawer_falls_back_without_a_discovery_client(
+    tmp_path, monkeypatch
+) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    shell._legend_channel_support.clear()
+    monkeypatch.delattr(type(shell.client), "legend_entries", raising=False)
+    shell.select_legend(legend["id"])
+
+    assert set(shell.settings_legend_channels) == {"color", "marker", "style"}
+
+
+def test_legend_channel_toggles_hide_entries_and_rerender(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+    calls_before = len(shell.client.legend_calls)
+
+    shell.settings_legend_channels["marker"].value = False
+
+    stored = store.load()["scenes"][0]["legends"][0]
+    assert stored["hidden_channels"] == ["marker"]
+    assert len(shell.client.legend_calls) == calls_before + 1
+    assert shell.client.legend_calls[-1]["payload"]["hidden_channels"] == [
+        "marker"
+    ]
+    card = shell.legend_cards[legend["id"]]
+    assert isinstance(card.chart, pn.pane.Image)
+
+    shell.settings_legend_channels["marker"].value = True
+
+    assert store.load()["scenes"][0]["legends"][0]["hidden_channels"] == []
+
+
+def test_editing_a_legend_title_saves_immediately(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    shell.settings_legend_title.value = "  Sites  "
+
+    stored = store.load()["scenes"][0]["legends"][0]
+    assert stored["title"] == "Sites"
+    assert shell.legend_cards[legend["id"]].ribbon.label == "Sites"
+
+
+def test_linking_a_legend_to_another_figure_saves_and_rerenders(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    first = shell.create_figure(0, 0)
+    second = shell.create_figure(3, 0)
+    assert first is not None
+    assert second is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(6, 0, 3, 2)
+    assert legend is not None
+    assert legend["figure_id"] == first["id"]
+    calls_before = len(shell.client.legend_calls)
+
+    shell.settings_legend_figure.value = second["id"]
+
+    stored = store.load()["scenes"][0]["legends"][0]
+    assert stored["figure_id"] == second["id"]
+    assert len(shell.client.legend_calls) == calls_before + 1
+    assert shell.settings_legend_figure.value == second["id"]
+
+
+def test_deleting_a_legend_requires_confirmation(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    shell.settings_legend_delete.clicks += 1
+
+    assert shell.settings_legend_delete is None
+    assert shell.settings_legend_confirm_delete is not None
+    assert len(store.load()["scenes"][0]["legends"]) == 1
+
+    shell.settings_legend_confirm_delete.clicks += 1
+
+    assert store.load()["scenes"][0]["legends"] == []
+    assert shell.selected_legend_id is None
+    assert legend["id"] not in shell.legend_cards
+
+
+def test_deleting_a_linked_figure_removes_its_legend_panes(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell.select_figure(figure["id"])
+    shell.settings_delete.clicks += 1
+    shell.settings_confirm_delete.clicks += 1
+
+    scene = store.load()["scenes"][0]
+    assert scene["figures"] == []
+    assert scene["legends"] == []
+    assert shell.legend_cards == {}
+    assert shell.selected_legend_id is None
+
+
+def test_legend_layout_changes_are_persisted(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    figure_card = str(id(shell.figure_cards[figure["id"]]))
+    legend_card = str(id(shell.legend_cards[legend["id"]]))
+
+    shell.apply_grid_state(
+        [
+            {"id": figure_card, "x0": 0, "y0": 0, "x1": 3, "y1": 2},
+            {"id": legend_card, "x0": 6, "y0": 0, "x1": 9, "y1": 2},
+        ]
+    )
+
+    scene = store.load()["scenes"][0]
+    assert scene["figures"][0]["layout"] == {"x": 0, "y": 0, "w": 3, "h": 2}
+    assert scene["legends"][0]["layout"] == {"x": 6, "y": 0, "w": 3, "h": 2}
+
+
+def test_selecting_a_legend_switches_the_drawer_and_clears_the_figure(
+    tmp_path,
+) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+
+    shell.legend_cards[legend["id"]].ribbon.clicks += 1
+
+    assert shell.selected_legend_id == legend["id"]
+    assert shell.selected_figure_id is None
+    assert "Legend settings" in shell.settings_card.header.object
+
+
+def test_locking_disables_figure_and_legend_ribbons(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell.set_tool("lock")
+
+    assert shell.figure_cards[figure["id"]].ribbon.disabled is True
+    assert shell.legend_cards[legend["id"]].ribbon.disabled is True
+
+    shell.set_tool("figure")
+
+    assert shell.figure_cards[figure["id"]].ribbon.disabled is False
+    assert shell.legend_cards[legend["id"]].ribbon.disabled is False
+
+
+def test_publishing_a_figure_refreshes_its_legend_panes(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+    calls_before = len(shell.client.legend_calls)
+
+    shell.settings_y_label.value = "Head (ft)"
+    shell.settings_publish.clicks += 1
+
+    assert len(shell.client.legend_calls) > calls_before
+    assert isinstance(shell.legend_cards[legend["id"]].chart, pn.pane.Image)

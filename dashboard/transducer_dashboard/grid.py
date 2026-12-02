@@ -3,12 +3,13 @@
 ``SceneGrid`` extends Panel's ``GridStack`` with four additions:
 
 - the figure ribbon is the only drag handle;
-- a lock toggle that freezes moving, resizing, and painting;
-- painting empty cells reports the painted span back to Python through a string
-  parameter, so the shell can create a figure there.
+- a tool selector (``figure``, ``legend``, ``lock``) that decides what painting
+  empty cells creates and whether the layout is frozen;
+- painting empty cells reports the painted span and its kind back to Python
+  through a string parameter, so the shell can create the right pane there.
 
-``FigureCard`` is the Panel view placed in each grid cell. Its ribbon button is
-both the selection control and the drag handle.
+``FigureCard`` and ``LegendCard`` are the Panel views placed in each grid cell.
+Their ribbon button is both the selection control and the drag handle.
 """
 
 from __future__ import annotations
@@ -78,6 +79,24 @@ GRID_CSS = """
   font-weight: 600;
   cursor: move;
 }
+.legend-card {
+  background: #fff;
+  border: 1px solid #d8dde6;
+  border-radius: 0.35rem;
+  overflow: hidden;
+}
+.legend-card.legend-selected {
+  border-color: #1f6feb;
+  box-shadow: 0 0 0 2px rgba(31, 111, 235, 0.18);
+}
+.legend-chart-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: #5b6472;
+}
+.legend-chart-error { color: #b42318; }
 .figure-chart-placeholder {
   display: flex;
   align-items: center;
@@ -165,10 +184,14 @@ GRID_CSS = """
 """
 
 
-def chart_placeholder(message: str, *, error: bool = False) -> pn.pane.HTML:
+def chart_placeholder(
+    message: str, *, error: bool = False, kind: str = "figure"
+) -> pn.pane.HTML:
     """Return the inline message shown while a chart is empty or unavailable."""
 
-    css = "figure-chart-placeholder figure-chart-error" if error else "figure-chart-placeholder"
+    css = f"{kind}-chart-placeholder"
+    if error:
+        css += f" {kind}-chart-error"
     return pn.pane.HTML(
         f'<div class="{css}">{escape(message)}</div>',
         sizing_mode="stretch_both",
@@ -281,8 +304,75 @@ class FigureCard(pn.Column):
         self.chart = chart
 
 
+class LegendCard(pn.Column):
+    """A legend ribbon plus legend image, rendered inside one grid cell."""
+
+    def __init__(
+        self,
+        legend: dict[str, Any],
+        on_select: Callable[[str], None],
+        chart: Any | None = None,
+    ) -> None:
+        ribbon = pn.widgets.Button(
+            label=legend["title"],
+            color="light",
+            css_classes=["figure-ribbon", "legend-ribbon"],
+            sizing_mode="stretch_width",
+            margin=(0, 0, 0, 0),
+        )
+        body = (
+            chart
+            if chart is not None
+            else chart_placeholder("Loading legend…", kind="legend")
+        )
+        super().__init__(
+            ribbon,
+            body,
+            css_classes=["legend-card"],
+            sizing_mode="stretch_both",
+            margin=(0, 0, 0, 0),
+        )
+
+        self.legend_id: str = legend["id"]
+        self.ribbon = ribbon
+        self.chart = body
+        self._selected = False
+
+        def handler(event: Any) -> None:
+            on_select(self.legend_id)
+
+        ribbon.on_click(handler)
+        self._apply_classes()
+
+    def set_locked(self, locked: bool) -> None:
+        self.ribbon.disabled = locked
+
+    def set_selected(self, selected: bool) -> None:
+        self._selected = selected
+        self._apply_classes()
+
+    def _apply_classes(self) -> None:
+        classes = ["legend-card"]
+        if self._selected:
+            classes.append("legend-selected")
+        self.css_classes = classes
+
+    def set_title(self, title: str) -> None:
+        self.ribbon.label = title
+
+    def set_chart(self, chart: Any) -> None:
+        self.objects = [self.ribbon, chart]
+        self.chart = chart
+
+
 class SceneGrid(pn.layout.GridStack):
-    """GridStack with ribbon-only dragging and a layout lock."""
+    """GridStack with ribbon-only dragging and figure/legend painting tools."""
+
+    tool: param.Selector = param.Selector(
+        default="figure",
+        objects=["figure", "legend", "lock"],
+        doc="What painting empty cells creates, or whether the layout is locked.",
+    )
 
     locked = param.Boolean(
         default=False,
@@ -291,8 +381,15 @@ class SceneGrid(pn.layout.GridStack):
 
     figure_span = param.String(
         default="",
-        doc="JSON span painted on empty cells, consumed once by the shell.",
+        doc=(
+            "JSON span and kind painted on empty cells, consumed once by the "
+            "shell."
+        ),
     )
+
+    @param.depends("tool", watch=True)
+    def _sync_tool(self) -> None:
+        self.locked = self.tool == "lock"
 
     min_figure_width = param.Integer(
         default=MIN_FIGURE_WIDTH, bounds=(1, None), doc="Minimum figure width."
@@ -463,6 +560,7 @@ class SceneGrid(pn.layout.GridStack):
         pendingCard.innerHTML =
           '<div class="td-pending-ribbon"></div>' +
           '<div class="td-pending-body">Creating figure&hellip;</div>';
+        const pendingBody = pendingCard.querySelector('.td-pending-body');
         grid.prepend(pendingCard);
 
         let paintAnchor = null;
@@ -685,10 +783,15 @@ class SceneGrid(pn.layout.GridStack):
           paintAnchor = null;
           clear_paint();
           if (rect) {
+            const kind = data.tool === 'legend' ? 'legend' : 'figure';
             pending = true;
+            pendingBody.textContent = kind === 'legend'
+              ? 'Creating legend\\u2026'
+              : 'Creating figure\\u2026';
             show_pending(rect);
             arm_pending_timeout();
             data.figure_span = JSON.stringify({
+              kind: kind,
               x: rect.x, y: rect.y, w: rect.w, h: rect.h, n: Date.now()
             });
           }
@@ -850,11 +953,22 @@ class SceneGrid(pn.layout.GridStack):
 
     def __init__(self, **params: Any) -> None:
         super().__init__(**params)
-        self._figure_span_handler: Callable[[int, int, int, int], Any] | None = None
+        self._figure_span_handler: (
+            Callable[[str, int, int, int, int], Any] | None
+        ) = None
+
+    def set_span_handler(
+        self, handler: Callable[[str, int, int, int, int], Any]
+    ) -> None:
+        """Register the callback for a painted span: ``(kind, x, y, w, h)``."""
+
+        self._figure_span_handler = handler
 
     def set_figure_span_handler(
-        self, handler: Callable[[int, int, int, int], Any]
+        self, handler: Callable[[str, int, int, int, int], Any]
     ) -> None:
+        """Backward-compatible alias for :meth:`set_span_handler`."""
+
         self._figure_span_handler = handler
 
     @param.depends("figure_span", watch=True)
@@ -865,15 +979,18 @@ class SceneGrid(pn.layout.GridStack):
         self.figure_span = ""
         try:
             payload = json.loads(raw)
+            kind = str(payload.get("kind") or "figure")
+            if kind not in ("figure", "legend"):
+                return
             x = int(payload["x"])
             y = int(payload["y"])
             width = int(payload["w"])
             height = int(payload["h"])
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             return
         handler = getattr(self, "_figure_span_handler", None)
         if handler is not None:
-            handler(x, y, width, height)
+            handler(kind, x, y, width, height)
 
 
 def grid_height(rows: int = GRID_ROWS) -> int:
@@ -882,6 +999,7 @@ def grid_height(rows: int = GRID_ROWS) -> int:
 
 __all__ = [
     "FigureCard",
+    "LegendCard",
     "GRID_BACKGROUND",
     "GRID_COLUMNS",
     "GRID_CSS",

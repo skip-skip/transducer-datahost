@@ -96,7 +96,12 @@ DEFAULT_CHART_SETTINGS = {
 CHART_SETTING_KEYS = frozenset(DEFAULT_CHART_SETTINGS)
 
 STATE_KEYS = frozenset({"version", "scenes", "ui"})
-SCENE_KEYS = frozenset({"id", "name", "figures", "created_at", "updated_at"})
+SCENE_KEYS = frozenset(
+    {"id", "name", "figures", "legends", "created_at", "updated_at"}
+)
+# ``legends`` is additive: scenes written before legend panes existed load
+# normally and are normalized to an empty list.
+REQUIRED_SCENE_KEYS = SCENE_KEYS - {"legends"}
 FIGURE_KEYS = frozenset(
     {
         "id",
@@ -124,9 +129,30 @@ REQUIRED_FIGURE_KEYS = FIGURE_KEYS - {
     "start_date",
     "end_date",
 }
+# A legend pane links to one figure in the same scene. ``hidden_channels`` names
+# the geofig legend channels (color, marker, style) the pane should leave out;
+# the linked figure keeps every channel and every series.
+LEGEND_KEYS = frozenset(
+    {
+        "id",
+        "title",
+        "figure_id",
+        "hidden_channels",
+        "layout",
+        "created_at",
+        "updated_at",
+    }
+)
+REQUIRED_LEGEND_KEYS = LEGEND_KEYS - {"hidden_channels"}
+LEGEND_CHANNELS = ("color", "marker", "style")
 LAYOUT_KEYS = frozenset({"x", "y", "w", "h"})
 UI_KEYS = frozenset(
-    {"selected_scene_id", "selected_figure_id", "scenes_tray_collapsed"}
+    {
+        "selected_scene_id",
+        "selected_figure_id",
+        "selected_legend_id",
+        "scenes_tray_collapsed",
+    }
 )
 
 
@@ -138,6 +164,7 @@ def default_ui() -> dict[str, Any]:
     return {
         "selected_scene_id": None,
         "selected_figure_id": None,
+        "selected_legend_id": None,
         "scenes_tray_collapsed": False,
     }
 
@@ -351,6 +378,18 @@ def normalize_figure(figure: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def normalize_legend(legend: dict[str, Any]) -> dict[str, Any]:
+    """Return a legend pane with optional fields filled in."""
+
+    normalized = dict(legend)
+    channels: list[str] = []
+    for channel in legend.get("hidden_channels") or ():
+        if channel in LEGEND_CHANNELS and channel not in channels:
+            channels.append(channel)
+    normalized["hidden_channels"] = channels
+    return normalized
+
+
 def normalize_state(data: dict[str, Any]) -> dict[str, Any]:
     """Return an in-memory state document with legacy figures normalized."""
 
@@ -359,6 +398,9 @@ def normalize_state(data: dict[str, Any]) -> dict[str, Any]:
         {
             **scene,
             "figures": [normalize_figure(figure) for figure in scene["figures"]],
+            "legends": [
+                normalize_legend(legend) for legend in scene.get("legends", [])
+            ],
         }
         for scene in data["scenes"]
     ]
@@ -433,10 +475,48 @@ def _validate_figure(figure: Any, where: str) -> None:
     _non_empty_string(figure["updated_at"], f"{where}.updated_at")
 
 
+def _validate_legend(
+    legend: Any, where: str, figure_ids: set[str]
+) -> None:
+    if not isinstance(legend, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(legend, LEGEND_KEYS, where, required=False)
+    missing = sorted(REQUIRED_LEGEND_KEYS - set(legend))
+    if missing:
+        raise StateError(f"{where} is missing keys: {', '.join(missing)}")
+
+    _non_empty_string(legend["id"], f"{where}.id")
+    _non_empty_string(legend["title"], f"{where}.title")
+    figure_id = _non_empty_string(legend["figure_id"], f"{where}.figure_id")
+    if figure_id not in figure_ids:
+        raise StateError(f"{where}.figure_id must reference a figure in the scene")
+
+    hidden = legend.get("hidden_channels", [])
+    if not isinstance(hidden, list):
+        raise StateError(f"{where}.hidden_channels must be a list")
+    seen: set[str] = set()
+    for index, channel in enumerate(hidden):
+        if channel not in LEGEND_CHANNELS:
+            allowed = ", ".join(LEGEND_CHANNELS)
+            raise StateError(
+                f"{where}.hidden_channels[{index}] must be one of {allowed}"
+            )
+        if channel in seen:
+            raise StateError(f"{where}.hidden_channels[{index}] is a duplicate")
+        seen.add(channel)
+
+    validate_layout(legend["layout"], f"{where}.layout")
+    _non_empty_string(legend["created_at"], f"{where}.created_at")
+    _non_empty_string(legend["updated_at"], f"{where}.updated_at")
+
+
 def _validate_scene(scene: Any, where: str) -> None:
     if not isinstance(scene, dict):
         raise StateError(f"{where} must be an object")
-    _check_keys(scene, SCENE_KEYS, where, required=True)
+    _check_keys(scene, SCENE_KEYS, where, required=False)
+    missing = sorted(REQUIRED_SCENE_KEYS - set(scene))
+    if missing:
+        raise StateError(f"{where} is missing keys: {', '.join(missing)}")
 
     _non_empty_string(scene["id"], f"{where}.id")
     _non_empty_string(scene["name"], f"{where}.name")
@@ -455,6 +535,18 @@ def _validate_scene(scene: Any, where: str) -> None:
             raise StateError(f"{figure_where}.id is a duplicate")
         seen.add(figure_id)
 
+    legends = scene.get("legends", [])
+    if not isinstance(legends, list):
+        raise StateError(f"{where}.legends must be a list")
+    seen_legends: set[str] = set()
+    for index, legend in enumerate(legends):
+        legend_where = f"{where}.legends[{index}]"
+        _validate_legend(legend, legend_where, seen)
+        legend_id = legend["id"]
+        if legend_id in seen_legends:
+            raise StateError(f"{legend_where}.id is a duplicate")
+        seen_legends.add(legend_id)
+
 
 def validate_ui(entry: Any, where: str = "ui") -> None:
     if not isinstance(entry, dict):
@@ -465,6 +557,15 @@ def validate_ui(entry: Any, where: str = "ui") -> None:
         _optional_string(entry["selected_scene_id"], f"{where}.selected_scene_id")
     if "selected_figure_id" in entry:
         _optional_string(entry["selected_figure_id"], f"{where}.selected_figure_id")
+    if "selected_legend_id" in entry:
+        _optional_string(entry["selected_legend_id"], f"{where}.selected_legend_id")
+    if (
+        entry.get("selected_figure_id") is not None
+        and entry.get("selected_legend_id") is not None
+    ):
+        raise StateError(
+            f"{where} cannot select a figure and a legend at the same time"
+        )
     if "scenes_tray_collapsed" in entry and not isinstance(
         entry["scenes_tray_collapsed"], bool
     ):
@@ -484,6 +585,7 @@ def validate_state(data: Any) -> dict[str, Any]:
 
     scene_ids: set[str] = set()
     figure_ids: set[str] = set()
+    legend_ids: set[str] = set()
     for index, scene in enumerate(scenes):
         where = f"state.scenes[{index}]"
         _validate_scene(scene, where)
@@ -496,6 +598,11 @@ def validate_state(data: Any) -> dict[str, Any]:
             if figure_id in figure_ids:
                 raise StateError(f"figure id {figure_id!r} is a duplicate")
             figure_ids.add(figure_id)
+        for legend in scene.get("legends", []):
+            legend_id = legend["id"]
+            if legend_id in legend_ids:
+                raise StateError(f"legend id {legend_id!r} is a duplicate")
+            legend_ids.add(legend_id)
 
     ui = data["ui"]
     if not isinstance(ui, dict):

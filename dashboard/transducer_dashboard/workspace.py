@@ -32,6 +32,7 @@ from .grid import (
     GRID_BACKGROUND,
     GRID_CSS,
     FigureCard,
+    LegendCard,
     SceneGrid,
     chart_placeholder,
     empty_chart_placeholder,
@@ -45,6 +46,7 @@ from .state import (
     GRID_ROW_HEIGHT,
     GRID_ROWS,
     GRID_WIDTH,
+    LEGEND_CHANNELS,
     StateError,
     StateStore,
     normalize_chart_settings,
@@ -140,9 +142,9 @@ NOTICE_CSS = """
 }
 """
 
-# The lock toggle is fixed to the viewport, like the notice, so it overlays the
+# The tool dial is fixed to the viewport, like the notice, so it overlays the
 # grid instead of taking layout space. The notice sits to its left.
-LOCK_CSS = """
+SPEEDDIAL_CSS = """
 :host {
   position: fixed;
   right: 1rem;
@@ -151,7 +153,42 @@ LOCK_CSS = """
   width: max-content !important;
   height: auto !important;
 }
+.td-speeddial {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.4rem;
+}
+.td-speeddial-options {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.35rem;
+}
+.td-speeddial .bk-btn {
+  border-radius: 999px;
+  padding: 0.45rem 0.9rem;
+  font-weight: 600;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+}
+.td-speeddial-main.bk-btn {
+  background: #1f6feb;
+  color: #fff;
+  border-color: #1f6feb;
+}
 """
+
+TOOL_OPTIONS = {
+    "lock": {"label": "Lock", "icon": "lock"},
+    "figure": {"label": "Figure", "icon": "chart-line"},
+    "legend": {"label": "Legend", "icon": "list"},
+}
+
+LEGEND_CHANNEL_LABELS = {
+    "color": "Color",
+    "marker": "Marker",
+    "style": "Line style",
+}
 
 RAIL_CSS = """
 :host {
@@ -274,10 +311,19 @@ class DashboardShell:
         self._state: dict[str, Any] = {}
         self._selected_scene_id: str | None = None
         self._selected_figure_id: str | None = None
+        self._selected_legend_id: str | None = None
         self._tray_collapsed = False
         self._settings_collapsed = False
         self._delete_confirm = False
+        self._tool = "figure"
         self._locked = False
+        self._dial_open = False
+        self._legend_delete_confirm_id: str | None = None
+        # Channels the read API says the linked figure actually produces. Keyed
+        # by figure and settings so a mapping change asks the API again.
+        self._legend_channel_support: dict[
+            tuple[str, tuple[Any, ...]], tuple[str, ...]
+        ] = {}
 
         # Session-local drafts keyed by figure ID. A draft holds only the
         # settings fields the user has changed, so publishing writes just those
@@ -299,11 +345,15 @@ class DashboardShell:
         self.cancel_delete_button: pn.widgets.Button | None = None
         self.notice: pn.pane.HTML
         self.lock_control: pn.Column
-        self.lock_button: pn.widgets.Button
+        self.tool_dial: pn.Column
+        self.tool_button: pn.widgets.Button
+        self.tool_options: pn.Column
+        self.tool_buttons: dict[str, pn.widgets.Button] = {}
         self.header: pn.pane.HTML | None = None
         self._grid: SceneGrid | None = None
         self._figure_cards: dict[str, FigureCard] = {}
-        self._grid_figure_ids: dict[str, str] = {}
+        self._legend_cards: dict[str, LegendCard] = {}
+        self._grid_item_ids: dict[str, str] = {}
         self.tray_card: pn.Card | None = None
         self.tray_body: pn.Column | None = None
         self.settings_card: pn.Card | None = None
@@ -329,6 +379,12 @@ class DashboardShell:
         self.settings_delete: pn.widgets.Button | None = None
         self.settings_confirm_delete: pn.widgets.Button | None = None
         self.settings_cancel_delete: pn.widgets.Button | None = None
+        self.settings_legend_title: pn.widgets.TextInput | None = None
+        self.settings_legend_figure: pn.widgets.Select | None = None
+        self.settings_legend_channels: dict[str, pn.widgets.Checkbox] = {}
+        self.settings_legend_delete: pn.widgets.Button | None = None
+        self.settings_legend_confirm_delete: pn.widgets.Button | None = None
+        self.settings_legend_cancel_delete: pn.widgets.Button | None = None
         self.conflict_message: pn.pane.HTML | None = None
         self.conflict_modal: pn.Modal | None = None
         self.conflict_overwrite: pn.widgets.Button | None = None
@@ -360,7 +416,9 @@ class DashboardShell:
             stylesheets=[NOTICE_CSS],
             margin=0,
         )
-        self.lock_control = self._build_lock_control()
+        self.tool_dial = self._build_tool_dial()
+        # Kept as an alias for callers that referenced the old fixed control.
+        self.lock_control = self.tool_dial
 
         self._load()
         self._load_catalog()
@@ -379,6 +437,14 @@ class DashboardShell:
     @property
     def selected_figure_id(self) -> str | None:
         return self._selected_figure_id
+
+    @property
+    def selected_legend_id(self) -> str | None:
+        return self._selected_legend_id
+
+    @property
+    def tool(self) -> str:
+        return self._tool
 
     @property
     def locked(self) -> bool:
@@ -400,6 +466,10 @@ class DashboardShell:
     def figure_cards(self) -> dict[str, FigureCard]:
         return dict(self._figure_cards)
 
+    @property
+    def legend_cards(self) -> dict[str, LegendCard]:
+        return dict(self._legend_cards)
+
     # -- state loading -----------------------------------------------------
 
     def _load(self) -> None:
@@ -409,12 +479,15 @@ class DashboardShell:
         self._tray_collapsed = bool(ui["scenes_tray_collapsed"])
         stored_scene = ui["selected_scene_id"]
         stored_figure = ui["selected_figure_id"]
+        stored_legend = ui["selected_legend_id"]
         self._selected_scene_id = self._resolve_scene(stored_scene)
         self._selected_figure_id = self._resolve_figure(stored_figure)
+        self._selected_legend_id = self._resolve_legend(stored_legend)
 
         if (
             stored_scene != self._selected_scene_id
             or stored_figure != self._selected_figure_id
+            or stored_legend != self._selected_legend_id
         ):
             self._save_ui()
 
@@ -453,10 +526,19 @@ class DashboardShell:
             return None
         return stored
 
+    def _resolve_legend(self, stored: str | None) -> str | None:
+        if stored is None or self._selected_scene_id is None:
+            return None
+        scene = scenes.find_scene(self._state, self._selected_scene_id)
+        if scene is None or scenes.find_legend(scene, stored) is None:
+            return None
+        return stored
+
     def _save_ui(self) -> None:
         label = self.session.label
         scene_id = self._selected_scene_id
         figure_id = self._selected_figure_id
+        legend_id = self._selected_legend_id
         collapsed = self._tray_collapsed
         try:
             self._state, _ = self.store.mutate(
@@ -465,6 +547,7 @@ class DashboardShell:
                     label,
                     selected_scene_id=scene_id,
                     selected_figure_id=figure_id,
+                    selected_legend_id=legend_id,
                     scenes_tray_collapsed=collapsed,
                 )
             )
@@ -473,6 +556,7 @@ class DashboardShell:
             self._state = self.store.load()
             self._selected_scene_id = self._resolve_scene(previous)
             self._selected_figure_id = None
+            self._selected_legend_id = None
             self._notify(str(exc), error=True)
 
     # -- public actions ----------------------------------------------------
@@ -486,6 +570,7 @@ class DashboardShell:
                 label,
                 selected_scene_id=scene_id,
                 selected_figure_id=None,
+                selected_legend_id=None,
             )
 
         try:
@@ -496,6 +581,7 @@ class DashboardShell:
 
         self._selected_scene_id = scene_id
         self._selected_figure_id = None
+        self._selected_legend_id = None
         self._cancel_pending_publish()
         self._delete_confirm = False
         self._clear_notice()
@@ -516,6 +602,7 @@ class DashboardShell:
                 label,
                 selected_scene_id=scene["id"],
                 selected_figure_id=None,
+                selected_legend_id=None,
             )
             return scene
 
@@ -527,6 +614,7 @@ class DashboardShell:
 
         self._selected_scene_id = scene["id"]
         self._selected_figure_id = None
+        self._selected_legend_id = None
         self._delete_confirm = False
         self._clear_notice()
         self.refresh()
@@ -564,6 +652,7 @@ class DashboardShell:
                 label,
                 selected_scene_id=next_id,
                 selected_figure_id=None,
+                selected_legend_id=None,
             )
             return next_id
 
@@ -575,6 +664,7 @@ class DashboardShell:
 
         self._selected_scene_id = next_id
         self._selected_figure_id = None
+        self._selected_legend_id = None
         self._delete_confirm = False
         self._clear_notice()
         self.refresh()
@@ -617,6 +707,33 @@ class DashboardShell:
             return
 
         self._selected_figure_id = figure_id
+        self._selected_legend_id = None
+        self._cancel_pending_publish()
+        self._clear_notice()
+        self._update_selection()
+
+    def select_legend(self, legend_id: str, event: Any = None) -> None:
+        scene_id = self._selected_scene_id
+        if scene_id is None or self._locked:
+            return
+        label = self.session.label
+
+        def operation(data: dict[str, Any]) -> None:
+            scenes.set_ui(
+                data,
+                label,
+                selected_scene_id=scene_id,
+                selected_legend_id=legend_id,
+            )
+
+        try:
+            self._state, _ = self.store.mutate(operation)
+        except (scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+
+        self._selected_figure_id = None
+        self._selected_legend_id = legend_id
         self._cancel_pending_publish()
         self._clear_notice()
         self._update_selection()
@@ -664,7 +781,7 @@ class DashboardShell:
             self._recover(str(exc))
             return None
 
-        self._refresh_after_create(figure)
+        self._refresh_after_create("figure", figure)
         return figure
 
     def create_figure_span(
@@ -672,6 +789,29 @@ class DashboardShell:
     ) -> dict[str, Any] | None:
         """Create a figure with the exact span painted on the canvas."""
 
+        return self.create_span("figure", x, y, width, height)
+
+    def create_legend_span(
+        self, x: int, y: int, width: int, height: int
+    ) -> dict[str, Any] | None:
+        """Create a legend pane with the exact span painted on the canvas."""
+
+        return self.create_span("legend", x, y, width, height)
+
+    def create_span(
+        self, kind: str, x: int, y: int, width: int, height: int
+    ) -> dict[str, Any] | None:
+        """Create the pane the active tool painted: a figure or a legend."""
+
+        if kind == "figure":
+            return self._create_figure_span(x, y, width, height)
+        if kind == "legend":
+            return self._create_legend_span(x, y, width, height)
+        return None
+
+    def _create_figure_span(
+        self, x: int, y: int, width: int, height: int
+    ) -> dict[str, Any] | None:
         scene_id = self._selected_scene_id
         if scene_id is None or self._locked:
             return None
@@ -703,29 +843,66 @@ class DashboardShell:
             self._recover(str(exc))
             return None
 
-        self._refresh_after_create(figure)
+        self._refresh_after_create("figure", figure)
         return figure
 
-    def _refresh_after_create(self, figure: dict[str, Any]) -> None:
-        """Show a new figure without rebuilding the whole shell."""
+    def _create_legend_span(
+        self, x: int, y: int, width: int, height: int
+    ) -> dict[str, Any] | None:
+        scene_id = self._selected_scene_id
+        if scene_id is None or self._locked:
+            return None
+        label = self.session.label
 
-        self._selected_figure_id = figure["id"]
+        def operation(data: dict[str, Any]) -> dict[str, Any]:
+            legend = scenes.add_legend_at(data, scene_id, x, y, width, height)
+            scenes.set_ui(
+                data,
+                label,
+                selected_scene_id=scene_id,
+                selected_legend_id=legend["id"],
+            )
+            return legend
+
+        try:
+            self._state, legend = self.store.mutate(operation)
+        except (scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return None
+
+        self._refresh_after_create("legend", legend)
+        return legend
+
+    def _refresh_after_create(
+        self, kind: str, item: dict[str, Any]
+    ) -> None:
+        """Show a new figure or legend without rebuilding the whole shell."""
+
+        if kind == "legend":
+            self._selected_figure_id = None
+            self._selected_legend_id = item["id"]
+            appended = self._append_legend_card(item)
+        else:
+            self._selected_figure_id = item["id"]
+            self._selected_legend_id = None
+            appended = self._append_figure_card(item)
         self._delete_confirm = False
+        self._legend_delete_confirm_id = None
         self._clear_notice()
-        if not self._append_figure_card(figure):
+        if not appended:
             self._rebuild_canvas()
             return
         self._view.objects = [self._render_header(), *self._view.objects[1:]]
         self._update_selection()
-        self._schedule_figure_chart_load(figure["id"])
+        if kind == "legend":
+            self._schedule_legend_load(item["id"])
+        else:
+            self._schedule_figure_chart_load(item["id"])
 
     def _append_figure_card(self, figure: dict[str, Any]) -> bool:
         """Add the card to the live grid without rebuilding it."""
 
         if self._grid is None or self._selected_scene_id is None:
-            return False
-        scene = scenes.find_scene(self._state, self._selected_scene_id)
-        if scene is None:
             return False
         display = dict(self._effective_figure(figure))
         display["title"] = self._figure_title(display)
@@ -739,7 +916,24 @@ class DashboardShell:
             layout["x"] : layout["x"] + layout["w"],
         ] = card
         self._figure_cards[figure["id"]] = card
-        self._grid_figure_ids[str(id(card))] = figure["id"]
+        self._grid_item_ids[str(id(card))] = figure["id"]
+        return True
+
+    def _append_legend_card(self, legend: dict[str, Any]) -> bool:
+        """Add a legend pane to the live grid without rebuilding it."""
+
+        if self._grid is None or self._selected_scene_id is None:
+            return False
+        card = LegendCard(legend, on_select=self.select_legend)
+        card.set_selected(legend["id"] == self._selected_legend_id)
+        card.set_locked(self._locked)
+        layout = legend["layout"]
+        self._grid[
+            layout["y"] : layout["y"] + layout["h"],
+            layout["x"] : layout["x"] + layout["w"],
+        ] = card
+        self._legend_cards[legend["id"]] = card
+        self._grid_item_ids[str(id(card))] = legend["id"]
         return True
 
     def _rebuild_canvas(self) -> None:
@@ -761,6 +955,9 @@ class DashboardShell:
     def _schedule_figure_chart_load(self, figure_id: str) -> None:
         pn.state.execute(lambda: self._refresh_figure_chart(figure_id))
 
+    def _schedule_legend_load(self, legend_id: str) -> None:
+        pn.state.execute(lambda: self._refresh_legend_chart(legend_id))
+
     def _on_grid_state(self, event: Any) -> None:
         self.apply_grid_state(event.new or [])
 
@@ -774,16 +971,16 @@ class DashboardShell:
         layouts: dict[str, dict[str, int]] = {}
         for item in items:
             try:
-                figure_id = self._grid_figure_ids.get(str(item["id"]))
+                item_id = self._grid_item_ids.get(str(item["id"]))
                 x0 = int(item["x0"])
                 y0 = int(item["y0"])
                 x1 = int(item["x1"])
                 y1 = int(item["y1"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if figure_id is None:
+            if item_id is None:
                 continue
-            layouts[figure_id] = {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
+            layouts[item_id] = {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
 
         scene = scenes.find_scene(self._state, scene_id)
         if scene is None or not layouts:
@@ -791,6 +988,12 @@ class DashboardShell:
         current = {
             figure["id"]: dict(figure["layout"]) for figure in scene["figures"]
         }
+        current.update(
+            {
+                legend["id"]: dict(legend["layout"])
+                for legend in scene.get("legends", [])
+            }
+        )
         if layouts == current:
             return
 
@@ -809,6 +1012,14 @@ class DashboardShell:
         if scene is None:
             return None
         return scenes.find_figure(scene, self._selected_figure_id)
+
+    def _selected_legend(self) -> dict[str, Any] | None:
+        if self._selected_scene_id is None or self._selected_legend_id is None:
+            return None
+        scene = scenes.find_scene(self._state, self._selected_scene_id)
+        if scene is None:
+            return None
+        return scenes.find_legend(scene, self._selected_legend_id)
 
     # -- unpublished drafts ------------------------------------------------
 
@@ -853,6 +1064,17 @@ class DashboardShell:
             if figure is not None:
                 return figure
         return None
+
+    def _find_legend(self, legend_id: str) -> dict[str, Any] | None:
+        for scene in self._state.get("scenes", []):
+            legend = scenes.find_legend(scene, legend_id)
+            if legend is not None:
+                return legend
+        return None
+
+    @staticmethod
+    def _legend_title(legend: dict[str, Any]) -> str:
+        return str(legend.get("title") or "Legend")
 
     def _effective_figure(self, figure: dict[str, Any]) -> dict[str, Any]:
         """Overlay the session-local draft on a stored figure."""
@@ -914,6 +1136,7 @@ class DashboardShell:
         self._update_figure_indicators()
         if refresh_chart:
             self._refresh_figure_chart(figure_id)
+            self._refresh_linked_legends(figure_id)
 
     @staticmethod
     def _stored_field_value(figure: dict[str, Any], key: str) -> Any:
@@ -957,6 +1180,21 @@ class DashboardShell:
             return
         card.set_chart(self._render_chart(self._effective_figure(stored)))
 
+    def _refresh_linked_legends(self, figure_id: str) -> None:
+        """Re-render every legend pane that describes ``figure_id``."""
+
+        for scene in self._state.get("scenes", []):
+            for legend in scene.get("legends", []):
+                if legend.get("figure_id") == figure_id:
+                    self._refresh_legend_chart(legend["id"])
+
+    def _refresh_legend_chart(self, legend_id: str) -> None:
+        card = self._legend_cards.get(legend_id)
+        legend = self._find_legend(legend_id)
+        if card is None or legend is None:
+            return
+        card.set_chart(self._render_legend(legend))
+
     def _prune_drafts(self) -> None:
         if not self._drafts:
             return
@@ -975,47 +1213,107 @@ class DashboardShell:
             self._pending_publish = None
 
     def _update_selection(self) -> None:
-        for figure_id, card in self._figure_cards.items():
-            card.set_selected(figure_id == self._selected_figure_id)
+        for figure_id, figure_card in self._figure_cards.items():
+            figure_card.set_selected(figure_id == self._selected_figure_id)
+        for legend_id, legend_card in self._legend_cards.items():
+            legend_card.set_selected(legend_id == self._selected_legend_id)
         if self.settings_body is not None:
             self._fill_settings()
+        if self.settings_card is not None:
+            self.settings_card.header = drawer_title(
+                "Legend settings"
+                if self._selected_legend_id is not None
+                else "Figure settings"
+            )
 
-    # -- layout lock -------------------------------------------------------
+    # -- canvas tool dial --------------------------------------------------
 
-    def _build_lock_control(self) -> pn.Column:
-        self.lock_button = pn.widgets.Button(
-            label="Lock",
-            css_classes=["td-lock-button"],
-            margin=0,
-            styles={
-                "border-radius": "999px",
-                "padding": "0.45rem 0.9rem",
-                "font-weight": "600",
-                "box-shadow": "0 4px 16px rgba(0, 0, 0, 0.16)",
-            },
-        )
-        self.lock_button.on_click(self._on_lock_toggle)
-        return pn.Column(
-            self.lock_button,
-            stylesheets=[LOCK_CSS],
+    def _build_tool_dial(self) -> pn.Column:
+        active = TOOL_OPTIONS[self._tool]
+        self.tool_button = pn.widgets.Button(
+            label=active["label"],
+            icon=active["icon"],
+            css_classes=["td-speeddial-main"],
             margin=0,
         )
+        self.tool_button.on_click(self._on_tool_button_click)
 
-    def _on_lock_toggle(self, event: Any) -> None:
-        self.set_locked(not self._locked)
+        self.tool_buttons = {}
+        option_buttons: list[Any] = []
+        for tool, option in TOOL_OPTIONS.items():
+            button = pn.widgets.Button(
+                label=option["label"],
+                icon=option["icon"],
+                margin=0,
+                sizing_mode="stretch_width",
+            )
+            def on_tool_click(event: Any, selected: str = tool) -> None:
+                self._on_tool_select(selected)
 
-    def _refresh_lock(self) -> None:
-        self.lock_button.disabled = self._selected_scene_id is None
-        self.lock_button.label = "Unlock" if self._locked else "Lock"
-        self.lock_button.button_type = "warning" if self._locked else "light"
+            button.on_click(on_tool_click)
+            self.tool_buttons[tool] = button
+            option_buttons.append(button)
+
+        self.tool_options = pn.Column(
+            *option_buttons,
+            css_classes=["td-speeddial-options"],
+            visible=self._dial_open,
+            margin=0,
+            sizing_mode="stretch_width",
+        )
+        dial = pn.Column(
+            self.tool_options,
+            self.tool_button,
+            css_classes=["td-speeddial"],
+            stylesheets=[SPEEDDIAL_CSS],
+            margin=0,
+        )
+        self._refresh_tool()
+        return dial
+
+    def _on_tool_button_click(self, event: Any) -> None:
+        if self._selected_scene_id is None:
+            return
+        self._dial_open = not self._dial_open
+        self._refresh_tool()
+
+    def _on_tool_select(self, tool: str) -> None:
+        self.set_tool(tool)
+
+    def set_tool(self, tool: str) -> None:
+        if tool not in TOOL_OPTIONS:
+            raise ValueError(f"unknown tool: {tool}")
+        self._tool = tool
+        self._locked = tool == "lock"
+        self._dial_open = False
+        if self._grid is not None:
+            self._grid.tool = self._tool
+            self._grid.locked = self._locked
+        for figure_card in self._figure_cards.values():
+            figure_card.set_locked(self._locked)
+        for legend_card in self._legend_cards.values():
+            legend_card.set_locked(self._locked)
+        self._refresh_tool()
 
     def set_locked(self, locked: bool) -> None:
-        self._locked = bool(locked)
-        self._refresh_lock()
-        if self._grid is not None:
-            self._grid.locked = self._locked
-        for card in self._figure_cards.values():
-            card.set_locked(self._locked)
+        """Backward-compatible lock toggle that drives the tool dial."""
+
+        if locked:
+            self.set_tool("lock")
+        elif self._tool == "lock":
+            self.set_tool("figure")
+
+    def _refresh_tool(self) -> None:
+        disabled = self._selected_scene_id is None
+        active = TOOL_OPTIONS[self._tool]
+        self.tool_button.disabled = disabled
+        self.tool_button.label = active["label"]
+        self.tool_button.icon = active["icon"]
+        self.tool_button.button_type = "warning" if self._locked else "primary"
+        for tool, button in self.tool_buttons.items():
+            button.disabled = disabled
+            button.button_type = "primary" if tool == self._tool else "light"
+        self.tool_options.visible = self._dial_open and not disabled
 
     # -- notices -----------------------------------------------------------
 
@@ -1041,6 +1339,7 @@ class DashboardShell:
         self._state = self.store.load()
         self._selected_scene_id = self._resolve_scene(previous)
         self._selected_figure_id = None
+        self._selected_legend_id = None
         self._delete_confirm = False
         self._notify(message, error=True)
         self.refresh()
@@ -1052,13 +1351,14 @@ class DashboardShell:
         self._scene_buttons = {}
         self._grid = None
         self._figure_cards = {}
-        self._grid_figure_ids = {}
+        self._legend_cards = {}
+        self._grid_item_ids = {}
         self.tray_card = None
         self.tray_body = None
         self.settings_card = None
         self.settings_body = None
         self.rail = None
-        self._refresh_lock()
+        self._refresh_tool()
         self._view.objects = [
             self._render_header(),
             pn.Row(
@@ -1069,7 +1369,7 @@ class DashboardShell:
             ),
             self.conflict_modal,
             self.notice,
-            self.lock_control,
+            self.tool_dial,
         ]
 
     def _render_header(self) -> pn.pane.HTML:
@@ -1086,11 +1386,18 @@ class DashboardShell:
             )
         else:
             count = len(scene["figures"])
+            legend_count = len(scene.get("legends", []))
             summary = (
                 f"<strong>{html.escape(scene['name'])}</strong> "
                 f'<span class="td-muted" style="{MUTED_STYLE}">· {count} '
-                f'figure{"s" if count != 1 else ""}</span>'
+                f'figure{"s" if count != 1 else ""}'
             )
+            if legend_count:
+                summary += (
+                    f" · {legend_count} legend"
+                    f"{'s' if legend_count != 1 else ''}"
+                )
+            summary += "</span>"
         self.header = pn.pane.HTML(
             f'<div class="td-header" style="{HEADER_GRID_STYLE}">'
             '<div class="td-header-left" style="justify-self:start">'
@@ -1269,11 +1576,13 @@ class DashboardShell:
 
     def _render_grid(self, scene: dict[str, Any]) -> pn.Column:
         figures = scene["figures"]
+        legends = scene.get("legends", [])
         rows = GRID_ROWS
         grid = SceneGrid(
             ncols=GRID_COLUMNS,
             nrows=rows,
             cell_height=GRID_ROW_HEIGHT,
+            tool=self._tool,
             locked=self._locked,
             height=grid_height(rows),
             width=GRID_WIDTH,
@@ -1297,13 +1606,31 @@ class DashboardShell:
             ] = card
             cards[figure["id"]] = card
 
+        legend_cards: dict[str, LegendCard] = {}
+        for legend in legends:
+            legend_card = LegendCard(legend, on_select=self.select_legend)
+            legend_card.set_selected(
+                legend["id"] == self._selected_legend_id
+            )
+            legend_card.set_locked(self._locked)
+            layout = legend["layout"]
+            grid[
+                layout["y"] : layout["y"] + layout["h"],
+                layout["x"] : layout["x"] + layout["w"],
+            ] = legend_card
+            legend_cards[legend["id"]] = legend_card
+
         grid.param.watch(self._on_grid_state, "state")
-        grid.set_figure_span_handler(self.create_figure_span)
+        grid.set_span_handler(self.create_span)
         self._grid = grid
         self._figure_cards = cards
-        self._grid_figure_ids = {
+        self._legend_cards = legend_cards
+        self._grid_item_ids = {
             str(id(card)): figure_id for figure_id, card in cards.items()
         }
+        self._grid_item_ids.update(
+            {str(id(card)): legend_id for legend_id, card in legend_cards.items()}
+        )
         self._schedule_chart_load(scene["id"])
         return pn.Column(
             grid,
@@ -1322,12 +1649,12 @@ class DashboardShell:
         filled in on the next document tick.
         """
 
-        if not self._figure_cards:
+        if not self._figure_cards and not self._legend_cards:
             return
         pn.state.execute(lambda: self.load_charts(scene_id))
 
     def load_charts(self, scene_id: str) -> None:
-        """Fetch and render the chart for every figure in ``scene_id``."""
+        """Fetch and render every figure chart and legend pane in ``scene_id``."""
 
         if scene_id != self._selected_scene_id:
             return
@@ -1341,16 +1668,23 @@ class DashboardShell:
             card.set_chart(
                 self._render_chart(self._effective_figure(figure))
             )
+        for legend in scene.get("legends", []):
+            legend_card = self._legend_cards.get(legend["id"])
+            if legend_card is None:
+                continue
+            legend_card.set_chart(self._render_legend(legend))
 
-    def _render_chart(self, figure: dict[str, Any]) -> Any:
-        mappings = figure.get("mappings", {})
-        chart_settings = normalize_chart_settings(figure.get("chart_settings"))
+    def _figure_query(
+        self, figure: dict[str, Any]
+    ) -> tuple[dict[str, Any], str, str] | str:
+        """Return the API params and window, or a message explaining a problem."""
+
         try:
             start_date, end_date = validate_figure_date_range(
                 figure.get("start_date"), figure.get("end_date")
             )
         except StateError as exc:
-            return chart_placeholder(str(exc), error=True)
+            return str(exc)
         if start_date is not None and end_date is not None:
             span_days = (
                 date.fromisoformat(end_date) - date.fromisoformat(start_date)
@@ -1358,9 +1692,9 @@ class DashboardShell:
             # The end timestamp is inclusive through the selected day, so a
             # 430-calendar-day selection spans just under 430 API days.
             if span_days + 1 > self.settings.max_range_days:
-                return chart_placeholder(
-                    f"Date range exceeds the {self.settings.max_range_days}-day limit.",
-                    error=True,
+                return (
+                    f"Date range exceeds the {self.settings.max_range_days}-day "
+                    "limit."
                 )
             start = f"{start_date}T00:00:00"
             end = f"{end_date}T23:59:59.999999"
@@ -1375,37 +1709,58 @@ class DashboardShell:
             "tz": "local",
             "aggregation": figure.get("aggregation", "mean"),
         }
+        return params, start, end
 
-        template = str(figure.get("template") or chart_templates.DEFAULT_TEMPLATE)
+    def _template_chart_payload(
+        self, figure: dict[str, Any]
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Build the template request shared by charts and legend panes."""
+
+        template = str(
+            figure.get("template") or chart_templates.DEFAULT_TEMPLATE
+        )
+        if (
+            self._catalog.get("source") == "fallback"
+            or template not in self._catalog.get("templates", {})
+        ):
+            return None
+        chart_settings = normalize_chart_settings(figure.get("chart_settings"))
+        resolved = chart_templates.default_mapping(
+            self._catalog, template, current=figure.get("mappings", {})
+        )
+        template_settings = (
+            figure.get("template_settings", {}).get(template) or {}
+        )
+        payload = {
+            "template": template,
+            "mapping": {
+                key: value for key, value in resolved.items() if value
+            },
+            "settings": {
+                "title": chart_settings["title"] or figure["title"],
+                "x_label": figure["x_label"],
+                "y_label": figure["y_label"],
+                "grid": chart_settings["grid"],
+                "aspect": chart_settings["aspect"],
+                "xscale": chart_settings["xscale"],
+                "yscale": chart_settings["yscale"],
+            },
+            "template_settings": dict(template_settings),
+        }
+        return template, payload
+
+    def _render_chart(self, figure: dict[str, Any]) -> Any:
+        mappings = figure.get("mappings", {})
+        query = self._figure_query(figure)
+        if isinstance(query, str):
+            return chart_placeholder(query, error=True)
+        params, start, end = query
+
         render_template = getattr(self.client, "render_chart_png", None)
+        template_payload = self._template_chart_payload(figure)
         try:
-            if (
-                render_template is not None
-                and self._catalog.get("source") != "fallback"
-                and template in self._catalog.get("templates", {})
-            ):
-                resolved = chart_templates.default_mapping(
-                    self._catalog, template, current=mappings
-                )
-                template_settings = (
-                    figure.get("template_settings", {}).get(template) or {}
-                )
-                payload = {
-                    "template": template,
-                    "mapping": {
-                        key: value for key, value in resolved.items() if value
-                    },
-                    "settings": {
-                        "title": chart_settings["title"] or figure["title"],
-                        "x_label": figure["x_label"],
-                        "y_label": figure["y_label"],
-                        "grid": chart_settings["grid"],
-                        "aspect": chart_settings["aspect"],
-                        "xscale": chart_settings["xscale"],
-                        "yscale": chart_settings["yscale"],
-                    },
-                    "template_settings": dict(template_settings),
-                }
+            if render_template is not None and template_payload is not None:
+                _template, payload = template_payload
                 image = render_template(
                     self.session.token, params=params, payload=payload
                 )
@@ -1429,6 +1784,86 @@ class DashboardShell:
             return empty_chart_placeholder(figure, start, end)
         return pn.pane.Image(image, sizing_mode="stretch_both")
 
+    def _legend_channels_for(self, figure: dict[str, Any]) -> tuple[str, ...]:
+        """Return the legend channels the read API says this figure produces.
+
+        The API renders the figure's specs to discover which categorical
+        channels actually have entries. When that inspection is unavailable
+        (tests, an older API, or an empty range) every known channel is offered
+        so the pane keeps its controls.
+        """
+
+        key = (str(figure.get("id")), self._settings_signature(figure))
+        cached = self._legend_channel_support.get(key)
+        if cached is not None:
+            return cached
+        inspect = getattr(self.client, "legend_entries", None)
+        if inspect is None:
+            return LEGEND_CHANNELS
+        query = self._figure_query(figure)
+        template_payload = self._template_chart_payload(figure)
+        if isinstance(query, str) or template_payload is None:
+            return LEGEND_CHANNELS
+        params, _start, _end = query
+        _template, payload = template_payload
+        try:
+            data = inspect(self.session.token, params=params, payload=payload)
+        except ReadApiError:
+            return LEGEND_CHANNELS
+        available = data.get("channels") if isinstance(data, dict) else None
+        if not isinstance(available, list):
+            return LEGEND_CHANNELS
+        supported = tuple(
+            channel for channel in LEGEND_CHANNELS if channel in available
+        )
+        if not supported:
+            return LEGEND_CHANNELS
+        self._legend_channel_support[key] = supported
+        return supported
+
+    def _render_legend(self, legend: dict[str, Any]) -> Any:
+        """Render a legend pane from its linked figure's template request."""
+
+        stored = self._find_figure(legend.get("figure_id", ""))
+        if stored is None:
+            return chart_placeholder(
+                "The linked figure is missing.", error=True, kind="legend"
+            )
+        figure = self._effective_figure(stored)
+        query = self._figure_query(figure)
+        if isinstance(query, str):
+            return chart_placeholder(query, error=True, kind="legend")
+        params, _start, _end = query
+
+        render_legend = getattr(self.client, "render_legend_png", None)
+        template_payload = self._template_chart_payload(figure)
+        if render_legend is None or template_payload is None:
+            return chart_placeholder(
+                "Legend rendering is unavailable for this figure.",
+                error=True,
+                kind="legend",
+            )
+        _template, payload = template_payload
+        payload = dict(payload)
+        payload["hidden_channels"] = list(
+            legend.get("hidden_channels") or []
+        )
+        try:
+            image = render_legend(
+                self.session.token, params=params, payload=payload
+            )
+        except ReadApiError as exc:
+            return chart_placeholder(
+                f"Could not load legend: {exc.detail}",
+                error=True,
+                kind="legend",
+            )
+        if image is None:
+            return chart_placeholder(
+                "No legend entries in this range.", kind="legend"
+            )
+        return pn.pane.Image(image, sizing_mode="stretch_both")
+
     def _render_settings(self) -> pn.Card:
         self.settings_body = pn.Column(
             sizing_mode="stretch_width",
@@ -1437,7 +1872,11 @@ class DashboardShell:
         self._fill_settings()
         card = pn.Card(
             self.settings_body,
-            header=drawer_title("Figure settings"),
+            header=drawer_title(
+                "Legend settings"
+                if self._selected_legend_id is not None
+                else "Figure settings"
+            ),
             collapsed=self._settings_collapsed,
             header_background="#fff",
             header_color="#1d2433",
@@ -1469,6 +1908,9 @@ class DashboardShell:
         )
 
     def _settings_objects(self) -> list[Any]:
+        legend = self._selected_legend()
+        if legend is not None:
+            return self._legend_settings_objects(legend)
         stored = self._selected_figure()
         if stored is None:
             self.settings_title = None
@@ -1490,14 +1932,30 @@ class DashboardShell:
             self.settings_delete = None
             self.settings_confirm_delete = None
             self.settings_cancel_delete = None
+            self.settings_legend_title = None
+            self.settings_legend_figure = None
+            self.settings_legend_channels = {}
+            self.settings_legend_delete = None
+            self.settings_legend_confirm_delete = None
+            self.settings_legend_cancel_delete = None
             objects: list[Any] = []
             warning = self._catalog_warning()
             if warning is not None:
                 objects.append(warning)
             objects.append(
-                pn.pane.HTML('<p class="td-muted">Select a figure to edit it.</p>')
+                pn.pane.HTML(
+                    '<p class="td-muted">Select a figure or legend to edit it.</p>'
+                )
             )
             return objects
+
+        # A figure selection never shares the drawer with a legend selection.
+        self.settings_legend_title = None
+        self.settings_legend_figure = None
+        self.settings_legend_channels = {}
+        self.settings_legend_delete = None
+        self.settings_legend_confirm_delete = None
+        self.settings_legend_cancel_delete = None
 
         figure = self._effective_figure(stored)
         figure_id = stored["id"]
@@ -1815,6 +2273,201 @@ class DashboardShell:
             objects.insert(0, warning)
         return objects
 
+    def _legend_settings_objects(
+        self, legend: dict[str, Any]
+    ) -> list[Any]:
+        """Build the immediately-saved settings for one legend pane."""
+
+        self.settings_title = None
+        self.settings_x_label = None
+        self.settings_y_label = None
+        self.settings_chart_title = None
+        self.settings_chart_grid = None
+        self.settings_chart_aspect = None
+        self.settings_chart_xscale = None
+        self.settings_chart_yscale = None
+        self.settings_template_settings = {}
+        self.settings_start_date = None
+        self.settings_end_date = None
+        self.settings_template = None
+        self.settings_aggregation = None
+        self.settings_mapping = {}
+        self.settings_publish = None
+        self.settings_delete = None
+        self.settings_confirm_delete = None
+        self.settings_cancel_delete = None
+
+        legend_id = legend["id"]
+        message = pn.pane.HTML("", visible=False, sizing_mode="stretch_width")
+        self.settings_message = message
+
+        title = pn.widgets.TextInput(
+            label="Title",
+            value=self._legend_title(legend),
+            sizing_mode="stretch_width",
+        )
+        self.settings_legend_title = title
+
+        scene = (
+            scenes.find_scene(self._state, self._selected_scene_id)
+            if self._selected_scene_id is not None
+            else None
+        )
+        figures = scene["figures"] if scene is not None else []
+        figure_options = self._option_map(
+            [
+                (self._figure_title(figure), figure["id"])
+                for figure in figures
+            ]
+        )
+        current_figure = legend.get("figure_id")
+        if current_figure not in figure_options.values():
+            current_figure = next(
+                iter(figure_options.values()), legend.get("figure_id", "")
+            )
+        linked = pn.widgets.Select(
+            label="Linked figure",
+            options=figure_options,
+            value=current_figure,
+            sizing_mode="stretch_width",
+        )
+        self.settings_legend_figure = linked
+
+        hidden = set(legend.get("hidden_channels") or [])
+        channel_widgets: dict[str, pn.widgets.Checkbox] = {}
+        channel_objects: list[Any] = []
+        linked_figure = self._find_figure(str(legend.get("figure_id") or ""))
+        channels: tuple[str, ...] = LEGEND_CHANNELS
+        if linked_figure is not None:
+            channels = self._legend_channels_for(
+                self._effective_figure(linked_figure)
+            )
+        for channel in channels:
+            checkbox = pn.widgets.Checkbox(
+                label=LEGEND_CHANNEL_LABELS.get(channel, channel.title()),
+                value=channel not in hidden,
+                sizing_mode="stretch_width",
+            )
+            channel_widgets[channel] = checkbox
+            channel_objects.append(checkbox)
+        self.settings_legend_channels = channel_widgets
+
+        self.settings_legend_delete = None
+        self.settings_legend_confirm_delete = None
+        self.settings_legend_cancel_delete = None
+        if self._legend_delete_confirm_id == legend_id:
+            confirm = pn.widgets.Button(
+                label="Confirm delete",
+                color="danger",
+                sizing_mode="stretch_width",
+            )
+            cancel = pn.widgets.Button(
+                label="Cancel",
+                color="light",
+                sizing_mode="stretch_width",
+            )
+            confirm.on_click(self._on_confirm_delete_legend)
+            cancel.on_click(self._on_cancel_delete_legend)
+            self.settings_legend_confirm_delete = confirm
+            self.settings_legend_cancel_delete = cancel
+            delete_controls: list[Any] = [
+                pn.pane.HTML('<p class="td-muted">Delete this legend pane?</p>'),
+                confirm,
+                cancel,
+            ]
+        else:
+            delete = pn.widgets.Button(
+                label="Delete legend",
+                color="danger",
+                sizing_mode="stretch_width",
+            )
+            delete.on_click(self._on_request_delete_legend)
+            self.settings_legend_delete = delete
+            delete_controls = [delete]
+
+        def on_title(event: Any, target: str = legend_id) -> None:
+            if self._suspend_settings:
+                return
+            value = (event.new or "").strip()
+            if not value:
+                self._set_settings_message(
+                    "Legend title must not be blank.", error=True
+                )
+                return
+            self._save_legend(target, title=value)
+
+        def on_figure(event: Any, target: str = legend_id) -> None:
+            if self._suspend_settings or not event.new:
+                return
+            self._save_legend(target, figure_id=event.new)
+
+        def on_channel(
+            event: Any, channel: str, target: str = legend_id
+        ) -> None:
+            if self._suspend_settings:
+                return
+            hidden_channels = [
+                name
+                for name, widget in self.settings_legend_channels.items()
+                if not widget.value
+            ]
+            self._save_legend(target, hidden_channels=hidden_channels)
+
+        title.param.watch(on_title, "value")
+        linked.param.watch(on_figure, "value")
+        for channel, widget in channel_widgets.items():
+            widget.param.watch(
+                lambda event, name=channel, target=legend_id: on_channel(
+                    event, name, target
+                ),
+                "value",
+            )
+
+        objects: list[Any] = [
+            self._settings_heading("Legend settings"),
+            title,
+            linked,
+            self._settings_heading("Legend entries"),
+            pn.pane.HTML(
+                '<p class="td-muted">Uncheck a channel to hide its legend '
+                "group. The linked figure always keeps every series.</p>"
+            ),
+            *channel_objects,
+            *delete_controls,
+            message,
+        ]
+        warning = self._catalog_warning()
+        if warning is not None:
+            objects.insert(0, warning)
+        return objects
+
+    def _save_legend(self, legend_id: str, **changes: Any) -> None:
+        """Persist a legend-settings edit immediately, then refresh its card."""
+
+        scene_id = self._selected_scene_id
+        if scene_id is None:
+            return
+        try:
+            self._state, legend = self.store.mutate(
+                lambda data: scenes.update_legend(
+                    data, scene_id, legend_id, **changes
+                )
+            )
+        except (scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+
+        self._clear_notice()
+        card = self._legend_cards.get(legend_id)
+        if card is not None:
+            card.set_title(self._legend_title(legend))
+        if "figure_id" in changes:
+            # The linked figure decides which legend channels are available.
+            self._fill_settings()
+        if "figure_id" in changes or "hidden_channels" in changes:
+            self._refresh_legend_chart(legend_id)
+        self._set_settings_message("")
+
     @staticmethod
     def _template_setting_widget(field: dict[str, Any], value: Any) -> Any:
         """Build one control for a template's declared setting field."""
@@ -1999,6 +2652,7 @@ class DashboardShell:
         )
         self._fill_settings()
         self._refresh_figure_chart(figure_id)
+        self._refresh_linked_legends(figure_id)
 
     def _on_settings_aggregation_change(
         self, event: Any, figure_id: str
@@ -2194,6 +2848,7 @@ class DashboardShell:
         card = self._figure_cards.get(target_figure)
         if card is not None:
             card.set_chart(self._render_chart(figure))
+        self._refresh_linked_legends(target_figure)
         self._update_figure_indicators()
         self._set_settings_message("")
         self._notify("Published")
@@ -2303,7 +2958,40 @@ class DashboardShell:
             return
 
         self._selected_figure_id = None
+        self._selected_legend_id = None
         self._figure_delete_confirm_id = None
         self._drop_draft(figure_id)
+        self._clear_notice()
+        self.refresh()
+
+    def _on_request_delete_legend(self, event: Any = None) -> None:
+        if self._selected_legend_id is None:
+            return
+        self._legend_delete_confirm_id = self._selected_legend_id
+        self._fill_settings()
+
+    def _on_cancel_delete_legend(self, event: Any = None) -> None:
+        self._legend_delete_confirm_id = None
+        self._fill_settings()
+
+    def _on_confirm_delete_legend(self, event: Any = None) -> None:
+        self.delete_selected_legend()
+
+    def delete_selected_legend(self) -> None:
+        scene_id = self._selected_scene_id
+        legend_id = self._selected_legend_id
+        if scene_id is None or legend_id is None:
+            return
+
+        try:
+            self._state, _ = self.store.mutate(
+                lambda data: scenes.delete_legend(data, scene_id, legend_id)
+            )
+        except (scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+
+        self._selected_legend_id = None
+        self._legend_delete_confirm_id = None
         self._clear_notice()
         self.refresh()

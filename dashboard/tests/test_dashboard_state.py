@@ -572,3 +572,158 @@ def test_figure_date_range_is_valid() -> None:
         )
     )
     assert validate_state(document) == document
+
+
+def make_legend(
+    legend_id: str = "l1",
+    *,
+    figure_id: str = "f1",
+    **overrides: Any,
+) -> dict[str, Any]:
+    legend = {
+        "id": legend_id,
+        "title": "Legend",
+        "figure_id": figure_id,
+        "hidden_channels": [],
+        "layout": {"x": 0, "y": 3, "w": MIN_FIGURE_WIDTH, "h": MIN_FIGURE_HEIGHT},
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    legend.update(overrides)
+    return legend
+
+
+def test_legends_are_optional_and_normalize_to_an_empty_list(tmp_path) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    write_document(
+        tmp_path,
+        make_document(make_scene(figures=[make_figure("f1")])),
+    )
+
+    scene = store.load()["scenes"][0]
+
+    assert scene["legends"] == []
+
+
+def test_a_legend_without_hidden_channels_is_normalized_in_memory(
+    tmp_path,
+) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    legend = make_legend("l1")
+    del legend["hidden_channels"]
+    document = make_document(
+        make_scene(figures=[make_figure("f1")], legends=[legend])
+    )
+    write_document(tmp_path, document)
+
+    loaded = store.load()["scenes"][0]["legends"][0]
+
+    assert loaded["hidden_channels"] == []
+    assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) == document
+
+
+def test_normalize_legend_drops_unknown_and_duplicate_channels() -> None:
+    from transducer_dashboard.state import normalize_legend
+
+    normalized = normalize_legend(
+        make_legend(hidden_channels=["color", "color", "unknown", "marker"])
+    )
+
+    assert normalized["hidden_channels"] == ["color", "marker"]
+
+
+def test_rejects_a_legend_linked_to_an_unknown_figure(tmp_path) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    write_document(
+        tmp_path,
+        make_document(
+            make_scene(
+                figures=[make_figure("f1")],
+                legends=[make_legend("l1", figure_id="missing")],
+            )
+        ),
+    )
+
+    with pytest.raises(StateError, match="must reference a figure"):
+        store.load()
+
+
+def test_rejects_duplicate_legend_ids(tmp_path) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    write_document(
+        tmp_path,
+        make_document(
+            make_scene(
+                "s1",
+                figures=[make_figure("f1")],
+                legends=[make_legend("l1")],
+            ),
+            make_scene(
+                "s2",
+                figures=[make_figure("f2")],
+                legends=[make_legend("l1", figure_id="f2")],
+            ),
+        ),
+    )
+
+    with pytest.raises(StateError, match="duplicate"):
+        store.load()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"title": ""}, "non-empty string"),
+        ({"hidden_channels": "color"}, "must be a list"),
+        ({"hidden_channels": ["size"]}, "must be one of"),
+        ({"hidden_channels": ["color", "color"]}, "duplicate"),
+        ({"layout": {"x": 0, "y": 0, "w": 0, "h": 2}}, "at least 1"),
+        ({"layout": {"x": 0, "y": 0, "w": 3}}, "missing keys"),
+        ({"extra": True}, "unknown keys"),
+    ],
+)
+def test_rejects_invalid_legend_fields(
+    tmp_path, overrides: dict[str, Any], match: str
+) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    write_document(
+        tmp_path,
+        make_document(
+            make_scene(
+                figures=[make_figure("f1")],
+                legends=[make_legend(**overrides)],
+            )
+        ),
+    )
+
+    with pytest.raises(StateError, match=match):
+        store.load()
+
+
+def test_a_figure_and_a_legend_cannot_both_be_selected(tmp_path) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    write_document(
+        tmp_path,
+        make_document(
+            make_scene(
+                figures=[make_figure("f1")],
+                legends=[make_legend("l1")],
+            ),
+            ui={
+                "alice": {
+                    "selected_scene_id": "s1",
+                    "selected_figure_id": "f1",
+                    "selected_legend_id": "l1",
+                }
+            },
+        ),
+    )
+
+    with pytest.raises(StateError, match="cannot select"):
+        store.load()

@@ -56,6 +56,13 @@ class ChartRenderRequest(BaseModel):
     template_settings: dict[str, Any] = Field(default_factory=dict)
 
 
+class LegendRenderRequest(ChartRenderRequest):
+    """A chart request plus the legend channels the pane leaves out."""
+
+    hidden_channels: list[str] = Field(default_factory=list)
+    fontsize: float = 9.0
+
+
 # User-facing mapping names mapped to curated-view columns. Only these columns
 # can become a chart's Color mapping, so the value can never be raw SQL.
 GROUP_BY_COLUMNS = {
@@ -970,26 +977,31 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return template, mapping, chart_settings, template_settings
 
-    @router.post("/charts/render.png")
-    def render_chart(
+    def _template_chart_rows(
         payload: ChartRenderRequest,
+        *,
         start: str,
         end: str,
-        points: int = Query(2000),
-        tz: str = "local",
-        aggregation: str = "mean",
-        series_id: int | None = None,
-        serial: str | None = None,
-        channel: int | None = None,
-        identification: str | None = None,
-        unit: str | None = None,
-        location_id: int | None = None,
-        location: str | None = None,
-        data_kind: str | None = None,
-        conn: Connection = Depends(get_conn),
-    ) -> Response:
-        """Render a template's declared mappings over legacy ``/points`` buckets."""
-
+        points: int,
+        tz: str,
+        aggregation: str,
+        series_id: int | None,
+        serial: str | None,
+        channel: int | None,
+        identification: str | None,
+        unit: str | None,
+        location_id: int | None,
+        location: str | None,
+        data_kind: str | None,
+        conn: Connection,
+    ) -> tuple[
+        str,
+        dict[str, str],
+        dict[str, Any],
+        dict[str, Any],
+        int,
+        list[dict[str, Any]],
+    ]:
         if tz not in TZ_CHOICES:
             raise HTTPException(status_code=400, detail="tz must be local or utc")
         if aggregation not in AGGREGATE_FUNCTIONS:
@@ -1001,7 +1013,54 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
         template, mapping, chart_settings, template_settings = _validate_chart_request(
             payload
         )
+        query = grouped_points(
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            group_by=geofig_charts.group_column_for_mapping(mapping),
+            y="value",
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+        return (
+            template,
+            mapping,
+            chart_settings,
+            template_settings,
+            points,
+            query["data"],
+        )
 
+    def _template_cache_key(
+        *,
+        template: str,
+        mapping: dict[str, str],
+        chart_settings: dict[str, Any],
+        template_settings: dict[str, Any],
+        aggregation: str,
+        start: str,
+        end: str,
+        points: int,
+        tz: str,
+        series_id: int | None,
+        serial: str | None,
+        channel: int | None,
+        identification: str | None,
+        unit: str | None,
+        location_id: int | None,
+        location: str | None,
+        data_kind: str | None,
+        extra: dict[str, Any] | None = None,
+    ) -> str:
         cache_params: dict[str, Any] = {
             "template": template,
             "mapping": mapping,
@@ -1022,20 +1081,45 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             "data_kind": data_kind,
             "site_timezone": settings.site_timezone,
         }
-        cache_key = json.dumps(
+        if extra:
+            cache_params.update(extra)
+        return json.dumps(
             cache_params, sort_keys=True, separators=(",", ":"), default=str
         )
-        cached, hit = _chart_cache_get(cache_key)
-        if hit:
-            return _chart_response(cached)
 
-        query = grouped_points(
+    @router.post("/charts/render.png")
+    def render_chart(
+        payload: ChartRenderRequest,
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> Response:
+        """Render a template's declared mappings over legacy ``/points`` buckets."""
+
+        (
+            template,
+            mapping,
+            chart_settings,
+            template_settings,
+            points,
+            rows,
+        ) = _template_chart_rows(
+            payload,
             start=start,
             end=end,
             points=points,
             tz=tz,
-            group_by=geofig_charts.group_column_for_mapping(mapping),
-            y="value",
             aggregation=aggregation,
             series_id=series_id,
             serial=serial,
@@ -1047,7 +1131,30 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             data_kind=data_kind,
             conn=conn,
         )
-        rows = query["data"]
+
+        cache_key = _template_cache_key(
+            template=template,
+            mapping=mapping,
+            chart_settings=chart_settings,
+            template_settings=template_settings,
+            aggregation=aggregation,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+        )
+        cached, hit = _chart_cache_get(cache_key)
+        if hit:
+            return _chart_response(cached)
+
         if not rows:
             _chart_cache_put(cache_key, None)
             return _chart_response(None)
@@ -1072,6 +1179,201 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=500, detail="chart rendering failed") from exc
         _chart_cache_put(cache_key, image)
         return _chart_response(image)
+
+    def _legend_options(
+        payload: LegendRenderRequest,
+    ) -> tuple[tuple[str, ...], float]:
+        try:
+            hidden = geofig_charts.normalize_hidden_channels(
+                payload.hidden_channels
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        fontsize = float(payload.fontsize)
+        if not math.isfinite(fontsize) or not (
+            geofig_charts.MIN_LEGEND_FONT_SIZE
+            <= fontsize
+            <= geofig_charts.MAX_LEGEND_FONT_SIZE
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "fontsize must be between "
+                    f"{geofig_charts.MIN_LEGEND_FONT_SIZE} and "
+                    f"{geofig_charts.MAX_LEGEND_FONT_SIZE}"
+                ),
+            )
+        return hidden, fontsize
+
+    @router.post("/charts/legend.png")
+    def render_legend_chart(
+        payload: LegendRenderRequest,
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> Response:
+        """Render the legend of a template chart without the chart itself."""
+
+        hidden, fontsize = _legend_options(payload)
+        (
+            template,
+            mapping,
+            chart_settings,
+            template_settings,
+            points,
+            rows,
+        ) = _template_chart_rows(
+            payload,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+        cache_key = _template_cache_key(
+            template=template,
+            mapping=mapping,
+            chart_settings=chart_settings,
+            template_settings=template_settings,
+            aggregation=aggregation,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            extra={
+                "kind": "legend",
+                "hidden_channels": list(hidden),
+                "fontsize": fontsize,
+            },
+        )
+        cached, hit = _chart_cache_get(cache_key)
+        if hit:
+            return _chart_response(cached)
+
+        if not rows:
+            _chart_cache_put(cache_key, None)
+            return _chart_response(None)
+        try:
+            image = geofig_charts.render_legend_png(
+                rows,
+                site_timezone=settings.site_timezone,
+                template=template,
+                mapping=mapping,
+                settings=chart_settings,
+                template_settings=template_settings,
+                hidden_channels=hidden,
+                fontsize=fontsize,
+            )
+        except NotImplementedError as exc:
+            # Polar templates reject axis-scale assignment; that is a request
+            # problem, not an internal renderer failure.
+            raise HTTPException(
+                status_code=400,
+                detail="chart settings are not supported by this template",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            logger.exception("legend rendering failed")
+            raise HTTPException(
+                status_code=500, detail="legend rendering failed"
+            ) from exc
+        _chart_cache_put(cache_key, image)
+        return _chart_response(image)
+
+    @router.post("/charts/legend")
+    def legend_chart(
+        payload: LegendRenderRequest,
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> dict[str, Any]:
+        """Return a linked figure's legend groups and supported channels."""
+
+        hidden, _ = _legend_options(payload)
+        (
+            template,
+            mapping,
+            chart_settings,
+            template_settings,
+            _points,
+            rows,
+        ) = _template_chart_rows(
+            payload,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+        if not rows:
+            return {"channels": [], "groups": []}
+        try:
+            return geofig_charts.legend_model(
+                rows,
+                site_timezone=settings.site_timezone,
+                template=template,
+                mapping=mapping,
+                settings=chart_settings,
+                template_settings=template_settings,
+                hidden_channels=hidden,
+            )
+        except NotImplementedError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="chart settings are not supported by this template",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            logger.exception("legend inspection failed")
+            raise HTTPException(
+                status_code=500, detail="legend inspection failed"
+            ) from exc
 
     @router.get("/results/points")
     def result_points(

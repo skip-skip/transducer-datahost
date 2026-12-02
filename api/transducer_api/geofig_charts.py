@@ -24,8 +24,14 @@ MIN_HEIGHT = 160
 MAX_HEIGHT = 1600
 
 # The dashboard shows one figure per image. Legends used to be appended as a
-# second image below that figure, so leave them out for now.
+# second image below that figure; they now live in their own linked legend pane.
 INCLUDE_CHART_LEGEND = False
+
+# Categorical legend channels a legend pane can hide. The linked figure always
+# keeps every series and every channel.
+LEGEND_CHANNELS = ("color", "marker", "style")
+MIN_LEGEND_FONT_SIZE = 5.0
+MAX_LEGEND_FONT_SIZE = 20.0
 
 # Generic chart settings shared by every template.
 ASPECT_RATIOS = {
@@ -514,22 +520,12 @@ def validate_template_settings(
     return cleaned
 
 
-def render_png(
-    rows: list[dict[str, Any]],
-    *,
-    site_timezone: str,
-    template: str,
+def _renderer_settings(
     mapping: dict[str, str],
-    settings: dict[str, Any] | None = None,
-    template_settings: dict[str, Any] | None = None,
-) -> bytes | None:
-    """Render bucketed rows with any supported geofig template."""
-
-    frame = frame_from_mapping(rows, site_timezone=site_timezone, mapping=mapping)
-    if frame is None:
-        return None
+    settings: dict[str, Any] | None,
+    template_settings: dict[str, Any] | None,
+) -> dict[str, Any]:
     options = normalize_settings(settings)
-    engine = _engine()
     x_types = DATA_COLUMNS_BY_KEY.get(mapping.get("x", ""), {}).get("types", ())
     renderer_settings: dict[str, Any] = {
         "figsize": (options["width"] / 100.0, options["height"] / 100.0),
@@ -549,12 +545,84 @@ def render_png(
     # Template-specific values are validated against the template description
     # before they reach the renderer, and intentionally override shared values.
     renderer_settings.update(template_settings or {})
+    return renderer_settings
+
+
+def _build_specs(
+    frame: Any,
+    *,
+    engine: dict[str, Any],
+    template: str,
+    mapping: dict[str, str],
+    settings: dict[str, Any] | None,
+    template_settings: dict[str, Any] | None,
+) -> list[Any]:
+    return engine["build_template_specs"](
+        frame,
+        template,
+        mapping=mapping,
+        settings=_renderer_settings(mapping, settings, template_settings),
+    )
+
+
+def _image_png(image: Any, engine: dict[str, Any]) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def normalize_hidden_channels(values: Any) -> tuple[str, ...]:
+    """Return a de-duplicated tuple of hidden legend channels."""
+
+    if values is None:
+        return ()
+    if not isinstance(values, (list, tuple)):
+        raise ValueError("hidden_channels must be a list")
+    hidden: list[str] = []
+    for value in values:
+        if value not in LEGEND_CHANNELS:
+            allowed = ", ".join(LEGEND_CHANNELS)
+            raise ValueError(f"hidden_channels must be among {allowed}")
+        if value not in hidden:
+            hidden.append(value)
+    return tuple(hidden)
+
+
+def _legend_accumulator(
+    specs: list[Any],
+    *,
+    engine: dict[str, Any],
+    channels: tuple[str, ...] | list[str],
+) -> Any:
+    accumulator = engine["LegendAccumulator"](channels=channels)
+    for spec in specs:
+        accumulator.add_from_spec(spec)
+    return accumulator
+
+
+def render_png(
+    rows: list[dict[str, Any]],
+    *,
+    site_timezone: str,
+    template: str,
+    mapping: dict[str, str],
+    settings: dict[str, Any] | None = None,
+    template_settings: dict[str, Any] | None = None,
+) -> bytes | None:
+    """Render bucketed rows with any supported geofig template."""
+
+    frame = frame_from_mapping(rows, site_timezone=site_timezone, mapping=mapping)
+    if frame is None:
+        return None
+    engine = _engine()
     with _RENDER_LOCK:
-        specs = engine["build_template_specs"](
+        specs = _build_specs(
             frame,
-            template,
+            engine=engine,
+            template=template,
             mapping=mapping,
-            settings=renderer_settings,
+            settings=settings,
+            template_settings=template_settings,
         )
         return _png_from_specs(
             specs,
@@ -562,6 +630,111 @@ def render_png(
             legend=INCLUDE_CHART_LEGEND
             and bool(group_columns_for_mapping(mapping)),
         )
+
+
+def render_legend_png(
+    rows: list[dict[str, Any]],
+    *,
+    site_timezone: str,
+    template: str,
+    mapping: dict[str, str],
+    settings: dict[str, Any] | None = None,
+    template_settings: dict[str, Any] | None = None,
+    hidden_channels: Any = None,
+    fontsize: float = 9.0,
+) -> bytes | None:
+    """Render only the legend groups produced by the linked figure's specs."""
+
+    frame = frame_from_mapping(rows, site_timezone=site_timezone, mapping=mapping)
+    if frame is None:
+        return None
+    hidden = normalize_hidden_channels(hidden_channels)
+    visible = tuple(channel for channel in LEGEND_CHANNELS if channel not in hidden)
+    if not visible:
+        return None
+    if not MIN_LEGEND_FONT_SIZE <= fontsize <= MAX_LEGEND_FONT_SIZE:
+        raise ValueError(
+            f"fontsize must be between {MIN_LEGEND_FONT_SIZE} and "
+            f"{MAX_LEGEND_FONT_SIZE}"
+        )
+    engine = _engine()
+    with _RENDER_LOCK:
+        specs = _build_specs(
+            frame,
+            engine=engine,
+            template=template,
+            mapping=mapping,
+            settings=settings,
+            template_settings=template_settings,
+        )
+        accumulator = _legend_accumulator(specs, engine=engine, channels=visible)
+        if not accumulator.groups:
+            return None
+        figure = engine["MatplotlibRenderer"]().render_legend(
+            accumulator, fontsize=fontsize
+        )
+        try:
+            image = _figure_image(figure, engine)
+            png = _image_png(image, engine)
+        finally:
+            engine["plt"].close(figure)
+    return png if png.startswith(PNG_SIGNATURE) else None
+
+
+def legend_model(
+    rows: list[dict[str, Any]],
+    *,
+    site_timezone: str,
+    template: str,
+    mapping: dict[str, str],
+    settings: dict[str, Any] | None = None,
+    template_settings: dict[str, Any] | None = None,
+    hidden_channels: Any = None,
+) -> dict[str, Any]:
+    """Return the legend groups and the channels the linked figure supports."""
+
+    frame = frame_from_mapping(rows, site_timezone=site_timezone, mapping=mapping)
+    if frame is None:
+        return {"channels": [], "groups": []}
+    hidden = normalize_hidden_channels(hidden_channels)
+    visible = tuple(channel for channel in LEGEND_CHANNELS if channel not in hidden)
+    engine = _engine()
+    with _RENDER_LOCK:
+        specs = _build_specs(
+            frame,
+            engine=engine,
+            template=template,
+            mapping=mapping,
+            settings=settings,
+            template_settings=template_settings,
+        )
+        available: list[str] = []
+        for channel in LEGEND_CHANNELS:
+            probe = _legend_accumulator(
+                specs, engine=engine, channels=(channel,)
+            )
+            if probe.groups:
+                available.append(channel)
+        accumulator = _legend_accumulator(specs, engine=engine, channels=visible)
+        groups = [
+            {
+                "column": group.column,
+                "entries": [
+                    {
+                        "label": entry.label,
+                        "marker": entry.marker,
+                        "color": entry.color,
+                        "linestyle": entry.linestyle,
+                        "alpha": entry.alpha,
+                        "width": entry.width,
+                        "subgroup": entry.subgroup,
+                    }
+                    for entry in group.entries
+                ],
+            }
+            for group in accumulator.groups
+        ]
+    return {"channels": available, "groups": groups}
 
 
 def render_timeseries_png(
@@ -625,10 +798,13 @@ __all__ = [
     "DATA_COLUMNS_BY_KEY",
     "DEFAULT_TEMPLATE",
     "GeofigUnavailable",
-    "MIN_HEIGHT",
-    "MIN_WIDTH",
+    "LEGEND_CHANNELS",
+    "MAX_LEGEND_FONT_SIZE",
     "MAX_HEIGHT",
     "MAX_WIDTH",
+    "MIN_HEIGHT",
+    "MIN_LEGEND_FONT_SIZE",
+    "MIN_WIDTH",
     "PNG_SIGNATURE",
     "X_COLUMNS",
     "Y_COLUMNS",
@@ -638,7 +814,10 @@ __all__ = [
     "frame_from_rows",
     "group_column_for_mapping",
     "group_columns_for_mapping",
+    "legend_model",
+    "normalize_hidden_channels",
     "normalize_settings",
+    "render_legend_png",
     "render_png",
     "render_timeseries_png",
     "validate_mapping",

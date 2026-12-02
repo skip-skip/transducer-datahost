@@ -1,3 +1,4 @@
+import inspect
 import sys
 from datetime import timedelta
 from types import SimpleNamespace
@@ -967,3 +968,342 @@ def test_render_endpoint_returns_a_real_geofig_png() -> None:
 
     assert response.status_code == 200
     assert response.content.startswith(geofig_charts.PNG_SIGNATURE)
+
+
+def test_normalize_hidden_channels_deduplicates_and_validates() -> None:
+    assert geofig_charts.normalize_hidden_channels(None) == ()
+    assert geofig_charts.normalize_hidden_channels(
+        ["color", "color", "marker"]
+    ) == ("color", "marker")
+
+    with pytest.raises(ValueError, match="must be a list"):
+        geofig_charts.normalize_hidden_channels("color")
+    with pytest.raises(ValueError, match="must be among"):
+        geofig_charts.normalize_hidden_channels(["size"])
+
+
+def test_render_legend_png_returns_none_without_points() -> None:
+    assert (
+        geofig_charts.render_legend_png(
+            [],
+            site_timezone=SITE_TZ,
+            template="timeseries",
+            mapping={"x": "ts", "y": "value"},
+        )
+        is None
+    )
+
+
+def test_render_legend_png_returns_none_when_every_channel_is_hidden(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        geofig_charts, "frame_from_mapping", lambda *args, **kwargs: object()
+    )
+
+    assert (
+        geofig_charts.render_legend_png(
+            [{"ts": "2026-11-10T00:00:00", "value": 1.0}],
+            site_timezone=SITE_TZ,
+            template="timeseries",
+            mapping={"x": "ts", "y": "value", "color": "identification"},
+            hidden_channels=list(geofig_charts.LEGEND_CHANNELS),
+        )
+        is None
+    )
+
+
+def test_render_legend_png_rejects_an_out_of_range_fontsize(monkeypatch) -> None:
+    monkeypatch.setattr(
+        geofig_charts, "frame_from_mapping", lambda *args, **kwargs: object()
+    )
+
+    with pytest.raises(ValueError, match="fontsize must be between"):
+        geofig_charts.render_legend_png(
+            [{"ts": "2026-11-10T00:00:00", "value": 1.0}],
+            site_timezone=SITE_TZ,
+            template="timeseries",
+            mapping={"x": "ts", "y": "value"},
+            fontsize=99,
+        )
+
+
+def test_legend_endpoints_require_a_token() -> None:
+    client = TestClient(create_app(make_settings()))
+
+    for path in ("/charts/legend.png", "/charts/legend"):
+        response = client.post(path, params=chart_params(), json=render_body())
+        assert response.status_code == 401
+
+
+def test_legend_endpoint_rejects_unknown_hidden_channels() -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/legend.png",
+        params=chart_params(),
+        json=render_body(hidden_channels=["size"]),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert "hidden_channels" in response.json()["detail"]
+
+
+def test_legend_endpoint_rejects_an_out_of_range_fontsize() -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/legend.png",
+        params=chart_params(),
+        json=render_body(fontsize=99),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert "fontsize" in response.json()["detail"]
+
+
+def test_legend_endpoint_returns_204_when_there_are_no_points(
+    monkeypatch,
+) -> None:
+    stub_template_description(monkeypatch)
+    client = TestClient(create_app(make_settings()))
+
+    response = client.post(
+        "/charts/legend.png",
+        params=chart_params(),
+        json=render_body(),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 204
+    assert response.headers["cache-control"] == "private, max-age=60"
+
+
+def test_legend_endpoint_streams_a_rendered_png(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+    captured: dict[str, Any] = {}
+
+    def fake_render(*args, **kwargs):
+        captured.update(kwargs)
+        return PNG
+
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "render_legend_png", fake_render)
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/legend.png",
+        params=chart_params(),
+        json=render_body(hidden_channels=["marker", "marker"], fontsize=12),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    assert response.content == PNG
+    assert captured["hidden_channels"] == ("marker",)
+    assert captured["fontsize"] == 12
+    assert captured["mapping"] == {
+        "x": "ts",
+        "y": "value",
+        "color": "identification",
+    }
+
+
+def test_legend_endpoint_cache_key_includes_hidden_channels(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+    calls: list[dict[str, Any]] = []
+
+    def fake_render(*args, **kwargs):
+        calls.append(kwargs)
+        return PNG
+
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "render_legend_png", fake_render)
+    client = TestClient(create_app(make_settings(rows)))
+
+    for hidden in (["color"], ["marker"]):
+        response = client.post(
+            "/charts/legend.png",
+            params=chart_params(),
+            json=render_body(hidden_channels=hidden),
+            headers=auth_headers(),
+        )
+        assert response.status_code == 200
+
+    assert len(calls) == 2
+    assert [call["hidden_channels"] for call in calls] == [("color",), ("marker",)]
+
+
+def test_legend_endpoint_hides_renderer_errors(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("renderer exploded")
+
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "render_legend_png", fail)
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/legend.png",
+        params=chart_params(),
+        json=render_body(),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "legend rendering failed"}
+
+
+def test_legend_endpoint_rejects_unsupported_chart_settings(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+
+    def fail(*args, **kwargs):
+        raise NotImplementedError("The xscale cannot be set on a polar plot")
+
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "render_legend_png", fail)
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/legend.png",
+        params=chart_params(),
+        json=render_body(settings={"title": "Level", "xscale": "log"}),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": "chart settings are not supported by this template"
+    }
+
+
+def test_legend_model_endpoint_returns_groups_and_channels(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+    expected = {
+        "channels": ["color", "marker"],
+        "groups": [{"column": "color", "entries": []}],
+    }
+    captured: dict[str, Any] = {}
+
+    def fake_model(*args, **kwargs):
+        captured.update(kwargs)
+        return expected
+
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "legend_model", fake_model)
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/legend",
+        params=chart_params(),
+        json=render_body(hidden_channels=["style"]),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == expected
+    assert captured["hidden_channels"] == ("style",)
+
+
+def test_legend_model_endpoint_rejects_unsupported_chart_settings(
+    monkeypatch,
+) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+
+    def fail(*args, **kwargs):
+        raise NotImplementedError("The xscale cannot be set on a polar plot")
+
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "legend_model", fail)
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/legend",
+        params=chart_params(),
+        json=render_body(settings={"title": "Level", "xscale": "log"}),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": "chart settings are not supported by this template"
+    }
+
+
+def test_legend_model_endpoint_is_empty_without_points(monkeypatch) -> None:
+    stub_template_description(monkeypatch)
+    client = TestClient(create_app(make_settings()))
+
+    response = client.post(
+        "/charts/legend",
+        params=chart_params(),
+        json=render_body(),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"channels": [], "groups": []}
+
+
+def legend_engine_available() -> bool:
+    """Return whether the installed geofig supports legend channel filters."""
+
+    try:
+        from geofig_engine.renderers.matplotlib.legend import LegendAccumulator
+    except ImportError:
+        return False
+    return "channels" in inspect.signature(LegendAccumulator.__init__).parameters
+
+
+def test_render_legend_png_produces_a_real_geofig_png() -> None:
+    pytest.importorskip("geofig_engine")
+    if not legend_engine_available():
+        pytest.skip("geofig legend channel filters are unavailable")
+    rows = [
+        {"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"},
+        {"ts": "2026-11-10T01:00:00", "value": 2.0, "group": "a"},
+        {"ts": "2026-11-10T02:00:00", "value": 3.0, "group": "b"},
+        {"ts": "2026-11-10T03:00:00", "value": 4.0, "group": "b"},
+    ]
+
+    image = geofig_charts.render_legend_png(
+        rows,
+        site_timezone=SITE_TZ,
+        template="timeseries",
+        mapping={"x": "ts", "y": "value", "color": "identification"},
+        hidden_channels=["marker"],
+    )
+
+    assert image is not None
+    assert image.startswith(geofig_charts.PNG_SIGNATURE)
+
+
+def test_legend_model_reports_the_channels_a_figure_supports() -> None:
+    pytest.importorskip("geofig_engine")
+    if not legend_engine_available():
+        pytest.skip("geofig legend channel filters are unavailable")
+    rows = [
+        {"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"},
+        {"ts": "2026-11-10T02:00:00", "value": 3.0, "group": "b"},
+    ]
+
+    model = geofig_charts.legend_model(
+        rows,
+        site_timezone=SITE_TZ,
+        template="timeseries",
+        mapping={"x": "ts", "y": "value", "color": "identification"},
+    )
+
+    assert "color" in model["channels"]
+    assert model["channels"] == [
+        channel
+        for channel in geofig_charts.LEGEND_CHANNELS
+        if channel in model["channels"]
+    ]
+    assert model["groups"]
