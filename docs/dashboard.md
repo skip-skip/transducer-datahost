@@ -524,7 +524,7 @@ Automated coverage in `dashboard/tests` for the current design:
   handling.
 - Dev fixtures, the demo seed, and the prod-like login path.
 
-Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 603
+Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 604
 tests with 5 skips using `geofig-engine==0.8.4`. `ruff check api dashboard ingest`,
 `mypy dashboard/transducer_dashboard`, `mypy transducer_api` (from `api/`), and
 `pip check` are clean. Browser verification remains in the checklist below.
