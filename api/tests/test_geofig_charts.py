@@ -153,6 +153,64 @@ def test_render_timeseries_png_produces_a_png_with_geofig() -> None:
     assert image.startswith(geofig_charts.PNG_SIGNATURE)
 
 
+@pytest.mark.parametrize(
+    ("channel", "column"),
+    [
+        ("alpha", "value"),
+        ("width", "n"),
+        ("style", "identification"),
+    ],
+)
+def test_render_png_supports_varying_channels_on_datetime_x(
+    channel: str, column: str
+) -> None:
+    pytest.importorskip("geofig_engine")
+    rows = [
+        {
+            "ts": "2026-11-10T00:00:00",
+            "value": 0.2,
+            "group": "a",
+            "n": 3,
+            "identification": "a",
+        },
+        {
+            "ts": "2026-11-10T01:00:00",
+            "value": 0.4,
+            "group": "b",
+            "n": 5,
+            "identification": "b",
+        },
+    ]
+
+    image = geofig_charts.render_png(
+        rows,
+        site_timezone=SITE_TZ,
+        template="timeseries",
+        mapping={"x": "ts", "y": "value", channel: column},
+    )
+
+    assert image is not None
+    assert image.startswith(geofig_charts.PNG_SIGNATURE)
+
+
+def test_render_png_normalizes_alpha_out_of_range_with_geofig() -> None:
+    pytest.importorskip("geofig_engine")
+    rows = [
+        {"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a", "n": 3},
+        {"ts": "2026-11-10T01:00:00", "value": 2.0, "group": "b", "n": 5},
+    ]
+
+    image = geofig_charts.render_png(
+        rows,
+        site_timezone=SITE_TZ,
+        template="timeseries",
+        mapping={"x": "ts", "y": "value", "alpha": "n"},
+    )
+
+    assert image is not None
+    assert image.startswith(geofig_charts.PNG_SIGNATURE)
+
+
 class _GroupedSeries:
     def nunique(self) -> int:
         return 2

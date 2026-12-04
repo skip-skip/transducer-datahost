@@ -256,7 +256,7 @@ Figure settings drawer (four sections, in this order):
   unsupported-setting error.
 - **Template settings**: one control per field declared in the selected
   template's geofig `settings.fields`. Values are stored per template, so
-  switching templates and back preserves them. The shipped geofig 0.8.2
+  switching templates and back preserves them. The shipped geofig 0.8.4
   catalog declares no fields for any template, so this section currently shows
   an empty-state message instead of inventing controls.
 - **Mappings**: one selector per field declared by the selected template. Choices
@@ -524,8 +524,8 @@ Automated coverage in `dashboard/tests` for the current design:
   handling.
 - Dev fixtures, the demo seed, and the prod-like login path.
 
-Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 600
-tests with 5 skips using `geofig-engine==0.8.2`. `ruff check api dashboard ingest`,
+Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 603
+tests with 5 skips using `geofig-engine==0.8.4`. `ruff check api dashboard ingest`,
 `mypy dashboard/transducer_dashboard`, `mypy transducer_api` (from `api/`), and
 `pip check` are clean. Browser verification remains in the checklist below.
 

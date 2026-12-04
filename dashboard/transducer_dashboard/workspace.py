@@ -2069,7 +2069,7 @@ class DashboardShell:
         self.settings_aggregation = aggregation
 
         # Template-specific controls come from the catalog's settings.fields.
-        # Geofig 0.8.2 declares none, so show an honest empty state.
+        # Geofig 0.8.4 declares none, so show an honest empty state.
         self.settings_template_settings = {}
         template_setting_widgets: list[Any] = []
         for field in chart_templates.setting_fields(self._catalog, template.value):

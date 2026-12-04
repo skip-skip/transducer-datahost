@@ -476,7 +476,7 @@ def validate_template_settings(
 ) -> dict[str, Any]:
     """Validate values for a template's declared ``settings.fields``.
 
-    Geofig 0.8.2 ships an empty field list for every template, so this is a
+    Geofig 0.8.4 ships an empty field list for every template, so this is a
     forward-compatible seam: unknown keys are rejected rather than passed into
     the renderer, and a required field falls back to its declared default.
     """

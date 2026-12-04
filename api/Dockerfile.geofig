@@ -41,7 +41,7 @@ RUN python -m pip install /app/api \
     && python -m pip install --no-deps \
         --index-url https://test.pypi.org/simple/ \
         --extra-index-url https://pypi.org/simple/ \
-        "geofig-engine[full]==0.8.2" \
+        "geofig-engine[full]==0.8.4" \
     && python -m pip check \
     && useradd --create-home --uid 10001 appuser
 
