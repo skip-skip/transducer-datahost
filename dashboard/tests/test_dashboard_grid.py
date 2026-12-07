@@ -461,3 +461,94 @@ def test_sync_state_never_publishes_a_partial_layout() -> None:
     # The server reacts to an empty state by clearing the stored layout, so a
     # snapshot must only be sent once the grid has picked up every item.
     assert "items.length !== gridstack.getGridItems().length" in render
+
+
+def test_apply_spans_moves_a_card_and_publishes_a_patch() -> None:
+    grid = SceneGrid(ncols=GRID_COLUMNS, nrows=6, height=grid_height(6))
+    first = FigureCard(make_figure("fig-1"), on_select=lambda figure_id: None)
+    second = FigureCard(make_figure("fig-2"), on_select=lambda figure_id: None)
+    grid[0:2, 0:3] = first
+    grid[0:2, 3:6] = second
+
+    grid.apply_spans([(first, {"x": 6, "y": 4, "w": 3, "h": 2})])
+
+    assert grid.objects[(4, 6, 6, 9)] is first
+    assert grid.objects[(0, 3, 2, 6)] is second
+    payload = json.loads(grid.remote_layout)
+    assert payload["items"] == [
+        {"id": str(id(first)), "x": 6, "y": 4, "w": 3, "h": 2}
+    ]
+
+
+def test_apply_spans_swaps_two_cards_without_a_collision() -> None:
+    grid = SceneGrid(ncols=GRID_COLUMNS, nrows=6, height=grid_height(6))
+    first = FigureCard(make_figure("fig-1"), on_select=lambda figure_id: None)
+    second = FigureCard(make_figure("fig-2"), on_select=lambda figure_id: None)
+    grid[0:2, 0:3] = first
+    grid[0:2, 3:6] = second
+
+    grid.apply_spans(
+        [
+            (first, {"x": 3, "y": 0, "w": 3, "h": 2}),
+            (second, {"x": 0, "y": 0, "w": 3, "h": 2}),
+        ]
+    )
+
+    assert grid.objects[(0, 3, 2, 6)] is first
+    assert grid.objects[(0, 0, 2, 3)] is second
+    assert len(grid.objects) == 2
+
+
+def test_apply_spans_leaves_everything_alone_on_a_collision() -> None:
+    grid = SceneGrid(ncols=GRID_COLUMNS, nrows=6, height=grid_height(6))
+    first = FigureCard(make_figure("fig-1"), on_select=lambda figure_id: None)
+    second = FigureCard(make_figure("fig-2"), on_select=lambda figure_id: None)
+    grid[0:2, 0:3] = first
+    grid[0:2, 3:6] = second
+
+    grid.apply_spans([(first, {"x": 3, "y": 0, "w": 3, "h": 2})])
+
+    assert grid.objects[(0, 0, 2, 3)] is first
+    assert grid.objects[(0, 3, 2, 6)] is second
+    assert grid.remote_layout == ""
+
+
+def test_apply_spans_ignores_a_card_that_is_no_longer_on_the_grid() -> None:
+    grid = SceneGrid(ncols=GRID_COLUMNS, nrows=6, height=grid_height(6))
+    card = FigureCard(make_figure(), on_select=lambda figure_id: None)
+
+    grid.apply_spans([(card, {"x": 3, "y": 0, "w": 3, "h": 2})])
+
+    assert grid.objects == {}
+    assert grid.remote_layout == ""
+
+
+def test_remove_card_drops_only_that_card() -> None:
+    grid = SceneGrid(ncols=GRID_COLUMNS, nrows=6, height=grid_height(6))
+    first = FigureCard(make_figure("fig-1"), on_select=lambda figure_id: None)
+    second = FigureCard(make_figure("fig-2"), on_select=lambda figure_id: None)
+    grid[0:2, 0:3] = first
+    grid[0:2, 3:6] = second
+
+    grid.remove_card(first)
+
+    assert first not in grid.objects.values()
+    assert grid.objects[(0, 3, 2, 6)] is second
+
+
+def test_remove_card_ignores_an_unknown_card() -> None:
+    grid = SceneGrid(ncols=GRID_COLUMNS, nrows=6, height=grid_height(6))
+    card = FigureCard(make_figure(), on_select=lambda figure_id: None)
+
+    grid.remove_card(card)
+
+    assert grid.objects == {}
+
+
+def test_the_remote_layout_script_skips_local_gestures() -> None:
+    script = SceneGrid._scripts["remote_layout"]
+
+    assert "state.dragging || state.resizing" in script
+    assert "gs.update(el, {x: item.x, y: item.y, w: item.w, h: item.h})" in script
+    assert "state.sync_item_geometry()" in script
+    assert "view.invalidate_layout()" in script

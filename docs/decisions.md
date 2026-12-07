@@ -788,3 +788,54 @@ queue integration, and `/results/points` endpoint are implemented locally; the l
   [roadmap](roadmap.md#phase-10--unified-results-schema), and
   [ADR-005](#adr-005-store-timestamps-as-naive-local-time) for the historical timestamp
   decision.
+
+
+---
+
+## ADR-030: Push dashboard card changes over the existing Panel WebSocket
+
+**Status:** Accepted; implemented
+
+**Context:** Each dashboard browser session is a Panel/Bokeh document with its own
+server-side `DashboardShell`. The shared scene state is versioned JSON on a volume,
+and a mutation by one session is invisible to the others until they reload. Reload is
+slow and loses in-progress drafts. The documented deployment runs one uvicorn worker,
+so every live session is reachable in the same process. Adding a second channel (SSE,
+polling, or Redis) would duplicate the socket each session already holds and add
+infrastructure for a single-process problem.
+
+**Decision:** Add a process-wide `ChangeBroker` and push typed card events through
+each session's Bokeh `Document`.
+
+- `CardChanged(scene_id, kind, item_id, fields)` covers figure and legend create
+  (`created`), delete (`deleted`), figure publish (`content`), and legend field edits.
+  A figure delete also covers the linked legends the store cascades away.
+- `LayoutChanged(scene_id, layouts)` carries the complete GridStack snapshot after a
+  drag or resize. GridStack reflow can move cards the user did not touch, so the whole
+  snapshot is authoritative.
+- `SceneDeleted(scene_id)` lets a session viewing the deleted scene fall back and lets
+  every session drop the stale tray tab.
+- The broker keeps weak references to shells and their documents, suppresses the
+  origin session, coalesces pending events per item, and schedules one
+  `Document.add_next_tick_callback` flush per session. A session destroyed callback
+  unregisters it. Shells built without a document receive synchronously, which keeps
+  direct construction and tests unchanged.
+- On flush the shell reloads state once, syncs card membership by diff, applies only
+  the relevant chart renders, and patches the live grid through a new
+  `remote_layout` param. Local drafts and their baselines survive a remote publish, so
+  the existing conflict modal still governs overlapping writes. Layout patches are
+  ignored while a local gesture is active, preserving last-write-wins.
+- Scene create and rename, and per-user selection, still follow the existing reload
+  path because they do not change a card.
+
+**Consequences:**
+
+- Two sessions see each other's card changes without polling or a new endpoint, and
+  only the affected card re-renders.
+- The design depends on the one-worker constraint; multiple workers would need an
+  external fan-out such as Redis pub/sub.
+- Chart rendering still runs synchronously in the receiving session's document
+  callback, matching the existing render path; a burst of publishes costs one render
+  per changed figure after coalescing.
+- In-flight local drafts are never overwritten, but a remote change to fields a draft
+  also edits still resolves through the publish-conflict modal, not a silent merge.

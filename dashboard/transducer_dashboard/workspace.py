@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import html
 import json
+from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
 
@@ -37,6 +38,13 @@ from .grid import (
     chart_placeholder,
     empty_chart_placeholder,
     grid_height,
+)
+from .notifications import (
+    CardChanged,
+    ChangeBroker,
+    ChangeEvent,
+    LayoutChanged,
+    SceneDeleted,
 )
 from .read_client import ReadApiError, ReadClient
 from .settings import DashboardSettings
@@ -302,11 +310,14 @@ class DashboardShell:
         client: ReadClient,
         session: Session,
         settings: DashboardSettings,
+        broker: ChangeBroker | None = None,
     ) -> None:
         self.store = store
         self.client = client
         self.session = session
         self.settings = settings
+        self._broker = broker
+        self._document = pn.state.curdoc
 
         self._state: dict[str, Any] = {}
         self._selected_scene_id: str | None = None
@@ -423,6 +434,8 @@ class DashboardShell:
         self._load()
         self._load_catalog()
         self.refresh()
+        if self._broker is not None:
+            self._broker.register(self, self._document)
 
     # -- public read-only state -------------------------------------------
 
@@ -667,6 +680,7 @@ class DashboardShell:
         self._selected_legend_id = None
         self._delete_confirm = False
         self._clear_notice()
+        self._publish_change(SceneDeleted(scene_id))
         self.refresh()
 
     def toggle_scenes_tray(self, event: Any = None) -> None:
@@ -878,6 +892,15 @@ class DashboardShell:
     ) -> None:
         """Show a new figure or legend without rebuilding the whole shell."""
 
+        if self._selected_scene_id is not None:
+            self._publish_change(
+                CardChanged(
+                    self._selected_scene_id,
+                    "legend" if kind == "legend" else "figure",
+                    item["id"],
+                    frozenset({"created"}),
+                )
+            )
         if kind == "legend":
             self._selected_figure_id = None
             self._selected_legend_id = item["id"]
@@ -1004,6 +1027,13 @@ class DashboardShell:
         except (scenes.SceneError, StateError) as exc:
             self._recover(str(exc))
             return
+
+        self._publish_change(
+            LayoutChanged(
+                scene_id,
+                tuple((item_id, dict(layout)) for item_id, layout in layouts.items()),
+            )
+        )
 
     def _selected_figure(self) -> dict[str, Any] | None:
         if self._selected_scene_id is None or self._selected_figure_id is None:
@@ -1211,6 +1241,8 @@ class DashboardShell:
             and self._pending_publish[1] not in existing
         ):
             self._pending_publish = None
+            if self.conflict_modal is not None:
+                self.conflict_modal.open = False
 
     def _update_selection(self) -> None:
         for figure_id, figure_card in self._figure_cards.items():
@@ -1343,6 +1375,242 @@ class DashboardShell:
         self._delete_confirm = False
         self._notify(message, error=True)
         self.refresh()
+
+    # -- live updates ------------------------------------------------------
+
+    def _publish_change(self, event: ChangeEvent) -> None:
+        if self._broker is not None:
+            self._broker.publish(event, origin=self)
+
+    def _schedule_document(self, callback: Any) -> None:
+        if self._document is None:
+            callback()
+            return
+        try:
+            self._document.add_next_tick_callback(callback)
+        except Exception:
+            # The session may have gone away between delivery and the follow-up
+            # chart load. A reconnect rebuilds from state.
+            return
+
+    def on_remote_changes(self, events: Sequence[ChangeEvent]) -> None:
+        """Apply a batch of changes made by another live session."""
+
+        if not events:
+            return
+        try:
+            self._state = self.store.load()
+        except StateError as exc:
+            self._notify(f"Could not apply a live update: {exc}", error=True)
+            return
+
+        self._prune_drafts()
+
+        deleted_scenes = {
+            event.scene_id
+            for event in events
+            if isinstance(event, SceneDeleted)
+        }
+        if self._selected_scene_id in deleted_scenes:
+            self._remote_scene_deleted(self._selected_scene_id)
+            return
+        if deleted_scenes:
+            # Another scene disappeared. Its cards are off-screen, but the
+            # scene tray lists every scene, so rebuild to drop the stale tab.
+            self.refresh()
+            return
+        if self._selected_scene_id is None:
+            return
+        scene = scenes.find_scene(self._state, self._selected_scene_id)
+        if scene is None:
+            self._remote_scene_deleted(self._selected_scene_id)
+            return
+
+        relevant = [
+            event
+            for event in events
+            if event.scene_id == self._selected_scene_id
+        ]
+        if not relevant:
+            return
+
+        added_figures, added_legends, removed, selection_changed = (
+            self._sync_scene_cards(scene)
+        )
+
+        figure_content: set[str] = set()
+        legend_changes: dict[str, set[str]] = {}
+        layout_entries: list[tuple[str, dict[str, int]]] = []
+        for event in relevant:
+            if isinstance(event, CardChanged):
+                if event.kind == "figure":
+                    if (
+                        "content" in event.fields
+                        and event.item_id in self._figure_cards
+                        and event.item_id not in added_figures
+                    ):
+                        figure_content.add(event.item_id)
+                elif (
+                    event.item_id in self._legend_cards
+                    and event.item_id not in added_legends
+                ):
+                    legend_changes.setdefault(event.item_id, set()).update(
+                        event.fields
+                    )
+            elif isinstance(event, LayoutChanged):
+                layout_entries.extend(event.layouts)
+
+        for figure_id in sorted(figure_content):
+            self._apply_remote_figure(figure_id)
+        for legend_id, fields in legend_changes.items():
+            self._apply_remote_legend(legend_id, fields)
+        if layout_entries:
+            self._apply_remote_layout(layout_entries)
+
+        for figure_id in sorted(added_figures):
+            self._schedule_document(
+                lambda figure_id=figure_id: self._refresh_figure_chart(figure_id)
+            )
+        for legend_id in sorted(added_legends):
+            self._schedule_document(
+                lambda legend_id=legend_id: self._refresh_legend_chart(legend_id)
+            )
+
+        if added_figures or added_legends or removed:
+            objects = list(self._view.objects)
+            if objects:
+                objects[0] = self._render_header()
+                self._view.objects = objects
+        if selection_changed or added_figures or added_legends:
+            self._update_selection()
+
+    def _remote_scene_deleted(self, scene_id: str) -> None:
+        previous = self._selected_scene_id
+        self._selected_scene_id = self._resolve_scene(None)
+        self._selected_figure_id = None
+        self._selected_legend_id = None
+        self._delete_confirm = False
+        self._figure_delete_confirm_id = None
+        self._legend_delete_confirm_id = None
+        self._cancel_pending_publish()
+        if previous == scene_id:
+            self._notify("This scene was deleted by another user.", error=True)
+        self.refresh()
+
+    def _sync_scene_cards(
+        self, scene: dict[str, Any]
+    ) -> tuple[set[str], set[str], bool, bool]:
+        """Match the live cards to the scene state; return added/removed info."""
+
+        figures = {figure["id"]: figure for figure in scene["figures"]}
+        legends = {
+            legend["id"]: legend for legend in scene.get("legends", [])
+        }
+
+        removed_figures = [
+            figure_id
+            for figure_id in self._figure_cards
+            if figure_id not in figures
+        ]
+        removed_legends = [
+            legend_id
+            for legend_id in self._legend_cards
+            if legend_id not in legends
+        ]
+        for figure_id in removed_figures:
+            figure_card = self._figure_cards.pop(figure_id)
+            self._grid_item_ids.pop(str(id(figure_card)), None)
+            if self._grid is not None:
+                self._grid.remove_card(figure_card)
+        for legend_id in removed_legends:
+            legend_card = self._legend_cards.pop(legend_id)
+            self._grid_item_ids.pop(str(id(legend_card)), None)
+            if self._grid is not None:
+                self._grid.remove_card(legend_card)
+
+        selection_changed = False
+        if self._selected_figure_id in removed_figures:
+            self._selected_figure_id = None
+            selection_changed = True
+        if self._selected_legend_id in removed_legends:
+            self._selected_legend_id = None
+            selection_changed = True
+        if self._figure_delete_confirm_id in removed_figures:
+            self._figure_delete_confirm_id = None
+            selection_changed = True
+        if self._legend_delete_confirm_id in removed_legends:
+            self._legend_delete_confirm_id = None
+            selection_changed = True
+
+        added_figures = {
+            figure_id
+            for figure_id in figures
+            if figure_id not in self._figure_cards
+        }
+        added_figures = {
+            figure_id
+            for figure_id in added_figures
+            if self._append_figure_card(figures[figure_id])
+        }
+        added_legends = {
+            legend_id
+            for legend_id in legends
+            if legend_id not in self._legend_cards
+        }
+        added_legends = {
+            legend_id
+            for legend_id in added_legends
+            if self._append_legend_card(legends[legend_id])
+        }
+
+        removed = bool(removed_figures or removed_legends)
+        return added_figures, added_legends, removed, selection_changed
+
+    def _apply_remote_figure(self, figure_id: str) -> None:
+        stored = self._find_figure(figure_id)
+        card = self._figure_cards.get(figure_id)
+        if stored is None or card is None:
+            return
+        effective = self._effective_figure(stored)
+        card.set_title(self._figure_title(effective))
+        card.set_chart(self._render_chart(effective))
+        self._refresh_linked_legends(figure_id)
+        if figure_id in self._drafts:
+            self._notify(
+                "Another user changed this figure; your unpublished changes "
+                "are still here."
+            )
+            self._update_figure_indicators()
+        elif self._selected_figure_id == figure_id:
+            self._fill_settings()
+            self._update_publish_button()
+
+    def _apply_remote_legend(self, legend_id: str, fields: set[str]) -> None:
+        stored = self._find_legend(legend_id)
+        card = self._legend_cards.get(legend_id)
+        if stored is None or card is None:
+            return
+        card.set_title(self._legend_title(stored))
+        if not fields or fields & {"figure_id", "hidden_channels", "content"}:
+            self._refresh_legend_chart(legend_id)
+        if self._selected_legend_id == legend_id:
+            self._fill_settings()
+
+    def _apply_remote_layout(
+        self, layouts: Sequence[tuple[str, dict[str, int]]]
+    ) -> None:
+        if self._grid is None:
+            return
+        entries: list[tuple[Any, dict[str, int]]] = []
+        for item_id, layout in layouts:
+            figure_card = self._figure_cards.get(item_id)
+            if figure_card is not None:
+                entries.append((figure_card, layout))
+                continue
+            legend_card = self._legend_cards.get(item_id)
+            if legend_card is not None:
+                entries.append((legend_card, layout))
+        self._grid.apply_spans(entries)
 
     # -- rendering ---------------------------------------------------------
 
@@ -2467,6 +2735,14 @@ class DashboardShell:
         if "figure_id" in changes or "hidden_channels" in changes:
             self._refresh_legend_chart(legend_id)
         self._set_settings_message("")
+        self._publish_change(
+            CardChanged(
+                scene_id,
+                "legend",
+                legend_id,
+                frozenset(changes),
+            )
+        )
 
     @staticmethod
     def _template_setting_widget(field: dict[str, Any], value: Any) -> Any:
@@ -2852,6 +3128,14 @@ class DashboardShell:
         self._update_figure_indicators()
         self._set_settings_message("")
         self._notify("Published")
+        self._publish_change(
+            CardChanged(
+                target_scene,
+                "figure",
+                target_figure,
+                frozenset({"content"}),
+            )
+        )
 
     # -- publish conflict modal --------------------------------------------
 
@@ -2962,6 +3246,9 @@ class DashboardShell:
         self._figure_delete_confirm_id = None
         self._drop_draft(figure_id)
         self._clear_notice()
+        self._publish_change(
+            CardChanged(scene_id, "figure", figure_id, frozenset({"deleted"}))
+        )
         self.refresh()
 
     def _on_request_delete_legend(self, event: Any = None) -> None:
@@ -2994,4 +3281,7 @@ class DashboardShell:
         self._selected_legend_id = None
         self._legend_delete_confirm_id = None
         self._clear_notice()
+        self._publish_change(
+            CardChanged(scene_id, "legend", legend_id, frozenset({"deleted"}))
+        )
         self.refresh()

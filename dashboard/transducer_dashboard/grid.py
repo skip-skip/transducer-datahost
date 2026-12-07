@@ -15,7 +15,7 @@ Their ribbon button is both the selection control and the drag handle.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from html import escape
 from typing import Any
 
@@ -384,6 +384,14 @@ class SceneGrid(pn.layout.GridStack):
         doc=(
             "JSON span and kind painted on empty cells, consumed once by the "
             "shell."
+        ),
+    )
+
+    remote_layout = param.String(
+        default="",
+        doc=(
+            "JSON patch of card positions applied by another session. The "
+            "sequence lets repeated identical layouts still move the browser."
         ),
     )
 
@@ -883,10 +891,17 @@ class SceneGrid(pn.layout.GridStack):
         // stylesheet is missing. Drags skip the active card so the drag helper
         // can place it freely. Resizes snap the active card too; the stylesheet
         // rules keyed on gs-w/gs-h hold the box between cell crossings.
+        state.dragging = false
+        state.resizing = false
+        // The gesture flags live on the move callbacks rather than
+        // dragstart/resizestart: those start handlers are deliberately unused
+        // here because clearing item geometry on them blanked the canvas.
         gridstack.on('drag', (event, el) => {
+          state.dragging = true
           sync_item_geometry(el || event.target)
         })
         gridstack.on('resize', () => {
+          state.resizing = true
           sync_item_geometry()
           // GridStack only emits this when the snapped span changes, which is
           // exactly when the stretched chart image needs to be re-measured.
@@ -896,10 +911,12 @@ class SceneGrid(pn.layout.GridStack):
           sync_item_geometry()
         })
         gridstack.on('dragstop', (event, el) => {
+          state.dragging = false
           sync_item_geometry()
           sync_state()
         })
         gridstack.on('resizestop', (event, el) => {
+          state.resizing = false
           sync_item_geometry()
           sync_state()
           settle_resize()
@@ -949,6 +966,36 @@ class SceneGrid(pn.layout.GridStack):
           state.apply_lock(data.locked)
         }
         """,
+        "remote_layout": """
+        if (!state.gridstack || !data.remote_layout) {
+          return
+        }
+        // A local gesture owns the geometry until it finishes. Its dragstop
+        // publishes the local layout, which is the documented last write.
+        if (state.dragging || state.resizing) {
+          return
+        }
+        let payload
+        try {
+          payload = JSON.parse(data.remote_layout)
+        } catch (error) {
+          return
+        }
+        const gs = state.gridstack
+        for (const item of payload.items || []) {
+          const el = gs.el && gs.el.querySelector(
+            '.grid-stack-item[data-id="' + item.id + '"]'
+          )
+          if (!el) {
+            continue
+          }
+          gs.update(el, {x: item.x, y: item.y, w: item.w, h: item.h})
+        }
+        if (state.sync_item_geometry) {
+          state.sync_item_geometry()
+        }
+        view.invalidate_layout()
+        """,
     }
 
     def __init__(self, **params: Any) -> None:
@@ -956,6 +1003,70 @@ class SceneGrid(pn.layout.GridStack):
         self._figure_span_handler: (
             Callable[[str, int, int, int, int], Any] | None
         ) = None
+        self._remote_seq = 0
+
+    def remove_card(self, card: Any) -> None:
+        """Remove one card from the live grid, if it is still present."""
+
+        key = next(
+            (key for key, obj in self.objects.items() if obj is card), None
+        )
+        if key is None:
+            return
+        objects = dict(self.objects)
+        del objects[key]
+        self.objects = objects
+
+    def apply_spans(
+        self, spans: Iterable[tuple[Any, Mapping[str, int]]]
+    ) -> None:
+        """Move cards to server-authoritative spans without recreating them."""
+
+        objects = dict(self.objects)
+        current = {id(obj): key for key, obj in objects.items()}
+        moves: list[tuple[Any, tuple[int, int, int, int]]] = []
+        for card, layout in spans:
+            old = current.get(id(card))
+            if old is None:
+                continue
+            new = (
+                int(layout["y"]),
+                int(layout["x"]),
+                int(layout["y"]) + int(layout["h"]),
+                int(layout["x"]) + int(layout["w"]),
+            )
+            if old != new:
+                moves.append((card, new))
+        if not moves:
+            return
+
+        # Remove every moved card first so a simultaneous swap cannot collide,
+        # then verify the target spans are free before changing anything.
+        final = dict(objects)
+        for card, _ in moves:
+            final.pop(current[id(card)], None)
+        for card, key in moves:
+            if key in final:
+                return
+            final[key] = card
+        self.objects = final
+
+        self._remote_seq += 1
+        self.remote_layout = json.dumps(
+            {
+                "seq": self._remote_seq,
+                "items": [
+                    {
+                        "id": str(id(card)),
+                        "x": key[1],
+                        "y": key[0],
+                        "w": key[3] - key[1],
+                        "h": key[2] - key[0],
+                    }
+                    for card, key in moves
+                ],
+            }
+        )
 
     def set_span_handler(
         self, handler: Callable[[str, int, int, int, int], Any]

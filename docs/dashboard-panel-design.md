@@ -649,6 +649,58 @@ grid is discarded. The selected scene is stored in per-user UI state.
   overwriting silently.
 - Backup and restore remain file-copy operations on the volume.
 
+### Live card updates
+
+Every mutation that changes a card on the grid is pushed to the other live
+sessions instead of waiting for a reload. The transport is the Panel/Bokeh
+WebSocket each session already has: `notifications.ChangeBroker` holds a weak
+reference to each `DashboardShell` and its Bokeh `Document`, queues events per
+session, and schedules one `Document.add_next_tick_callback` flush at a time.
+There is no SSE endpoint, polling loop, Redis, or second worker.
+
+Events are typed:
+
+- `CardChanged(scene_id, kind, item_id, fields)` — a figure or legend was
+  created (`created`), deleted (`deleted`), published (`content`), or edited
+  (the changed legend field names). A figure delete also covers the linked
+  legends the store cascades away.
+- `LayoutChanged(scene_id, layouts)` — the complete GridStack snapshot after a
+  drag or resize.
+- `SceneDeleted(scene_id)` — a scene and its cards disappeared.
+
+The broker skips the session that published the event, coalesces queued events
+per item, and drops everything for a scene that was deleted in the same batch.
+`Document.on_session_destroyed` unregisters a closed session. A shell created
+outside a server session (`pn.state.curdoc is None`) receives events
+synchronously, which keeps direct construction in tests simple.
+
+On flush, `DashboardShell.on_remote_changes` reloads the shared state once,
+prunes drafts for figures that vanished, and then:
+
+- diffs the selected scene's card membership, appending missing cards and
+  removing stale ones. This single path covers create, delete, cascaded legend
+  deletion, and missed events;
+- re-renders only the figure whose content event arrived, then refreshes its
+  linked legends. A session with an unpublished draft keeps that draft and its
+  baseline, previews the merged figure, and still opens the publish-conflict
+  modal when the draft is published;
+- updates a legend title without re-rendering its image, and re-renders it only
+  when `figure_id` or `hidden_channels` changed;
+- applies layout patches to the live `SceneGrid` by moving the Python-side
+  `objects` keys and sending one `remote_layout` JavaScript patch. A patch is
+  ignored mid-gesture so the local dragstop remains the last write;
+- clears a selection or delete confirmation whose card disappeared;
+- when the selected scene was deleted, falls back to the first remaining
+  scene. A deletion elsewhere just refreshes the scene tray.
+
+Card creation, deletion, and scene deletion change only the affected card or
+tray entry; publishing and legend edits render only the affected chart. Without
+a broker (direct `DashboardShell` construction) behavior is unchanged.
+
+Because the broker lives in the process, live updates assume the documented
+single uvicorn worker. Multiple workers would each have their own subscriber
+table and would not see each other's events.
+
 ## 10. Security
 
 - No `POSTGRES_*` environment variables in the dashboard container.
@@ -678,6 +730,12 @@ Automated:
   legend models, authentication, and cache tests.
 - Workspace image-pane, empty-data, failed-chart, legend creation, channel
   toggles, linked-figure switching, and legend delete tests.
+- Broker coalescing, origin suppression, deferred document flushes, synchronous
+  no-document delivery, and session-destroyed cleanup.
+- Two-session live-update tests for figure and legend create, figure and legend
+  delete (including linked-legend cascade), publish, draft preservation and
+  conflict, legend title and channel edits, layout moves, scene delete, and
+  non-selected-scene isolation.
 
 Manual browser checklist:
 
@@ -707,6 +765,17 @@ Manual browser checklist:
 11. No `POSTGRES_*` variables in the dashboard container.
 12. No external CDN requests; the page works under the final CSP.
 13. `state.json` backup and restore work.
+14. Open two browsers on the same scene. Create a figure in one; the other adds
+    exactly that card without reloading. Publish a change in one; the other
+    updates that figure and its linked legends only.
+15. In one browser delete a figure, a legend, and the selected scene; the other
+    removes the matching cards, clears a selection that pointed at them, and
+    falls back to the first remaining scene for a deleted scene.
+16. In one browser drag a card; the other moves it without re-rendering its
+    chart. Change a legend title and then a legend channel in one browser; the
+    other updates the title without re-rendering and re-renders only on the
+    channel change. Hold a local drag in the other browser while a remote move
+    arrives; releasing the drag leaves the last local position.
 
 The `node --check` step is removed because there is no dashboard JavaScript
 asset.

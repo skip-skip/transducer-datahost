@@ -523,8 +523,12 @@ Automated coverage in `dashboard/tests` for the current design:
   selection, legend channel discovery, and `ReadClient` `204`/invalid-PNG
   handling.
 - Dev fixtures, the demo seed, and the prod-like login path.
+- Live-update broker coalescing, origin suppression, deferred flushes, and
+  session cleanup, plus two-session tests for create, delete (including linked
+  legends), publish with draft preservation, legend edits, layout moves, and
+  scene delete.
 
-Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 604
+Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 629
 tests with 5 skips using `geofig-engine==0.8.4`. `ruff check api dashboard ingest`,
 `mypy dashboard/transducer_dashboard`, `mypy transducer_api` (from `api/`), and
 `pip check` are clean. Browser verification remains in the checklist below.
@@ -576,7 +580,17 @@ Manual browser checklist:
     source-map fetches from local bundle comments, not code loads.
 16. Confirm the console has no `EvalError` and no blocked `blob:` script, and that
     `/login` still returns the strict CSP without `'unsafe-eval'`.
-17. Test backup and restore of the volume.
+17. Open the same scene in two browsers. Create a figure in one; the other adds
+    only that card. Publish a change in one; the other updates that figure and
+    its linked legends and leaves other charts alone.
+18. Delete a figure, a legend, and the viewed scene in one browser; the other
+    removes the matching cards, clears a selection that pointed at them, and
+    falls back to the first remaining scene.
+19. Drag a card in one browser; the other moves it without re-rendering. Edit a
+    legend title (no chart re-render) and then a legend channel (that legend
+    re-renders). While one browser is mid-drag, move the same card in the other;
+    releasing the local drag leaves the last local position.
+20. Test backup and restore of the volume.
 
 ## 9. Boundaries
 

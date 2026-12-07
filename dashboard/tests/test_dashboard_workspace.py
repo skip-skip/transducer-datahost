@@ -9,6 +9,7 @@ import pytest
 from transducer_dashboard import chart_templates, scenes, time_windows
 from transducer_dashboard.auth import Session
 from transducer_dashboard.grid import GRID_BACKGROUND
+from transducer_dashboard.notifications import ChangeBroker
 from transducer_dashboard.read_client import ReadApiError
 from transducer_dashboard.settings import DashboardSettings
 from transducer_dashboard.state import (
@@ -188,6 +189,7 @@ def make_shell(
     default_window_days: int = 7,
     max_range_days: int = 430,
     client: FakeReadClient | None = None,
+    broker=None,
 ) -> tuple[DashboardShell, StateStore]:
     store = StateStore(tmp_path)
     store.ensure()
@@ -204,6 +206,7 @@ def make_shell(
         client or FakeReadClient(),  # type: ignore[arg-type]
         Session(label=label, token=token),
         settings,
+        broker,
     )
     return shell, store
 
@@ -2415,3 +2418,261 @@ def test_publishing_a_figure_refreshes_its_legend_panes(tmp_path) -> None:
 
     assert len(shell.client.legend_calls) > calls_before
     assert isinstance(shell.legend_cards[legend["id"]].chart, pn.pane.Image)
+
+def test_a_remote_create_appends_only_the_new_card(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    shell_a.create_scene()
+    first = shell_a.create_figure(0, 0)
+    assert first is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    existing = shell_b.figure_cards[first["id"]]
+
+    second = shell_a.create_figure(3, 0)
+
+    assert second is not None
+    assert second["id"] in shell_b.figure_cards
+    assert shell_b.figure_cards[first["id"]] is existing
+    assert "2 figures" in shell_b.header.object
+
+
+def test_a_remote_legend_create_appends_the_legend_card(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    shell_a.create_scene()
+    shell_a.create_figure(0, 0)
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+
+    assert legend is not None
+    assert legend["id"] in shell_b.legend_cards
+    assert "1 legend" in shell_b.header.object
+
+
+def test_a_remote_figure_delete_removes_its_cards_and_selection(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=FakeReadClient(api_catalog())
+    )
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    shell_b.select_figure(figure["id"])
+
+    shell_a.select_figure(figure["id"])
+    shell_a.delete_selected_figure()
+
+    assert figure["id"] not in shell_b.figure_cards
+    assert legend["id"] not in shell_b.legend_cards
+    assert shell_b.selected_figure_id is None
+    assert shell_b.selected_legend_id is None
+    assert "0 figures" in shell_b.header.object
+
+
+def test_a_remote_legend_delete_removes_only_that_card(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=FakeReadClient(api_catalog())
+    )
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    shell_b.select_legend(legend["id"])
+
+    shell_a.select_legend(legend["id"])
+    shell_a.delete_selected_legend()
+
+    assert legend["id"] not in shell_b.legend_cards
+    assert figure["id"] in shell_b.figure_cards
+    assert shell_b.selected_legend_id is None
+
+
+def test_a_remote_publish_rerenders_only_the_figure_card(tmp_path) -> None:
+    broker = ChangeBroker()
+    client_a = FakeReadClient(api_catalog())
+    client_b = FakeReadClient(api_catalog())
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=client_a
+    )
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+    configure_and_publish(shell_a, title="Original")
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker, client=client_b)
+    before = len(client_b.render_calls)
+
+    shell_a.settings_title.value = "Changed remotely"
+    shell_a.settings_publish.clicks += 1
+
+    assert shell_b.figure_cards[figure["id"]].ribbon.label == "Changed remotely"
+    assert len(client_b.render_calls) == before + 1
+
+
+def test_a_remote_publish_preserves_a_local_draft_and_still_conflicts(
+    tmp_path,
+) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+    configure_and_publish(shell_a, title="Original")
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    shell_b.select_figure(figure["id"])
+    shell_b.settings_title.value = "From Bob"
+
+    shell_a.settings_title.value = "From Alice"
+    shell_a.settings_publish.clicks += 1
+
+    assert shell_b.has_unpublished_changes(figure["id"]) is True
+    assert shell_b.figure_cards[figure["id"]].ribbon.label == "From Bob"
+    assert shell_b._draft_baselines[figure["id"]][0] == "Original"
+
+    shell_b.settings_publish.clicks += 1
+
+    assert shell_b.conflict_modal is not None
+    assert shell_b.conflict_modal.open is True
+
+
+def test_a_remote_legend_title_edit_does_not_rerender_its_chart(tmp_path) -> None:
+    broker = ChangeBroker()
+    client_a = FakeReadClient(api_catalog())
+    client_b = FakeReadClient(api_catalog())
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=client_a
+    )
+    shell_a.create_scene()
+    shell_a.create_figure(0, 0)
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker, client=client_b)
+    before = len(client_b.legend_calls)
+
+    shell_a.settings_legend_title.value = "Sites"
+
+    assert shell_b.legend_cards[legend["id"]].ribbon.label == "Sites"
+    assert len(client_b.legend_calls) == before
+
+
+def test_a_remote_legend_channel_edit_rerenders_its_chart(tmp_path) -> None:
+    broker = ChangeBroker()
+    client_a = FakeReadClient(api_catalog())
+    client_b = FakeReadClient(api_catalog())
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=client_a
+    )
+    shell_a.create_scene()
+    shell_a.create_figure(0, 0)
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker, client=client_b)
+    before = len(client_b.legend_calls)
+
+    shell_a.settings_legend_channels["marker"].value = False
+
+    assert len(client_b.legend_calls) == before + 1
+    assert shell_b.legend_cards[legend["id"]].chart is not None
+
+
+def test_a_remote_layout_move_moves_the_card_without_rendering(tmp_path) -> None:
+    broker = ChangeBroker()
+    client_a = FakeReadClient(api_catalog())
+    client_b = FakeReadClient(api_catalog())
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=client_a
+    )
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker, client=client_b)
+    before = len(client_b.render_calls)
+
+    shell_a.apply_grid_state(
+        grid_items(shell_a, {figure["id"]: {"x": 6, "y": 0, "w": 3, "h": 2}})
+    )
+
+    assert shell_b.grid is not None
+    assert (0, 6, 2, 9) in shell_b.grid.objects
+    assert shell_b.grid.remote_layout
+    assert len(client_b.render_calls) == before
+
+
+def test_a_remote_scene_delete_falls_back_to_a_remaining_scene(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    first = shell_a.create_scene(name="First")
+    assert first is not None
+    second = shell_a.create_scene(name="Second")
+    assert second is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    shell_b.select_scene(second["id"])
+
+    shell_a.select_scene(second["id"])
+    shell_a.confirm_delete_scene()
+
+    assert shell_b.selected_scene_id == first["id"]
+    assert "First" in shell_b.header.object
+    assert "Second" not in shell_b.header.object
+
+def test_a_remote_scene_delete_elsewhere_drops_its_tray_tab(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    first = shell_a.create_scene(name="First")
+    assert first is not None
+    second = shell_a.create_scene(name="Second")
+    assert second is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    shell_b.select_scene(first["id"])
+    assert second["id"] in shell_b.scene_buttons
+
+    shell_a.select_scene(second["id"])
+    shell_a.confirm_delete_scene()
+
+    assert second["id"] not in shell_b.scene_buttons
+    assert first["id"] in shell_b.scene_buttons
+    assert shell_b.selected_scene_id == first["id"]
+
+
+def test_a_remote_change_in_another_scene_leaves_the_view_alone(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    first = shell_a.create_scene(name="First")
+    assert first is not None
+
+    shell_b, _ = make_shell(
+        tmp_path, label="bob", broker=broker, client=FakeReadClient(api_catalog())
+    )
+    shell_b.select_scene(first["id"])
+    before = len(shell_b.client.render_calls)
+
+    second = shell_a.create_scene(name="Second")
+    assert second is not None
+    shell_a.create_figure(0, 0)
+
+    assert shell_b.selected_scene_id == first["id"]
+    assert len(shell_b.client.render_calls) == before
+    # Scene create is not broadcast, so the tray only changes on the next
+    # explicit refresh; the canvas stays on the selected scene.
+    assert "First" in shell_b.header.object

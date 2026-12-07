@@ -283,3 +283,29 @@ def test_build_view_rejects_an_invalid_cookie(tmp_path) -> None:
     view = build(tmp_path, {COOKIE_NAME: "not-a-signed-cookie"})
 
     assert "Sign in" in html_text(view)
+
+
+def test_create_app_exposes_the_change_broker(tmp_path) -> None:
+    from transducer_dashboard.notifications import ChangeBroker
+
+    client = make_client(tmp_path)
+
+    assert isinstance(client.app.state.change_broker, ChangeBroker)
+
+
+def test_build_view_registers_the_shell_with_the_broker(tmp_path) -> None:
+    from transducer_dashboard.notifications import ChangeBroker
+
+    codec = SessionCodec("x" * 32, 60)
+    broker = ChangeBroker()
+    view = build_view(
+        {COOKIE_NAME: codec.dump("alice", "good")},
+        codec,
+        make_store(tmp_path),
+        FakeReadClient(),
+        make_settings(tmp_path),
+        broker,
+    )
+
+    assert "Signed in as" in html_text(view)
+    assert len(broker._subscribers) == 1

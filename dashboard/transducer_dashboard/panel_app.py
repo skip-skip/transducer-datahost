@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 import panel as pn
 
 from .auth import SessionCodec
+from .notifications import ChangeBroker
 from .read_client import ReadClient
 from .settings import DashboardSettings
 from .state import StateStore
@@ -31,12 +32,13 @@ def build_view(
     store: StateStore,
     client: ReadClient,
     settings: DashboardSettings,
+    broker: ChangeBroker | None = None,
 ) -> pn.Column:
     """Render the sign-in page or the scene workspace for the request's session."""
     session = codec.from_cookies(cookies)
     if session is None:
         return _sign_in_view()
-    return DashboardShell(store, client, session, settings).view
+    return DashboardShell(store, client, session, settings, broker).view
 
 
 def create_panel_app(
@@ -44,10 +46,13 @@ def create_panel_app(
     codec: SessionCodec,
     store: StateStore,
     client: ReadClient,
+    broker: ChangeBroker | None = None,
 ) -> Callable[[], pn.Column]:
     """Build the Panel application callable served by FastAPI."""
 
     def app() -> pn.Column:
-        return build_view(pn.state.cookies, codec, store, client, settings)
+        return build_view(
+            pn.state.cookies, codec, store, client, settings, broker
+        )
 
     return app

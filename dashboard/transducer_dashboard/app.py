@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from panel.io.fastapi import add_applications
 
 from .auth import COOKIE_NAME, Session, SessionCodec
+from .notifications import ChangeBroker
 from .panel_app import create_panel_app
 from .read_client import ReadApiError, ReadClient
 from .settings import DashboardSettings, SettingsError
@@ -121,6 +122,7 @@ def create_app(
     store.ensure()
 
     codec = SessionCodec(settings.secret_key, settings.session_max_age)
+    change_broker = ChangeBroker()
 
     app = FastAPI(
         title="Transducer dashboard",
@@ -135,7 +137,7 @@ def create_app(
     # precedence over the Panel application for paths such as /login and
     # /health.
     add_applications(
-        {"/": create_panel_app(settings, codec, store, client)},
+        {"/": create_panel_app(settings, codec, store, client, change_broker)},
         app=app,
         title="Transducer dashboard",
         location=False,
@@ -205,6 +207,7 @@ def create_app(
     app.state.read_client = client
     app.state.store = store
     app.state.session_codec = codec
+    app.state.change_broker = change_broker
     return app
 
 
