@@ -24,12 +24,15 @@ COPY api/pyproject.toml /app/api/pyproject.toml
 COPY api/README.md /app/api/README.md
 COPY api/transducer_api /app/api/transducer_api
 
+# The geofig install below uses --no-deps, which also skips the [full] extras.
+# Install Bokeh explicitly so the interactive renderer target is available.
 RUN python -m pip install /app/api \
     && python -m pip install \
         "pandas" \
         "matplotlib" \
         "numpy" \
         "openpyxl" \
+        "bokeh>=3.4" \
         "pyproj>=3.4" \
         "pyshp>=2.0" \
         "requests" \

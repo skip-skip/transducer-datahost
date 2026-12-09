@@ -195,7 +195,9 @@ Keep this as a separate install. Do not combine it with `-e ".[geofig]"` in one
 `pip` command: TestPyPI hosts an unrelated `FASTAPI 1.0` sdist that can shadow
 the real FastAPI package from PyPI when TestPyPI is the primary index. The
 test-only container image installs the API dependencies from PyPI first and
-then installs geofig with `--no-deps`.
+then installs geofig with `--no-deps`. Because `--no-deps` also skips the
+`[full]` extras, that image installs `bokeh>=3.4` explicitly for the interactive
+renderer target; without it, `/charts/render.bokeh` returns `503`.
 
 The chart endpoints need this extra (`/charts/templates` specifically requires
 0.9.0); all other endpoints work without it. The default `api/Dockerfile` is

@@ -335,7 +335,52 @@ PY
 ```
 
 `200`, `image/png`, and a `\x89PNG` prefix mean the renderer works. `204` is a
-valid empty-window response. To return to the previous build, check out the
+valid empty-window response.
+
+Smoke-test the interactive target the same way. This confirms the image really
+installed Bokeh, which the `--no-deps` geofig install does not pull in on its
+own:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml \
+  exec -T read-api python - <<'PY'
+import json
+import os
+import urllib.request
+
+token = os.environ["READ_API_TOKENS"].split(",", 1)[0].split(":", 1)[-1]
+url = (
+    "http://127.0.0.1:8080/charts/render.bokeh"
+    "?start=2026-11-10T00:00:00&end=2026-11-17T00:00:00&points=100"
+)
+body = json.dumps(
+    {
+        "template": "timeseries",
+        "mapping": {"x": "ts", "y": "value"},
+        "renderer": "bokeh",
+    }
+).encode()
+request = urllib.request.Request(
+    url,
+    data=body,
+    method="POST",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    },
+)
+with urllib.request.urlopen(request) as response:
+    if response.status == 204:
+        print(204, "empty window")
+    else:
+        payload = json.load(response)
+        print(response.status, payload["root_id"], len(payload["doc"]["roots"]))
+PY
+```
+
+`200` with a `root_id` and at least one document root means the Bokeh target
+works. `204` means the window has no plottable data, and `503` means the image
+is missing the Bokeh dependency. To return to the previous build, check out the
 recorded branch/commit, rebuild without the overlay (`docker compose up -d
 --build`), and restart normally.
 
