@@ -458,7 +458,8 @@ class SceneGrid(pn.layout.GridStack):
           disableResize: !data.allow_resize,
           disableDrag: !data.allow_drag,
           float: true,
-          margin: 0
+          margin: 0,
+          handle: '.figure-ribbon'
         }
         if (data.nrows) {
           options.row = data.nrows
@@ -557,132 +558,6 @@ class SceneGrid(pn.layout.GridStack):
             grid.style.setProperty('--td-cell-height', `${cell_height}px`);
           }
         }
-
-        // Panel renders each card's contents into the card's shadow root, and
-        // a shadow root is invisible to ``querySelector``. GridStack resolves
-        // its ``handle`` option with ``querySelector`` and silently falls back
-        // to the whole item when the handle is missing, so ``handle:
-        // '.figure-ribbon'`` never matched and every card dragged from
-        // anywhere. Find the ribbon across shadow roots and point the item's
-        // drag helper at it instead, so only the header bar starts a drag.
-        function find_ribbon(root) {
-          const direct = root.querySelector('.figure-ribbon');
-          if (direct) {
-            return direct;
-          }
-          for (const element of root.querySelectorAll('*')) {
-            if (element.shadowRoot) {
-              const nested = find_ribbon(element.shadowRoot);
-              if (nested) {
-                return nested;
-              }
-            }
-          }
-          return null;
-        }
-        function is_ribbon(element) {
-          return !!(
-            element &&
-            element.classList &&
-            element.classList.contains('figure-ribbon')
-          );
-        }
-        // GridStack ignores a mousedown whose target is a form control so
-        // widget clicks keep working. The ribbon is itself a Button, so its
-        // mousedown target is always a ``button`` and the drag helper would
-        // never start. Re-target a copy of the event at the grid item and
-        // hand it to the same handler GridStack installed on the handle.
-        function allow_ribbon_drag(item, ribbon) {
-          if (!ribbon || ribbon.tdRibbonDrag) {
-            return;
-          }
-          ribbon.addEventListener('mousedown', (event) => {
-            if (event.button !== 0) {
-              return;
-            }
-            const helper = item.ddElement && item.ddElement.ddDraggable;
-            const target = event.target;
-            if (
-              !helper ||
-              helper.disabled !== false ||
-              helper.dragEl !== ribbon ||
-              typeof helper._mouseDown !== 'function' ||
-              !target ||
-              !target.closest ||
-              !target.closest(
-                'button, input, textarea, select, option,' +
-                ' [contenteditable="true"]'
-              )
-            ) {
-              return;
-            }
-            const retargeted = new Proxy(event, {
-              get(object, property) {
-                if (property === 'target') {
-                  return item;
-                }
-                const value = Reflect.get(object, property, object);
-                return typeof value === 'function'
-                  ? value.bind(object)
-                  : value;
-              }
-            });
-            helper._mouseDown(retargeted);
-          }, true);
-          ribbon.tdRibbonDrag = true;
-        }
-        function bind_drag_handle(item) {
-          const node = item.gridstackNode;
-          if (!node || node._moving || state.dragging || state.resizing) {
-            return;
-          }
-          const helper = item.ddElement && item.ddElement.ddDraggable;
-          if (!helper) {
-            return;
-          }
-          const ribbon = find_ribbon(item);
-          if (!ribbon) {
-            return;
-          }
-          if (is_ribbon(helper.dragEl) && helper.dragEl.isConnected) {
-            allow_ribbon_drag(item, helper.dragEl);
-            return;
-          }
-          // A disabled helper has no listeners to move, and enabling it here
-          // would thaw a locked grid. ``disable`` has to run before the swap:
-          // it detaches the mousedown listener from the current drag element.
-          const frozen = helper.disabled !== false;
-          if (!frozen) {
-            helper.disable();
-          }
-          helper.dragEl = ribbon;
-          allow_ribbon_drag(item, ribbon);
-          if (!frozen) {
-            helper.enable();
-          }
-        }
-        function observe_card(host) {
-          if (!host || host.tdDragObserver || !host.shadowRoot) {
-            return;
-          }
-          // The ribbon is rendered into the card's own shadow root, so card
-          // mutations are invisible to the observer on ``grid``.
-          const observer = new MutationObserver(() => bind_drag_handles());
-          observer.observe(host.shadowRoot, {childList: true, subtree: true});
-          host.tdDragObserver = observer;
-        }
-        function bind_drag_handles() {
-          if (!gridstack.el) {
-            return;
-          }
-          for (const item of gridstack.getGridItems()) {
-            bind_drag_handle(item);
-            for (const host of item.querySelectorAll('.figure-card, .legend-card')) {
-              observe_card(host);
-            }
-          }
-        }
-        state.bind_drag_handles = bind_drag_handles;
 
         const paint = document.createElement('div');
         paint.className = 'td-paint';
@@ -863,7 +738,6 @@ class SceneGrid(pn.layout.GridStack):
         }
         state.apply_lock = apply_lock;
         apply_lock(data.locked);
-        bind_drag_handles();
 
         grid.addEventListener('pointerdown', (event) => {
           if (data.locked || pending || event.button !== 0) {
@@ -952,7 +826,9 @@ class SceneGrid(pn.layout.GridStack):
 
         if (typeof MutationObserver !== 'undefined') {
           const figureObserver = new MutationObserver((mutations) => {
-            let addedItem = false;
+            if (!pending) {
+              return;
+            }
             for (const mutation of mutations) {
               for (const node of mutation.addedNodes) {
                 if (
@@ -960,20 +836,10 @@ class SceneGrid(pn.layout.GridStack):
                   node.classList.contains('grid-stack-item') &&
                   node.hasAttribute('data-id')
                 ) {
-                  addedItem = true;
-                  break;
+                  clear_pending();
+                  return;
                 }
               }
-              if (addedItem) {
-                break;
-              }
-            }
-            // Cards and their ribbons arrive after GridStack has bound the
-            // item's drag helper, so re-bind the header as the drag surface as
-            // soon as they show up.
-            bind_drag_handles();
-            if (pending && addedItem) {
-              clear_pending();
             }
           });
           figureObserver.observe(grid, {childList: true, subtree: true});
@@ -1078,9 +944,6 @@ class SceneGrid(pn.layout.GridStack):
         if (state.sync_item_geometry) {
           state.sync_item_geometry()
         }
-        if (state.bind_drag_handles) {
-          state.bind_drag_handles()
-        }
         """,
         "nrows": """
         if (!state.gridstack) {
@@ -1101,10 +964,6 @@ class SceneGrid(pn.layout.GridStack):
         "locked": """
         if (state.apply_lock) {
           state.apply_lock(data.locked)
-        }
-        // Locking rebuilds the drag helpers, so re-apply the ribbon handle.
-        if (state.bind_drag_handles) {
-          state.bind_drag_handles()
         }
         """,
         "remote_layout": """

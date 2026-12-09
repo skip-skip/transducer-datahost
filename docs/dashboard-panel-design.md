@@ -376,11 +376,8 @@ nested Bokeh shadow roots, where shell stylesheets do not reach.
 
 `SceneGrid` subclasses `panel.layout.GridStack` and extends its render script to:
 
-- point each item's GridStack drag helper at `.figure-ribbon` (shared by figure
-  and legend cards), found by walking the card's shadow roots because a
-  `querySelector`-based `handle` option cannot reach them;
-- re-target the ribbon's mousedown at the grid item, because GridStack ignores
-  drags whose target is a form control and the ribbon is a Button;
+- set the GridStack `handle` option to `.figure-ribbon` (shared by figure and
+  legend cards);
 - set `minW = 1` and `minH = 1`;
 - toggle moving and resizing from the active tool (editable for `figure` and
   `legend`, frozen for `lock`);
@@ -550,9 +547,7 @@ is disposed before the new one starts.
 ### Ribbon click versus drag
 
 - The ribbon is a Panel `Button` styled as the figure title bar.
-- The item's GridStack drag helper is re-pointed at the ribbon, which is found
-  through the card's shadow root; the ribbon's mousedown is re-targeted at the
-  grid item so GridStack's form-control guard does not reject the Button.
+- GridStack uses `.figure-ribbon` as its drag handle.
 - Clicking selects the figure, updates the highlight, and populates the settings
   drawer. Dragging moves it; both gestures start on the same handle.
 - Moving, resizing, and selection are disabled while the layout is locked.
