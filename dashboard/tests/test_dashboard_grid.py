@@ -154,11 +154,83 @@ def test_scene_grid_enforces_minimum_figure_size() -> None:
     assert 'gs-min-h="{{ min_figure_height }}"' in SceneGrid._template
 
 
-def test_scene_grid_uses_the_ribbon_as_the_drag_handle() -> None:
+def test_scene_grid_does_not_rely_on_gridstack_drag_handles() -> None:
     render = SceneGrid._scripts["render"]
 
-    assert "handle: '.figure-ribbon'" in render
+    # A `handle` selector cannot reach into a card's shadow root, and
+    # GridStack silently falls back to the whole item when it does not match.
+    assert "handle: '.figure-ribbon'" not in render
     assert "float: true" in render
+
+
+def test_the_drag_helper_is_pointed_at_the_ribbon() -> None:
+    render = SceneGrid._scripts["render"]
+
+    assert "function find_ribbon(root)" in render
+    assert "root.querySelector('.figure-ribbon')" in render
+    assert "if (element.shadowRoot) {" in render
+    assert "const helper = item.ddElement && item.ddElement.ddDraggable;" in render
+    # A re-created ribbon must rebind even though its class still matches.
+    assert "is_ribbon(helper.dragEl) && helper.dragEl.isConnected" in render
+    assert "helper.dragEl = ribbon;" in render
+    # The old listeners must be detached before the drag element is swapped.
+    assert "helper.disable();\n          }\n          helper.dragEl = ribbon;" in render
+    assert "helper.enable();\n          }" in render
+    assert "state.bind_drag_handles = bind_drag_handles" in render
+    assert "apply_lock(data.locked);\n        bind_drag_handles();" in render
+
+
+def test_the_drag_helper_keeps_a_locked_grid_frozen() -> None:
+    render = SceneGrid._scripts["render"]
+
+    # Only a live helper needs its listeners moved; enabling a frozen one here
+    # would thaw the grid.
+    assert "const frozen = helper.disabled !== false;" in render
+    assert "if (!frozen) {" in render
+
+
+def test_the_ribbon_bypasses_gridstacks_form_control_guard() -> None:
+    render = SceneGrid._scripts["render"]
+
+    # GridStack refuses to start a drag from a mousedown targeting a form
+    # control, and the ribbon is a Button. Re-target the event at the item and
+    # hand it to the handler GridStack installed.
+    assert "function allow_ribbon_drag(item, ribbon)" in render
+    assert "button, input, textarea, select, option," in render
+    assert "helper._mouseDown(retargeted);" in render
+    assert "allow_ribbon_drag(item, ribbon);" in render
+    # Never start a drag through a helper that is frozen, destroyed, or no
+    # longer bound to this ribbon.
+    assert "helper.disabled !== false" in render
+    assert "helper.dragEl !== ribbon" in render
+    assert "typeof helper._mouseDown !== 'function'" in render
+
+
+def test_the_ribbon_is_rebound_after_a_render_and_a_card_insert() -> None:
+    render = SceneGrid._scripts["render"]
+    after_layout = SceneGrid._scripts["after_layout"]
+
+    # A late ribbon insertion (new or re-rendered card) rebinds the handle...
+    assert "bind_drag_handles();" in render
+    assert "figureObserver.observe(grid, {childList: true, subtree: true})" in render
+    assert "observer.observe(host.shadowRoot, {childList: true, subtree: true})" in render
+    # ...and every layout pass retries in case the observer missed it.
+    assert "if (state.bind_drag_handles) {" in after_layout
+    assert "state.bind_drag_handles()" in after_layout
+
+
+def test_the_drag_handle_is_not_rebound_mid_gesture() -> None:
+    render = SceneGrid._scripts["render"]
+
+    assert "if (!node || node._moving || state.dragging || state.resizing) {" in render
+
+
+def test_the_drag_handle_is_rebound_after_the_lock_state_changes() -> None:
+    lock_script = SceneGrid._scripts["locked"]
+
+    # Locking destroys the drag helpers, so the handle has to be re-applied.
+    assert "if (state.bind_drag_handles) {" in lock_script
+    assert "state.bind_drag_handles()" in lock_script
 
 
 def test_scene_grid_starts_unlocked() -> None:
