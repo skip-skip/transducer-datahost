@@ -602,33 +602,49 @@ grid is discarded. The selected scene is stored in per-user UI state.
 
 ## 8. Chart specification
 
-- PNG bytes from the API wrapped in `pn.pane.Image` with
-  `sizing_mode="stretch_both"`. No Bokeh figure is built in the dashboard.
+- The default renderer returns PNG bytes that are wrapped in `pn.pane.Image`
+  with `sizing_mode="stretch_both"`. The optional Bokeh renderer returns a
+  Bokeh document JSON item (`bokeh.embed.json_item`) that the dashboard rebuilds
+  with `Document.from_json`, detaches from its temporary document, and embeds in
+  `pn.pane.Bokeh`. No HTML iframe or CDN dependency is involved; the dashboard
+  still does not depend on geofig.
 - With catalog metadata, `ReadClient.render_chart_png(...)` calls
   `POST /charts/render.png` with the figure's window, template, mapping,
   generic settings, template settings, timezone, aggregation, and
-  `DASHBOARD_MAX_POINTS`. Without metadata, `ReadClient.chart_png(...)` keeps
-  the legacy `GET /charts/timeseries.png` path with `group_by` and forwards
-  `mappings.x`, `mappings.y` (`value`), `mappings.aggregation` (default `mean`),
-  `x_label`/`y_label`, the global window, and the site time zone. The points
-  budget is shared across groups.
-- Both endpoints reuse the `/points` whitelists and bucketing: `y=value` and
-  `aggregation` in `mean`, `min`, `max`, `count`, `sum`. They render the selected
-  `geofig-engine` template in the API process under a lock and return
-  `image/png` with a 60-second private cache lifetime.
+  `DASHBOARD_MAX_POINTS`. When the figure's `chart_settings.renderer` is
+  `bokeh`, the shell calls `ReadClient.render_chart_bokeh(...)` and
+  `POST /charts/render.bokeh` with the same payload instead. Without metadata,
+  `ReadClient.chart_png(...)` keeps the legacy `GET /charts/timeseries.png` path
+  with `group_by` and forwards `mappings.x`, `mappings.y` (`value`),
+  `mappings.aggregation` (default `mean`), `x_label`/`y_label`, the global
+  window, and the site time zone. The points budget is shared across groups.
+- Both template endpoints reuse the `/points` whitelists and bucketing:
+  `y=value` and `aggregation` in `mean`, `min`, `max`, `count`, `sum`. They
+  render the selected `geofig-engine` template in the API process under a lock.
+  The PNG endpoint always uses matplotlib and returns `image/png`; the Bokeh
+  endpoint uses the Bokeh renderer and returns `application/json`. Both carry a
+  60-second private cache lifetime, and their cache keys include the renderer so
+  the two representations never collide.
 - `mappings.x` chooses the x column, `mappings.y` is `value`, and
   `mappings.aggregation` selects the reducer behind the plotted `value`.
-  `x_label` and `y_label` are applied to the axes. The rendered image has no
-  client-side hover tooltip.
+  `x_label` and `y_label` are applied to the axes. Matplotlib images have no
+  client-side hover tooltip; Bokeh figures use the renderer's native tools,
+  hover, and per-figure legend.
 - Color grouping draws one colored line per distinct `group` value: group values
-  `a`/`b`/`c` create three lines. The figure image carries no separate legend;
-  `color = none` draws a single ungrouped line.
+  `a`/`b`/`c` create three lines. Matplotlib images carry no separate legend;
+  Bokeh figures use the renderer's native per-figure legend. `color = none` draws
+  a single ungrouped line.
 - `204 No Content` shows "No data available." A failed chart shows an inline
-  error and does not break the scene.
+  error and does not break the scene. A template the Bokeh renderer does not
+  support (currently non-cartesian coords and linked child axes) reports a clear
+  inline error; the matplotlib target remains available.
 - A legend pane is a second card type. `ReadClient.render_legend_png(...)` calls
   `POST /charts/legend.png` with the linked figure's request plus hidden channels
   and a font size; `ReadClient.legend_entries(...)` calls `POST /charts/legend`
-  to discover which channels the figure actually produces. The API builds the
+  to discover which channels the figure actually produces. Legend panes stay
+  matplotlib-based, so they render the same image for either target; the payload
+  still carries the renderer so switching a figure between targets invalidates
+  the legend cache and refreshes every linked legend card. The API builds the
   same template specs as the chart, feeds them to `LegendAccumulator` restricted
   to the visible channels, and renders them with
   `MatplotlibRenderer.render_legend`. The linked figure keeps every series.
@@ -724,12 +740,13 @@ Automated:
   linked-figure cascade deletion, mixed layouts, and UI selection cleanup.
 - FastAPI auth, health, security headers, Panel mount, and `root_path`.
 - Panel app construction and callbacks with a fake session and read client.
-- Read-client `chart_png`/`render_legend_png` parameter forwarding, `204`, invalid
-  PNG, and legend channel discovery.
-- API renderer normalization, grouping, PNG output, hidden-channel handling,
-  legend models, authentication, and cache tests.
-- Workspace image-pane, empty-data, failed-chart, legend creation, channel
-  toggles, linked-figure switching, and legend delete tests.
+- Read-client `chart_png`/`render_chart_bokeh`/`render_legend_png` parameter
+  forwarding, `204`, invalid PNG/Bokeh payloads, and legend channel discovery.
+- API renderer normalization, grouping, PNG and Bokeh output, hidden-channel
+  handling, legend models, authentication, and cache tests.
+- Workspace image-pane and Bokeh-pane rendering, renderer selection, empty-data,
+  failed-chart, legend creation, channel toggles, linked-figure switching, and
+  legend delete tests.
 - Broker coalescing, origin suppression, deferred document flushes, synchronous
   no-document delivery, and session-destroyed cleanup.
 - Two-session live-update tests for figure and legend create, figure and legend

@@ -265,6 +265,7 @@ def test_chart_and_template_settings_normalize_without_rewriting_the_file(
         "aspect": "auto",
         "xscale": "linear",
         "yscale": "linear",
+        "renderer": "matplotlib",
     }
     assert loaded["template_settings"] == {"bivariate": {"line_width": 3.5}}
     assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) == (
@@ -283,6 +284,7 @@ def test_default_figures_fill_in_chart_settings() -> None:
         "aspect": "auto",
         "xscale": "linear",
         "yscale": "linear",
+        "renderer": "matplotlib",
     }
     assert normalized["template_settings"] == {}
 
@@ -337,6 +339,7 @@ def test_default_figures_fill_in_chart_settings() -> None:
         ({"chart_settings": {"aspect": "5:4"}}, "aspect must be one of"),
         ({"chart_settings": {"xscale": "sqrt"}}, "xscale must be one of"),
         ({"chart_settings": {"yscale": "symlog"}}, "yscale must be one of"),
+        ({"chart_settings": {"renderer": "plotly"}}, "renderer must be one of"),
         ({"chart_settings": {"extra": 1}}, "unknown keys"),
         ({"template_settings": []}, "must be an object"),
         (

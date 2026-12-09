@@ -54,6 +54,10 @@ class ChartRenderRequest(BaseModel):
     mapping: dict[str, str | None] = Field(default_factory=dict)
     settings: dict[str, Any] = Field(default_factory=dict)
     template_settings: dict[str, Any] = Field(default_factory=dict)
+    # Renderer target: ``matplotlib`` renders a PNG, ``bokeh`` returns an
+    # interactive document. The PNG endpoints keep accepting this field so a
+    # single payload shape works for every chart request.
+    renderer: str = "matplotlib"
 
 
 class LegendRenderRequest(ChartRenderRequest):
@@ -167,9 +171,15 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
     # opens. The cache is per-app instance, keyed only by request parameters
     # (never by credential), and bounded so a busy scene cannot grow without
     # limit.
-    chart_cache: OrderedDict[str, tuple[float, bytes | None]] = OrderedDict()
+    # Values are PNG bytes for image renders and Bokeh document JSON for
+    # interactive renders; ``None`` caches an empty window.
+    chart_cache: OrderedDict[
+        str, tuple[float, bytes | dict[str, Any] | None]
+    ] = OrderedDict()
 
-    def _chart_cache_get(key: str) -> tuple[bytes | None, bool]:
+    def _chart_cache_get(
+        key: str,
+    ) -> tuple[bytes | dict[str, Any] | None, bool]:
         item = chart_cache.get(key)
         if item is None:
             return None, False
@@ -180,16 +190,22 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
         chart_cache.move_to_end(key)
         return image, True
 
-    def _chart_cache_put(key: str, image: bytes | None) -> None:
+    def _chart_cache_put(
+        key: str, image: bytes | dict[str, Any] | None
+    ) -> None:
         chart_cache[key] = (time.monotonic() + CHART_CACHE_TTL_SECONDS, image)
         chart_cache.move_to_end(key)
         while len(chart_cache) > CHART_CACHE_MAX_ENTRIES:
             chart_cache.popitem(last=False)
 
-    def _chart_response(image: bytes | None) -> Response:
+    def _chart_response(
+        image: bytes | dict[str, Any] | None,
+    ) -> Response:
         headers = {"Cache-Control": CHART_CACHE_CONTROL}
         if image is None:
             return Response(status_code=204, headers=headers)
+        if isinstance(image, dict):
+            return JSONResponse(content=image, headers=headers)
         return Response(content=image, media_type="image/png", headers=headers)
 
     def get_conn() -> Generator[Connection, None, None]:
@@ -977,6 +993,12 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return template, mapping, chart_settings, template_settings
 
+    def _renderer_name(payload: ChartRenderRequest) -> str:
+        try:
+            return geofig_charts.normalize_renderer(payload.renderer)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     def _template_chart_rows(
         payload: ChartRenderRequest,
         *,
@@ -1107,6 +1129,9 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
     ) -> Response:
         """Render a template's declared mappings over legacy ``/points`` buckets."""
 
+        # This endpoint is the PNG compatibility surface; the renderer field is
+        # validated for a consistent 400 but the image is always matplotlib.
+        _renderer_name(payload)
         (
             template,
             mapping,
@@ -1150,6 +1175,7 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             location_id=location_id,
             location=location,
             data_kind=data_kind,
+            extra={"renderer": "matplotlib", "kind": "image"},
         )
         cached, hit = _chart_cache_get(cache_key)
         if hit:
@@ -1179,6 +1205,111 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=500, detail="chart rendering failed") from exc
         _chart_cache_put(cache_key, image)
         return _chart_response(image)
+
+    @router.post("/charts/render.bokeh")
+    def render_chart_bokeh(
+        payload: ChartRenderRequest,
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> Response:
+        """Render a template as an interactive Bokeh document."""
+
+        renderer = _renderer_name(payload)
+        if renderer != "bokeh":
+            raise HTTPException(
+                status_code=400,
+                detail="renderer must be bokeh for /charts/render.bokeh",
+            )
+        (
+            template,
+            mapping,
+            chart_settings,
+            template_settings,
+            points,
+            rows,
+        ) = _template_chart_rows(
+            payload,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+
+        cache_key = _template_cache_key(
+            template=template,
+            mapping=mapping,
+            chart_settings=chart_settings,
+            template_settings=template_settings,
+            aggregation=aggregation,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            extra={"renderer": "bokeh", "kind": "document"},
+        )
+        cached, hit = _chart_cache_get(cache_key)
+        if hit:
+            return _chart_response(cached)
+
+        if not rows:
+            _chart_cache_put(cache_key, None)
+            return _chart_response(None)
+        try:
+            document = geofig_charts.render_bokeh(
+                rows,
+                site_timezone=settings.site_timezone,
+                template=template,
+                mapping=mapping,
+                settings=chart_settings,
+                template_settings=template_settings,
+            )
+        except geofig_charts.GeofigUnavailable as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="the Bokeh renderer is unavailable",
+            ) from exc
+        except NotImplementedError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="this template is not supported by the Bokeh renderer",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            logger.exception("Bokeh chart rendering failed")
+            raise HTTPException(
+                status_code=500, detail="chart rendering failed"
+            ) from exc
+        _chart_cache_put(cache_key, document)
+        return _chart_response(document)
 
     def _legend_options(
         payload: LegendRenderRequest,
@@ -1225,6 +1356,7 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
     ) -> Response:
         """Render the legend of a template chart without the chart itself."""
 
+        renderer = _renderer_name(payload)
         hidden, fontsize = _legend_options(payload)
         (
             template,
@@ -1270,6 +1402,7 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
             data_kind=data_kind,
             extra={
                 "kind": "legend",
+                "renderer": renderer,
                 "hidden_channels": list(hidden),
                 "fontsize": fontsize,
             },
@@ -1327,6 +1460,9 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         """Return a linked figure's legend groups and supported channels."""
 
+        # The groups are target-independent, but validate the field so an
+        # invalid renderer fails the same way on every chart endpoint.
+        _renderer_name(payload)
         hidden, _ = _legend_options(payload)
         (
             template,

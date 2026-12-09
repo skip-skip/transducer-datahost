@@ -115,6 +115,7 @@ def test_add_figure_places_a_default_size_figure() -> None:
         "aspect": "auto",
         "xscale": "linear",
         "yscale": "linear",
+        "renderer": "matplotlib",
     }
     assert figure["template_settings"] == {}
     assert scene["figures"] == [figure]
@@ -329,6 +330,7 @@ def test_update_figure_changes_fields_and_preserves_unset_values() -> None:
         "aspect": "16:9",
         "xscale": "log",
         "yscale": "log",
+        "renderer": "matplotlib",
     }
     assert updated["template_settings"] == {"bivariate": {"line_width": 3.5}}
 

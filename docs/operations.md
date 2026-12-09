@@ -278,7 +278,9 @@ docker compose logs migrate
 The `test/geofig-engine-0.6.0` branch renders dashboard charts in the read API.
 Geofig is an optional extra, so the default image is unchanged; use the
 test-only Compose overlay to build a read API image that installs it from
-TestPyPI. Record the current branch/commit before switching:
+TestPyPI. The overlay pins `geofig-engine[full]==0.9.0`, whose `[full]` extra
+includes the Bokeh backend used by the interactive renderer target. Record the
+current branch/commit before switching:
 
 ```bash
 git status -sb

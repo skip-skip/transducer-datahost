@@ -23,7 +23,7 @@ import html
 import json
 from collections.abc import Sequence
 from datetime import date, datetime
-from typing import Any
+from typing import Any, cast
 
 import panel as pn
 
@@ -121,6 +121,30 @@ ASPECT_OPTIONS = {
     "2:1": "2:1",
 }
 SCALE_OPTIONS = {"Linear": "linear", "Log": "log"}
+RENDERER_OPTIONS = {"Matplotlib (PNG)": "matplotlib", "Bokeh (interactive)": "bokeh"}
+
+
+def bokeh_chart_pane(item: Any) -> Any:
+    """Embed an API-rendered Bokeh ``json_item`` payload in a Panel pane.
+
+    The API serializes the model together with a temporary document. Panel
+    assigns the model to the session document, so the temporary root is
+    removed first; Bokeh rejects a model owned by two documents.
+    """
+
+    from bokeh.document import Document
+
+    payload = item if isinstance(item, dict) else {}
+    document_json = payload.get("doc")
+    root_id = payload.get("root_id")
+    if not isinstance(document_json, dict) or not isinstance(root_id, str):
+        raise ValueError("the chart response is not a Bokeh document")
+    document = Document.from_json(cast(Any, document_json))
+    root = document.get_model_by_id(cast(Any, root_id))
+    if root is None:
+        raise ValueError("the chart response has no Bokeh root model")
+    document.remove_root(root)
+    return pn.pane.Bokeh(root, sizing_mode="stretch_both")
 # The notice is an HTML pane too, so it carries its own stylesheet. Fixing it to
 # the viewport keeps transient messages out of the shell's layout.
 NOTICE_CSS = """
@@ -379,6 +403,7 @@ class DashboardShell:
         self.settings_chart_aspect: pn.widgets.Select | None = None
         self.settings_chart_xscale: pn.widgets.Select | None = None
         self.settings_chart_yscale: pn.widgets.Select | None = None
+        self.settings_chart_renderer: pn.widgets.Select | None = None
         self.settings_template_settings: dict[str, Any] = {}
         self.settings_start_date: pn.widgets.DatePicker | None = None
         self.settings_end_date: pn.widgets.DatePicker | None = None
@@ -1999,6 +2024,7 @@ class DashboardShell:
         template_settings = (
             figure.get("template_settings", {}).get(template) or {}
         )
+        renderer = chart_settings["renderer"]
         payload = {
             "template": template,
             "mapping": {
@@ -2014,6 +2040,7 @@ class DashboardShell:
                 "yscale": chart_settings["yscale"],
             },
             "template_settings": dict(template_settings),
+            "renderer": renderer,
         }
         return template, payload
 
@@ -2024,10 +2051,27 @@ class DashboardShell:
             return chart_placeholder(query, error=True)
         params, start, end = query
 
-        render_template = getattr(self.client, "render_chart_png", None)
         template_payload = self._template_chart_payload(figure)
+        renderer = (
+            template_payload[1].get("renderer", "matplotlib")
+            if template_payload is not None
+            else "matplotlib"
+        )
+        render_bokeh = getattr(self.client, "render_chart_bokeh", None)
+        render_template = getattr(self.client, "render_chart_png", None)
+        image: bytes | None = None
+        document: dict[str, Any] | None = None
         try:
-            if render_template is not None and template_payload is not None:
+            if (
+                template_payload is not None
+                and renderer == "bokeh"
+                and render_bokeh is not None
+            ):
+                _template, payload = template_payload
+                document = render_bokeh(
+                    self.session.token, params=params, payload=payload
+                )
+            elif render_template is not None and template_payload is not None:
                 _template, payload = template_payload
                 image = render_template(
                     self.session.token, params=params, payload=payload
@@ -2048,6 +2092,15 @@ class DashboardShell:
             return chart_placeholder(
                 f"Could not load chart: {exc.detail}", error=True
             )
+        if renderer == "bokeh" and render_bokeh is not None and template_payload:
+            if document is None:
+                return empty_chart_placeholder(figure, start, end)
+            try:
+                return bokeh_chart_pane(document)
+            except (TypeError, ValueError) as exc:
+                return chart_placeholder(
+                    f"Could not load chart: {exc}", error=True
+                )
         if image is None:
             return empty_chart_placeholder(figure, start, end)
         return pn.pane.Image(image, sizing_mode="stretch_both")
@@ -2189,6 +2242,7 @@ class DashboardShell:
             self.settings_chart_aspect = None
             self.settings_chart_xscale = None
             self.settings_chart_yscale = None
+            self.settings_chart_renderer = None
             self.settings_template_settings = {}
             self.settings_start_date = None
             self.settings_end_date = None
@@ -2294,6 +2348,16 @@ class DashboardShell:
         )
         self.settings_chart_yscale = yscale
 
+        renderer = pn.widgets.Select(
+            label="Renderer",
+            options=RENDERER_OPTIONS,
+            value=self._option_value(
+                RENDERER_OPTIONS, chart_settings["renderer"]
+            ),
+            sizing_mode="stretch_width",
+        )
+        self.settings_chart_renderer = renderer
+
         start_value = (
             date.fromisoformat(figure["start_date"])
             if figure.get("start_date")
@@ -2337,7 +2401,7 @@ class DashboardShell:
         self.settings_aggregation = aggregation
 
         # Template-specific controls come from the catalog's settings.fields.
-        # Geofig 0.8.4 declares none, so show an honest empty state.
+        # Geofig 0.9.0 declares none, so show an honest empty state.
         self.settings_template_settings = {}
         template_setting_widgets: list[Any] = []
         for field in chart_templates.setting_fields(self._catalog, template.value):
@@ -2491,6 +2555,12 @@ class DashboardShell:
             ),
             "value",
         )
+        renderer.param.watch(
+            lambda event, target=figure_id: on_chart_setting(
+                event, "renderer", target
+            ),
+            "value",
+        )
         start_date.param.watch(on_start_date, "value")
         end_date.param.watch(on_end_date, "value")
         template.param.watch(on_template, "value")
@@ -2528,6 +2598,7 @@ class DashboardShell:
             aspect,
             xscale,
             yscale,
+            renderer,
             self._settings_heading("Template settings"),
             *template_settings_objects,
             self._settings_heading("Mappings"),
@@ -2554,6 +2625,7 @@ class DashboardShell:
         self.settings_chart_aspect = None
         self.settings_chart_xscale = None
         self.settings_chart_yscale = None
+        self.settings_chart_renderer = None
         self.settings_template_settings = {}
         self.settings_start_date = None
         self.settings_end_date = None

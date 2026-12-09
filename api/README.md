@@ -57,29 +57,43 @@ bearer token. An empty or unplottable window returns `204 No Content`, invalid
 parameters return `400`, and renderer failures return a generic `500` without
 leaking internals. The JSON endpoints are unchanged.
 
-Template-driven rendering is available through two additional endpoints:
+Template-driven rendering is available through three additional endpoints:
 
-- `GET /charts/templates` returns `geofig-engine==0.8.4`'s data-free template
+- `GET /charts/templates` returns `geofig-engine==0.9.0`'s data-free template
   descriptions, each field's accepted types, and the whitelisted grouped-points
   columns. It returns `503` when template descriptions are unavailable.
 - `POST /charts/render.png` takes the same window, filters, `points`, `tz`, and
   `aggregation` query parameters as `/charts/timeseries.png`, plus a JSON body of
-  `template`, `mapping`, `settings`, and `template_settings`. Supported generic
-  settings are `title`, `x_label`, `y_label`, `width` (320–2400, default 900),
-  `height` (160–1600, default 300), `grid` (boolean, default `true`), `aspect`
-  (`auto`, `4:3`, `3:2`, `16:9`, `1:1`, or `2:1`), and `xscale`/`yscale`
-  (`linear` or `log`). An aspect preset overrides the requested height while
-  staying inside the height bounds. Linear scales are matplotlib's default and are
-  not sent explicitly, so polar templates such as `pie` and `radar` render
-  normally; asking them for a log scale returns `400`. Mapping values must be
-  whitelisted column names; `null` on an optional field applies the template
-  default.
-  `template_settings` is a flat `{field: value}` map validated against the
-  selected template's `settings.fields`; unknown fields, unsupported options, and
-  missing required values without a default return `400`. Both settings objects
-  are part of the 60-second cache key. The renderer uses grouped `/points` rows
-  and the same cache, lock, `image/png` response, `204` empty-window result, `400`
-  validation errors, and generic `500` failure behavior as the legacy endpoint.
+  `template`, `mapping`, `settings`, `template_settings`, and `renderer`.
+  Supported generic settings are `title`, `x_label`, `y_label`, `width`
+  (320–2400, default 900), `height` (160–1600, default 300), `grid` (boolean,
+  default `true`), `aspect` (`auto`, `4:3`, `3:2`, `16:9`, `1:1`, or `2:1`), and
+  `xscale`/`yscale` (`linear` or `log`). An aspect preset overrides the requested
+  height while staying inside the height bounds. Linear scales are matplotlib's
+  default and are not sent explicitly, so polar templates such as `pie` and
+  `radar` render normally; asking them for a log scale returns `400`. Mapping
+  values must be whitelisted column names; `null` on an optional field applies the
+  template default. `template_settings` is a flat `{field: value}` map validated
+  against the selected template's `settings.fields`; unknown fields, unsupported
+  options, and missing required values without a default return `400`. Both
+  settings objects are part of the 60-second cache key. This endpoint always
+  returns a matplotlib PNG, even if `renderer` is supplied as `bokeh`, so older
+  clients keep their image path. `renderer` is validated (`matplotlib` or
+  `bokeh`) and included in the cache key.
+- `POST /charts/render.bokeh` accepts the same body and query parameters but
+  requires `renderer: "bokeh"`. It renders the template with geofig's Bokeh
+  backend and returns `bokeh.embed.json_item` JSON (`target_id`, `root_id`,
+  `doc`, `version`) instead of an image. The dashboard rehydrates the document
+  and embeds it in a Panel `Bokeh` pane. Bokeh figures use
+  `sizing_mode="stretch_both"`, native tools/hover, and a per-figure legend.
+  Each renderer has its own cache key so PNG and document responses never
+  collide. A renderer that is not installed returns `503`; geometry the Bokeh
+  backend does not support (non-cartesian coords, linked child axes) returns
+  `400`; other failures stay generic `500`s.
+
+The template endpoints use grouped `/points` rows and the same cache, lock,
+`204` empty-window result, `400` validation errors, and generic `500` failure
+behavior as the legacy endpoint.
 
 `/series/{id}/points` keeps the same bucketing for one series (with an optional
 `location_id` scope) and remains available for compatibility.
@@ -167,14 +181,14 @@ READ_API_TOKENS=local:token READ_PASSWORD=... POSTGRES_HOST=127.0.0.1 \
 
 Compose uses the same factory command on port 8080 behind Caddy. Geofig is an
 optional extra, not part of that default install. To exercise the chart endpoint,
-install it from TestPyPI (the published wheel is `geofig-engine==0.8.4`, SHA-256
-`e4f4ea640d3d764d290c8ce5fdfdb4295cd5feec0eebeaa2a16c559d89023dcb`):
+install it from TestPyPI (the published wheel is `geofig-engine==0.9.0`, SHA-256
+`0d03e8b174b53f3c71cfdc3e236ed14f7d7f35496969e55068fe1f335a9341aa`):
 
 ```bash
 python -m pip install --no-cache-dir \
   --index-url https://test.pypi.org/simple/ \
   --extra-index-url https://pypi.org/simple/ \
-  "geofig-engine[full]==0.8.4"
+  "geofig-engine[full]==0.9.0"
 ```
 
 Keep this as a separate install. Do not combine it with `-e ".[geofig]"` in one
@@ -184,7 +198,7 @@ test-only container image installs the API dependencies from PyPI first and
 then installs geofig with `--no-deps`.
 
 The chart endpoints need this extra (`/charts/templates` specifically requires
-0.8.4); all other endpoints work without it. The default `api/Dockerfile` is
+0.9.0); all other endpoints work without it. The default `api/Dockerfile` is
 unchanged. For a container test build, use
 `api/Dockerfile.geofig` through the repository overlay:
 

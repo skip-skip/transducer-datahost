@@ -839,3 +839,52 @@ each session's Bokeh `Document`.
   per changed figure after coalescing.
 - In-flight local drafts are never overwritten, but a remote change to fields a draft
   also edits still resolves through the publish-conflict modal, not a silent merge.
+
+---
+
+## ADR-031: Offer a per-figure matplotlib or Bokeh renderer target
+
+**Status:** Accepted; implemented locally
+
+**Context:** Charts were server-rendered to PNG by `geofig-engine`'s matplotlib
+backend and embedded as images. `geofig-engine` 0.9.0 adds an optional Bokeh
+backend with native tools, hover, and per-figure legends. The interactive target
+should be selectable per figure without giving the dashboard a geofig dependency,
+adding a second service, or changing the existing PNG and legacy chart paths.
+
+**Decision:** Store a `renderer` target in each figure's `chart_settings` and
+transport Bokeh documents as JSON over the existing read API.
+
+- `renderer` is `matplotlib` (default) or `bokeh`; it is validated by the v4
+  state schema and by a shared API helper.
+- `POST /charts/render.png` remains matplotlib-only for compatibility. The new
+  `POST /charts/render.bokeh` accepts the same window, filters, template,
+  mapping, and settings body and returns `bokeh.embed.json_item` JSON. Both
+  endpoints share the 60-second LRU cache, but their keys include the renderer
+  so the representations never collide. Empty windows are `204`.
+- Bokeh figures request `sizing_mode="stretch_both"` so they follow the grid
+  card. The dashboard rebuilds the payload with `Document.from_json`, removes
+  the temporary root so Panel can adopt it, and embeds the model in
+  `pn.pane.Bokeh`. No iframe, HTML bundle, or CDN dependency is introduced.
+- Legend panes remain matplotlib-based because the Bokeh backend has native
+  per-figure legends rather than a separate legend artifact. The `renderer`
+  field is still part of the legend request and cache key, so changing a
+  figure's target refreshes every linked legend card.
+- Unsupported Bokeh geometry (non-cartesian coords, linked child axes,
+  unsupported geoms) returns a `400` and leaves the matplotlib target available.
+  A missing Bokeh backend returns `503`; other renderer failures stay generic
+  `500`s.
+- The API pins `geofig-engine[full]==0.9.0`, whose `[full]` extra installs the
+  Bokeh runtime used by both services.
+
+**Consequences:**
+
+- One figure can be static and another interactive in the same scene, and the
+  target survives reloads and is shared between sessions like other settings.
+- The dashboard still has no geofig import; only Bokeh document models cross the
+  boundary. Bokeh versions must stay compatible between the API and dashboard
+  containers because a serialized document is rehydrated in the browser.
+- The Bokeh renderer costs a larger response body (roughly an order of
+  magnitude more than a PNG) and is cached the same way.
+- Matplotlib remains the default, so existing figures and the fixed
+  `/charts/timeseries.png` route behave unchanged.

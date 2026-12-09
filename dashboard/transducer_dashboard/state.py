@@ -86,12 +86,16 @@ DEFAULT_MAPPINGS = {
 # options live under ``template_settings[template_key][field_key]``.
 ASPECT_RATIOS = ("auto", "4:3", "3:2", "16:9", "1:1", "2:1")
 AXIS_SCALES = ("linear", "log")
+# Renderer targets the API can produce. ``matplotlib`` keeps the existing PNG
+# path; ``bokeh`` returns an interactive document embedded in a Panel pane.
+RENDERERS = ("matplotlib", "bokeh")
 DEFAULT_CHART_SETTINGS = {
     "title": "",
     "grid": True,
     "aspect": "auto",
     "xscale": "linear",
     "yscale": "linear",
+    "renderer": "matplotlib",
 }
 CHART_SETTING_KEYS = frozenset(DEFAULT_CHART_SETTINGS)
 
@@ -293,6 +297,9 @@ def validate_chart_settings(
         if key in settings and settings[key] not in AXIS_SCALES:
             allowed = ", ".join(AXIS_SCALES)
             raise StateError(f"{where}.{key} must be one of {allowed}")
+    if "renderer" in settings and settings["renderer"] not in RENDERERS:
+        allowed = ", ".join(RENDERERS)
+        raise StateError(f"{where}.renderer must be one of {allowed}")
     return settings
 
 

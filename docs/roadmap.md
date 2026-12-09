@@ -280,7 +280,13 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
 - [x] Backend-rendered PNG charts: `GET /charts/timeseries.png` reuses `/points`
   buckets, renders the fixed `geofig-engine` `timeseries` template in the API process,
   and returns `image/png` (or `204` for an empty window). The dashboard displays those
-  bytes with `pn.pane.Image`; the Bokeh chart builder and its tests are removed.
+  bytes with `pn.pane.Image`; the old client-side Bokeh chart builder and its tests are
+  removed.
+- [x] Per-figure renderer target: Chart settings offer `Matplotlib (PNG)` and
+  `Bokeh (interactive)`. The Bokeh target calls `POST /charts/render.bokeh`, rehydrates
+  the returned `bokeh.embed.json_item` document, and embeds it in a Panel `Bokeh` pane
+  with native pan, zoom, and hover. Switching targets previews the figure, refreshes
+  linked legends, and publishes like any other chart setting.
 
 **Exit criteria**
 

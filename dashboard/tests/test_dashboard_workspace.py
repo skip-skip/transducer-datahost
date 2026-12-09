@@ -96,10 +96,12 @@ class FakeReadClient:
     ) -> None:
         self.chart_calls: list[dict[str, Any]] = []
         self.render_calls: list[dict[str, Any]] = []
+        self.bokeh_calls: list[dict[str, Any]] = []
         self.legend_calls: list[dict[str, Any]] = []
         self.legend_entries_calls: list[dict[str, Any]] = []
         self.catalog = catalog
         self.catalog_error = catalog_error
+        self.bokeh_item: dict[str, Any] | None = None
 
     def whoami(self, token: str) -> str:
         return "alice"
@@ -156,6 +158,18 @@ class FakeReadClient:
             {"params": dict(params), "payload": json.loads(json.dumps(payload))}
         )
         return PNG
+
+    def render_chart_bokeh(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        self.bokeh_calls.append(
+            {"params": dict(params), "payload": json.loads(json.dumps(payload))}
+        )
+        return self.bokeh_item
 
     def render_legend_png(
         self,
@@ -1358,6 +1372,7 @@ def test_generic_chart_request_uses_template_mapping(tmp_path) -> None:
             "yscale": "linear",
         },
         "template_settings": {},
+        "renderer": "matplotlib",
     }
 
 
@@ -1380,6 +1395,7 @@ def test_chart_settings_preview_and_publish(tmp_path) -> None:
         "aspect": "16:9",
         "xscale": "log",
         "yscale": "log",
+        "renderer": "matplotlib",
     }
     assert shell._drafts[figure["id"]]["chart_settings"] == expected
     payload = client.render_calls[-1]["payload"]
@@ -1398,6 +1414,108 @@ def test_chart_settings_preview_and_publish(tmp_path) -> None:
     stored = store.load()["scenes"][0]["figures"][0]
     assert stored["chart_settings"] == expected
     assert shell.has_unpublished_changes(figure["id"]) is False
+
+
+def bokeh_document_item() -> dict[str, Any]:
+    from bokeh.embed import json_item
+    from bokeh.plotting import figure as bokeh_figure
+
+    return json_item(bokeh_figure(title="Renderer test"))
+
+
+def test_the_settings_card_offers_a_renderer_selector(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    assert shell.create_figure(0, 0) is not None
+
+    widget = shell.settings_chart_renderer
+
+    assert isinstance(widget, pn.widgets.Select)
+    assert widget.value == "matplotlib"
+    assert set(widget.options.values()) == {"matplotlib", "bokeh"}
+
+
+def test_changing_the_renderer_requests_a_bokeh_document(tmp_path, monkeypatch) -> None:
+    import transducer_dashboard.workspace as workspace_module
+
+    client = FakeReadClient(api_catalog())
+    item = bokeh_document_item()
+    client.bokeh_item = item
+    panes: list[Any] = []
+
+    def fake_pane(payload):
+        panes.append(payload)
+        return pn.pane.Markdown("bokeh")
+
+    monkeypatch.setattr(workspace_module, "bokeh_chart_pane", fake_pane)
+    shell, store = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_chart_renderer.value = "bokeh"
+
+    assert shell._drafts[figure["id"]]["chart_settings"]["renderer"] == "bokeh"
+    assert client.bokeh_calls
+    assert client.bokeh_calls[-1]["payload"]["renderer"] == "bokeh"
+    assert panes == [item]
+    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Markdown)
+
+    shell.settings_publish.clicks += 1
+
+    stored = store.load()["scenes"][0]["figures"][0]
+    assert stored["chart_settings"]["renderer"] == "bokeh"
+
+
+def test_changing_the_renderer_refreshes_linked_legends(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+    before = len(client.legend_calls)
+
+    shell.settings_chart_renderer.value = "bokeh"
+
+    assert len(client.legend_calls) == before + 1
+    assert client.legend_calls[-1]["payload"]["renderer"] == "bokeh"
+
+
+def test_a_bokeh_chart_without_an_api_document_falls_back_to_png(tmp_path, monkeypatch) -> None:
+    client = FakeReadClient(api_catalog())
+    monkeypatch.delattr(type(client), "render_chart_bokeh", raising=False)
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_chart_renderer.value = "bokeh"
+
+    assert client.render_calls[-1]["payload"]["renderer"] == "bokeh"
+    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Image)
+
+
+def test_bokeh_chart_pane_embeds_the_document() -> None:
+    from transducer_dashboard.workspace import bokeh_chart_pane
+
+    pane = bokeh_chart_pane(bokeh_document_item())
+
+    assert isinstance(pane, pn.pane.Bokeh)
+    assert pane.sizing_mode == "stretch_both"
+    assert pane.object is not None
+
+
+def test_bokeh_chart_pane_rejects_a_malformed_document() -> None:
+    from transducer_dashboard.workspace import bokeh_chart_pane
+
+    with pytest.raises(ValueError, match="not a Bokeh document"):
+        bokeh_chart_pane({"doc": {}})
+    with pytest.raises(ValueError, match="not a Bokeh document"):
+        bokeh_chart_pane(None)
 
 
 def test_reverting_chart_settings_to_the_default_clears_the_draft(tmp_path) -> None:
@@ -2520,6 +2638,39 @@ def test_a_remote_publish_rerenders_only_the_figure_card(tmp_path) -> None:
 
     assert shell_b.figure_cards[figure["id"]].ribbon.label == "Changed remotely"
     assert len(client_b.render_calls) == before + 1
+
+
+def test_a_remote_renderer_publish_refreshes_the_figure_and_legend(tmp_path) -> None:
+    broker = ChangeBroker()
+    item = bokeh_document_item()
+    client_a = FakeReadClient(api_catalog())
+    client_b = FakeReadClient(api_catalog())
+    client_a.bokeh_item = item
+    client_b.bokeh_item = item
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=client_a
+    )
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell_a.select_figure(figure["id"])
+
+    shell_b, _ = make_shell(
+        tmp_path, label="bob", broker=broker, client=client_b
+    )
+    before_bokeh = len(client_b.bokeh_calls)
+    before_legend = len(client_b.legend_calls)
+
+    shell_a.settings_chart_renderer.value = "bokeh"
+    shell_a.settings_publish.clicks += 1
+
+    assert len(client_b.bokeh_calls) == before_bokeh + 1
+    assert client_b.bokeh_calls[-1]["payload"]["renderer"] == "bokeh"
+    assert len(client_b.legend_calls) == before_legend + 1
+    assert client_b.legend_calls[-1]["payload"]["renderer"] == "bokeh"
 
 
 def test_a_remote_publish_preserves_a_local_draft_and_still_conflicts(

@@ -248,15 +248,19 @@ Figure settings drawer (four sections, in this order):
   window. The span cannot exceed `DASHBOARD_MAX_RANGE_DAYS`.
 - **Chart settings**: presentation shared by every template: an in-figure `Chart
   title` (blank falls back to the card title), `X-label`, `Y-label`, `Show grid`,
-  `Aspect ratio` (`auto`, `4:3`, `3:2`, `16:9`, `1:1`, or `2:1`), and x/y axis
-  scale (`linear` or `log`). `auto` keeps the card's existing image shape; a
-  preset sets the rendered image shape and the card scales it to fit. Linear is
-  the default and is not forwarded to the renderer, so polar templates
-  (`pie`, `radar`) render normally; choosing a log scale for one reports an
-  unsupported-setting error.
+  `Aspect ratio` (`auto`, `4:3`, `3:2`, `16:9`, `1:1`, or `2:1`), x/y axis
+  scale (`linear` or `log`), and a `Renderer` target. `Matplotlib (PNG)` is the
+  default and keeps the existing image path; `Bokeh (interactive)` embeds a live
+  Bokeh document in the card with pan, zoom, and hover tools. Changing the
+  renderer previews the figure immediately, re-renders its linked legend panes,
+  and is published like any other chart setting. `auto` aspect keeps the card's
+  existing image shape; a preset sets the rendered image shape and the card
+  scales it to fit. Linear is the default and is not forwarded to the renderer,
+  so polar templates (`pie`, `radar`) render normally; choosing a log scale for
+  one reports an unsupported-setting error.
 - **Template settings**: one control per field declared in the selected
   template's geofig `settings.fields`. Values are stored per template, so
-  switching templates and back preserves them. The shipped geofig 0.8.4
+  switching templates and back preserves them. The shipped geofig 0.9.0
   catalog declares no fields for any template, so this section currently shows
   an empty-state message instead of inventing controls.
 - **Mappings**: one selector per field declared by the selected template. Choices
@@ -331,20 +335,25 @@ Scene canvas (right of the drawers):
 
 Charts:
 
-- Server-rendered PNGs for every figure in the selected scene, loaded when the
-  scene opens. Cards show a loading placeholder while the requests run. No chart
-  data or charting library runs in the browser.
+- Server-rendered charts for every figure in the selected scene, loaded when the
+  scene opens. Cards show a loading placeholder while the requests run. The
+  default target is a matplotlib PNG; `Bokeh (interactive)` embeds a rehydrated
+  Bokeh document with pan, zoom, and hover. The dashboard constructs no chart data
+  in the browser and has no direct geofig import.
 - On startup `ReadClient.chart_templates()` fetches `GET /charts/templates`, a
   data-free catalog of supported templates, their mapping fields, and the columns
   available from grouped `/points` rows. Parsing failures leave the built-in v4
   catalog in place. The dashboard has no direct geofig import.
 - With catalog metadata, `ReadClient.render_chart_png(...)` calls
   `POST /charts/render.png` with the window, `DASHBOARD_MAX_POINTS`, timezone,
-  aggregation, and a JSON body of `template`, `mapping`, `settings`, and
-  `template_settings`. `settings` carries the generic title/labels/grid/aspect/
-  scale values; `template_settings` is the selected template's flat field map.
-  The API validates both against that template's description, renders it over
-  the same `/points` buckets, and returns `image/png`.
+  aggregation, and a JSON body of `template`, `mapping`, `settings`,
+  `template_settings`, and `renderer`. `settings` carries the generic
+  title/labels/grid/aspect/scale values; `template_settings` is the selected
+  template's flat field map. The API validates both against that template's
+  description, renders it over the same `/points` buckets, and returns
+  `image/png`. With the Bokeh target, `ReadClient.render_chart_bokeh(...)` calls
+  `POST /charts/render.bokeh` with the same body and returns a
+  `bokeh.embed.json_item` document instead.
 - Without metadata (or on an older client), `ReadClient.chart_png(...)` calls
   `GET /charts/timeseries.png` with the figure's color mapping as `group_by` and
   forwards `x`, `y` (`value`), `aggregation`, `x_label`/`y_label`, and the same
@@ -517,19 +526,20 @@ Automated coverage in `dashboard/tests` for the current design:
 - FastAPI auth, health, security headers, the per-route CSP, Panel mount,
   self-hosted resources, and the absence of external CDN URLs.
 - Panel shell, grid tool SpeedDial, canvas painting for figures and legends,
-  settings-drawer callbacks, image-pane chart rendering, legend rendering and
-  channel toggles, and site-time-zone windowing.
+  settings-drawer callbacks, PNG and Bokeh chart rendering, the per-figure
+  renderer selector, legend rendering and channel toggles, and site-time-zone
+  windowing.
 - Template-catalog parsing, dynamic mapping widgets, generic/legacy chart request
-  selection, legend channel discovery, and `ReadClient` `204`/invalid-PNG
-  handling.
+  selection, legend channel discovery, Bokeh document validation, and `ReadClient`
+  `204`/invalid-PNG/invalid-Bokeh handling.
 - Dev fixtures, the demo seed, and the prod-like login path.
 - Live-update broker coalescing, origin suppression, deferred flushes, and
   session cleanup, plus two-session tests for create, delete (including linked
-  legends), publish with draft preservation, legend edits, layout moves, and
-  scene delete.
+  legends), publish with draft preservation, renderer changes that refresh the
+  figure and its linked legends, legend edits, layout moves, and scene delete.
 
-Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 629
-tests with 5 skips using `geofig-engine==0.8.4`. `ruff check api dashboard ingest`,
+Latest local results on `test/geofig-engine-0.6.0`: the combined suite passed 651
+tests with 5 skips using `geofig-engine==0.9.0`. `ruff check api dashboard ingest`,
 `mypy dashboard/transducer_dashboard`, `mypy transducer_api` (from `api/`), and
 `pip check` are clean. Browser verification remains in the checklist below.
 

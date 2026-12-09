@@ -13,10 +13,15 @@ import io
 import math
 import threading
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 DEFAULT_TEMPLATE = "timeseries"
+DEFAULT_RENDERER = "matplotlib"
+# Renderer targets advertised to the dashboard. Keep this in sync with
+# geofig's ``renderers.available_renderers()``; the pinned extra always ships
+# both backends.
+RENDERERS = ("matplotlib", "bokeh")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MIN_WIDTH = 320
 MAX_WIDTH = 2400
@@ -94,6 +99,7 @@ def _engine() -> dict[str, Any]:
             import numpy as np
             import pandas as pd
             from geofig_engine import MatplotlibRenderer, build_template_specs
+            from geofig_engine.renderers import get_renderer  # type: ignore[attr-defined]
             from geofig_engine.renderers.matplotlib.legend import LegendAccumulator
             from matplotlib.backends.backend_agg import FigureCanvasAgg
             from PIL import Image
@@ -106,6 +112,7 @@ def _engine() -> dict[str, Any]:
             "LegendAccumulator": LegendAccumulator,
             "MatplotlibRenderer": MatplotlibRenderer,
             "build_template_specs": build_template_specs,
+            "get_renderer": get_renderer,
             "np": np,
             "pd": pd,
             "plt": plt,
@@ -392,6 +399,15 @@ def _png_from_specs(
     return png if png.startswith(PNG_SIGNATURE) else None
 
 
+def normalize_renderer(name: Any) -> str:
+    """Validate a renderer target against the advertised backends."""
+
+    if not isinstance(name, str) or name not in RENDERERS:
+        allowed = ", ".join(RENDERERS)
+        raise ValueError(f"renderer must be one of {allowed}")
+    return name
+
+
 def normalize_settings(settings: dict[str, Any] | None) -> dict[str, Any]:
     """Validate the small shared settings surface exposed to the dashboard."""
 
@@ -476,7 +492,7 @@ def validate_template_settings(
 ) -> dict[str, Any]:
     """Validate values for a template's declared ``settings.fields``.
 
-    Geofig 0.8.4 ships an empty field list for every template, so this is a
+    Geofig 0.9.0 ships an empty field list for every template, so this is a
     forward-compatible seam: unknown keys are rejected rather than passed into
     the renderer, and a required field falls back to its declared default.
     """
@@ -524,6 +540,7 @@ def _renderer_settings(
     mapping: dict[str, str],
     settings: dict[str, Any] | None,
     template_settings: dict[str, Any] | None,
+    renderer: str = DEFAULT_RENDERER,
 ) -> dict[str, Any]:
     options = normalize_settings(settings)
     x_types = DATA_COLUMNS_BY_KEY.get(mapping.get("x", ""), {}).get("types", ())
@@ -542,6 +559,10 @@ def _renderer_settings(
     for key in ("xscale", "yscale"):
         if options[key] != "linear":
             renderer_settings[key] = options[key]
+    if renderer == "bokeh":
+        # Panel embeds the figure in a grid cell, so it must follow the cell's
+        # size instead of the fixed pixel canvas Bokeh would otherwise keep.
+        renderer_settings["bokeh"] = {"sizing_mode": "stretch_both"}
     # Template-specific values are validated against the template description
     # before they reach the renderer, and intentionally override shared values.
     renderer_settings.update(template_settings or {})
@@ -556,12 +577,15 @@ def _build_specs(
     mapping: dict[str, str],
     settings: dict[str, Any] | None,
     template_settings: dict[str, Any] | None,
+    renderer: str = DEFAULT_RENDERER,
 ) -> list[Any]:
     return engine["build_template_specs"](
         frame,
         template,
         mapping=mapping,
-        settings=_renderer_settings(mapping, settings, template_settings),
+        settings=_renderer_settings(
+            mapping, settings, template_settings, renderer
+        ),
     )
 
 
@@ -630,6 +654,61 @@ def render_png(
             legend=INCLUDE_CHART_LEGEND
             and bool(group_columns_for_mapping(mapping)),
         )
+
+
+def render_bokeh(
+    rows: list[dict[str, Any]],
+    *,
+    site_timezone: str,
+    template: str,
+    mapping: dict[str, str],
+    settings: dict[str, Any] | None = None,
+    template_settings: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Render bucketed rows to a standalone Bokeh document JSON payload.
+
+    The payload is :func:`bokeh.embed.json_item` output: the dashboard passes
+    its ``doc`` block to ``Document.from_json`` and embeds the resulting model
+    in a Panel ``Bokeh`` pane. Bokeh is an optional geofig dependency, so a
+    missing backend is reported as :class:`GeofigUnavailable` rather than an
+    opaque import error.
+    """
+
+    frame = frame_from_mapping(rows, site_timezone=site_timezone, mapping=mapping)
+    if frame is None:
+        return None
+    engine = _engine()
+    try:
+        renderer = engine["get_renderer"]("bokeh")
+    except ImportError as exc:  # pragma: no cover - depends on installation
+        raise GeofigUnavailable("the Bokeh renderer is not installed") from exc
+
+    with _RENDER_LOCK:
+        specs = _build_specs(
+            frame,
+            engine=engine,
+            template=template,
+            mapping=mapping,
+            settings=settings,
+            template_settings=template_settings,
+            renderer="bokeh",
+        )
+        figures = [
+            figure for figure in renderer.render_all(specs) if figure is not None
+        ]
+
+    if not figures:
+        return None
+    if len(figures) == 1:
+        model = figures[0]
+    else:
+        from bokeh.layouts import column
+
+        model = column(*figures, sizing_mode="stretch_both")
+
+    from bokeh.embed import json_item
+
+    return cast(dict[str, Any], json_item(model))
 
 
 def render_legend_png(
@@ -796,6 +875,7 @@ __all__ = [
     "CATEGORY_COLUMNS",
     "DATA_COLUMNS",
     "DATA_COLUMNS_BY_KEY",
+    "DEFAULT_RENDERER",
     "DEFAULT_TEMPLATE",
     "GeofigUnavailable",
     "LEGEND_CHANNELS",
@@ -806,6 +886,7 @@ __all__ = [
     "MIN_LEGEND_FONT_SIZE",
     "MIN_WIDTH",
     "PNG_SIGNATURE",
+    "RENDERERS",
     "X_COLUMNS",
     "Y_COLUMNS",
     "describe_template",
@@ -816,7 +897,9 @@ __all__ = [
     "group_columns_for_mapping",
     "legend_model",
     "normalize_hidden_channels",
+    "normalize_renderer",
     "normalize_settings",
+    "render_bokeh",
     "render_legend_png",
     "render_png",
     "render_timeseries_png",

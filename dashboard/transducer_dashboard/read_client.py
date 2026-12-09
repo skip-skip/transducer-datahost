@@ -225,6 +225,37 @@ class ReadClient:
         )
         return self._png_bytes(response)
 
+    def render_chart_bokeh(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Fetch an interactive template chart, or ``None`` for an empty range."""
+
+        response = self._post(
+            token,
+            "/charts/render.bokeh",
+            params=params,
+            payload=payload,
+        )
+        if response.status_code == 204:
+            return None
+        try:
+            item = response.json()
+        except ValueError as exc:
+            raise ReadApiError(
+                502, "read API returned an invalid Bokeh document"
+            ) from exc
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("doc"), dict)
+            or not isinstance(item.get("root_id"), str)
+        ):
+            raise ReadApiError(502, "read API returned an invalid Bokeh document")
+        return item
+
     def render_legend_png(
         self,
         token: str,

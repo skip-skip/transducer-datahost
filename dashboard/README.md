@@ -87,17 +87,23 @@ figure selector, and one checkbox per channel the linked figure actually produce
 linked figure keeps every series. Every legend change saves immediately, with no
 draft or Publish step. Deleting a legend takes two clicks.
 
-Every figure in the selected scene loads a server-rendered PNG chart. With catalog
+Every figure in the selected scene loads a server-rendered chart. With catalog
 metadata, charts use `ReadClient.render_chart_png(...)` and
 `POST /charts/render.png` with the template, mapping, settings, template settings,
 and window; the legacy `ReadClient.chart_png(...)` path calls
 `GET /charts/timeseries.png` with the color mapping as `group_by` and forwards the
 mapped `x`, `y` (always `value`), `aggregation` (default `mean`), and axis labels.
-The read API reuses its `/points` bucketing, renders the selected `geofig-engine`
-template, and returns `image/png`; the dashboard does not construct charts in the
-browser. Color grouping draws one colored line per distinct group value (values
-`a`/`b`/`c` produce three lines). The figure image carries no separate legend; add
-a Legend pane to show the linked figure's legend groups. A legend pane calls
+The read API reuses its `/points` bucketing and renders the selected
+`geofig-engine` template; the dashboard does not construct charts in the browser.
+Each figure's Chart settings choose a `Renderer` target: `Matplotlib (PNG)` is the
+default and returns `image/png`, while `Bokeh (interactive)` calls
+`ReadClient.render_chart_bokeh(...)` (`POST /charts/render.bokeh`) and embeds the
+returned Bokeh document in the card with pan, zoom, and hover. Changing the
+target previews the figure and refreshes every linked legend card. Color grouping
+draws one colored line per distinct group value (values
+`a`/`b`/`c` produce three lines). The matplotlib image carries no separate legend,
+and Bokeh figures use a native per-figure legend; add a Legend pane to show the
+linked figure's legend groups. A legend pane calls
 `ReadClient.render_legend_png(...)` (`POST /charts/legend.png`) using the same
 template specs and `LegendAccumulator`, and `ReadClient.legend_entries(...)`
 (`POST /charts/legend`) to discover the available channels. Charts and legends

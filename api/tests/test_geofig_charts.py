@@ -1,4 +1,5 @@
 import inspect
+import json
 import sys
 from datetime import timedelta
 from types import SimpleNamespace
@@ -1028,6 +1029,189 @@ def test_render_endpoint_returns_a_real_geofig_png() -> None:
     assert response.content.startswith(geofig_charts.PNG_SIGNATURE)
 
 
+def test_normalize_renderer_accepts_only_advertised_targets() -> None:
+    assert geofig_charts.normalize_renderer("matplotlib") == "matplotlib"
+    assert geofig_charts.normalize_renderer("bokeh") == "bokeh"
+
+    with pytest.raises(ValueError, match="renderer must be one of"):
+        geofig_charts.normalize_renderer("plotly")
+    with pytest.raises(ValueError, match="renderer must be one of"):
+        geofig_charts.normalize_renderer(None)
+
+
+def test_render_endpoint_rejects_an_unknown_renderer(monkeypatch) -> None:
+    stub_template_description(monkeypatch)
+    client = TestClient(create_app(make_settings()))
+
+    response = client.post(
+        "/charts/render.png",
+        params=chart_params(),
+        json=render_body(renderer="plotly"),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert "renderer must be one of" in response.json()["detail"]
+
+
+def test_bokeh_render_endpoint_requires_the_bokeh_target(monkeypatch) -> None:
+    stub_template_description(monkeypatch)
+    client = TestClient(create_app(make_settings()))
+
+    response = client.post(
+        "/charts/render.bokeh",
+        params=chart_params(),
+        json=render_body(renderer="matplotlib"),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": "renderer must be bokeh for /charts/render.bokeh"
+    }
+
+
+def test_bokeh_render_endpoint_returns_a_document(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+    captured: dict[str, Any] = {}
+    item = {"target_id": None, "root_id": "p1", "doc": {"roots": {}}}
+
+    def fake_render(*args, **kwargs):
+        captured.update(kwargs)
+        return item
+
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "render_bokeh", fake_render)
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/render.bokeh",
+        params=chart_params(),
+        json=render_body(renderer="bokeh"),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.headers["cache-control"] == "private, max-age=60"
+    assert response.json() == item
+    assert captured["template"] == "timeseries"
+    assert captured["mapping"]["x"] == "ts"
+
+
+def test_bokeh_render_endpoint_returns_204_for_an_empty_window(monkeypatch) -> None:
+    stub_template_description(monkeypatch)
+    client = TestClient(create_app(make_settings(rows=[])))
+
+    response = client.post(
+        "/charts/render.bokeh",
+        params=chart_params(),
+        json=render_body(renderer="bokeh"),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 204
+
+
+def test_bokeh_render_endpoint_maps_renderer_errors(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.5}]
+    stub_template_description(monkeypatch)
+    client = TestClient(create_app(make_settings(rows)))
+
+    def unavailable(*args, **kwargs):
+        raise geofig_charts.GeofigUnavailable("no bokeh")
+
+    monkeypatch.setattr(geofig_charts, "render_bokeh", unavailable)
+    response = client.post(
+        "/charts/render.bokeh",
+        params=chart_params(),
+        json=render_body(renderer="bokeh"),
+        headers=auth_headers(),
+    )
+    assert response.status_code == 503
+    assert response.json() == {"detail": "the Bokeh renderer is unavailable"}
+
+    def unsupported(*args, **kwargs):
+        raise NotImplementedError("no polar bokeh")
+
+    monkeypatch.setattr(geofig_charts, "render_bokeh", unsupported)
+    response = client.post(
+        "/charts/render.bokeh",
+        params=chart_params(),
+        json=render_body(renderer="bokeh"),
+        headers=auth_headers(),
+    )
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": "this template is not supported by the Bokeh renderer"
+    }
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("renderer exploded")
+
+    monkeypatch.setattr(geofig_charts, "render_bokeh", fail)
+    response = client.post(
+        "/charts/render.bokeh",
+        params=chart_params(),
+        json=render_body(renderer="bokeh"),
+        headers=auth_headers(),
+    )
+    assert response.status_code == 500
+    assert response.json() == {"detail": "chart rendering failed"}
+
+
+def test_bokeh_render_endpoint_cache_key_includes_renderer(monkeypatch) -> None:
+    rows = [{"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"}]
+    calls: list[dict[str, Any]] = []
+    item = {"target_id": None, "root_id": "p1", "doc": {"roots": {}}}
+
+    def fake_render(*args, **kwargs):
+        calls.append(kwargs)
+        return item
+
+    stub_template_description(monkeypatch)
+    monkeypatch.setattr(geofig_charts, "render_bokeh", fake_render)
+    client = TestClient(create_app(make_settings(rows)))
+
+    for _ in range(2):
+        response = client.post(
+            "/charts/render.bokeh",
+            params=chart_params(),
+            json=render_body(renderer="bokeh"),
+            headers=auth_headers(),
+        )
+        assert response.status_code == 200
+
+    assert len(calls) == 1
+
+
+def test_bokeh_render_endpoint_returns_a_real_geofig_document() -> None:
+    engine = pytest.importorskip("geofig_engine")
+    if not hasattr(engine, "describe_templates"):
+        pytest.skip("geofig template descriptions are unavailable")
+    pytest.importorskip("bokeh")
+    rows = [
+        {"ts": "2026-11-10T00:00:00", "value": 1.0, "group": "a"},
+        {"ts": "2026-11-10T01:00:00", "value": 2.0, "group": "a"},
+    ]
+    client = TestClient(create_app(make_settings(rows)))
+
+    response = client.post(
+        "/charts/render.bokeh",
+        params=chart_params(),
+        json=render_body(
+            mapping={"x": "ts", "y": "value"}, renderer="bokeh"
+        ),
+        headers=auth_headers(),
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["root_id"]
+    assert payload["doc"]["roots"]
+    assert payload["root_id"] in json.dumps(payload["doc"])
+
+
 def test_normalize_hidden_channels_deduplicates_and_validates() -> None:
     assert geofig_charts.normalize_hidden_channels(None) == ()
     assert geofig_charts.normalize_hidden_channels(
@@ -1107,6 +1291,21 @@ def test_legend_endpoint_rejects_unknown_hidden_channels() -> None:
 
     assert response.status_code == 400
     assert "hidden_channels" in response.json()["detail"]
+
+
+def test_legend_endpoints_reject_an_unknown_renderer() -> None:
+    client = TestClient(create_app(make_settings()))
+
+    for path in ("/charts/legend.png", "/charts/legend"):
+        response = client.post(
+            path,
+            params=chart_params(),
+            json=render_body(renderer="plotly"),
+            headers=auth_headers(),
+        )
+
+        assert response.status_code == 400
+        assert "renderer must be one of" in response.json()["detail"]
 
 
 def test_legend_endpoint_rejects_an_out_of_range_fontsize() -> None:

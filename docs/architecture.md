@@ -119,8 +119,9 @@ attached only to internal networks.
 8. The job records the final status and `file_id`; the spool file moves to
    `processed/` or `failed/`.
 9. Consumers read legacy endpoints or `/results/points` over `v_result` with their own
-   bearer token. The dashboard asks the read API for finished PNGs via
-   `POST /charts/render.png`, using template metadata from `GET /charts/templates`;
+   bearer token. The dashboard asks the read API for finished charts via
+   `POST /charts/render.png` (matplotlib PNG) or `POST /charts/render.bokeh` (a
+   Bokeh document JSON item), using template metadata from `GET /charts/templates`;
    both render legacy `/points` buckets with the optional `geofig-engine` extra
    inside the API process. Older clients keep using `/charts/timeseries.png`.
 
@@ -140,12 +141,12 @@ attached only to internal networks.
   `parse_xle`, `validate`, `load`, and dispatches to the observation JSON loaders.
 - `read-api`: FastAPI read-only service using `transducer_read`, including
   `/results/points` over `observation.v_result` and optional server-side rendering
-  through `/charts/render.png` and the legacy `/charts/timeseries.png` with
-  `geofig-engine`.
+  through `/charts/render.png`, `/charts/render.bokeh`, and the legacy
+  `/charts/timeseries.png` with `geofig-engine`.
 - `dashboard`: FastAPI + HoloViz Panel service with no database role and no client chart
-  code. It displays PNG bytes returned by `read-api`, forwards the browser's read token,
-  and persists shared scenes and per-user UI state in `state.json` on the
-  `dashboard_state` volume.
+  code. It displays PNG bytes or rehydrated Bokeh documents returned by `read-api`,
+  forwards the browser's read token, and persists shared scenes and per-user UI state in
+  `state.json` on the `dashboard_state` volume.
 - `caddy`: TLS terminator and path router for `/ingest/*`, `/api/*`, and `/dashboard/*`.
   The only service with a published port, and the only member of the non-internal `edge`
   network.
