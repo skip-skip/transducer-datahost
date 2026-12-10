@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import html
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, cast
 
@@ -124,15 +125,41 @@ SCALE_OPTIONS = {"Linear": "linear", "Log": "log"}
 RENDERER_OPTIONS = {"Matplotlib (PNG)": "matplotlib", "Bokeh (interactive)": "bokeh"}
 
 
-def bokeh_chart_pane(item: Any) -> Any:
-    """Embed an API-rendered Bokeh ``json_item`` payload in a Panel pane.
+# The legend host figure uses a fixed range that chart coordinates rarely land
+# in, so the swatch dummy glyphs normally never paint in the plot area.
+LEGEND_HOST_RANGE = (10.0, 11.0)
+
+
+@dataclass(frozen=True)
+class BokehChartView:
+    """A parsed Bokeh chart payload with its native legends detached.
+
+    Bokeh legends act on the renderers they list, so a legend hosted in another
+    figure can mute or hide the chart's glyphs as long as both figures belong to
+    one Bokeh document. The dashboard renders every chart and legend card in the
+    same Panel session document, then hosts the chart's legends in a separate
+    legend-only figure.
+    """
+
+    root: Any
+    plots: tuple[Any, ...]
+    legends: tuple[Any, ...]
+    mapping: dict[str, str]
+    pane: pn.pane.Bokeh
+
+
+def bokeh_chart_view(
+    item: Any, *, mapping: Mapping[str, str] | None = None
+) -> BokehChartView:
+    """Parse an API ``json_item`` payload and detach its native legends.
 
     The API serializes the model together with a temporary document. Panel
-    assigns the model to the session document, so the temporary root is
-    removed first; Bokeh rejects a model owned by two documents.
+    assigns the model to the session document, so the temporary root is removed
+    first; Bokeh rejects a model owned by two documents.
     """
 
     from bokeh.document import Document
+    from bokeh.models import Plot
 
     payload = item if isinstance(item, dict) else {}
     document_json = payload.get("doc")
@@ -144,7 +171,150 @@ def bokeh_chart_pane(item: Any) -> Any:
     if root is None:
         raise ValueError("the chart response has no Bokeh root model")
     document.remove_root(root)
-    return pn.pane.Bokeh(root, sizing_mode="stretch_both")
+
+    plots: tuple[Any, ...] = tuple(root.select({"type": Plot}))
+    legends: list[Any] = []
+    for plot in plots:
+        for legend in list(plot.legend):
+            # ``Plot.legend`` lists the legends placed in the figure's layout
+            # slots. Remove each from its slot so the chart card never draws it.
+            for slot in ("center", "above", "below", "left", "right"):
+                layout = getattr(plot, slot)
+                if legend in layout:
+                    layout.remove(legend)
+            legends.append(legend)
+
+    return BokehChartView(
+        root=root,
+        plots=plots,
+        legends=tuple(legends),
+        mapping={
+            str(channel): str(column)
+            for channel, column in (mapping or {}).items()
+            if column
+        },
+        pane=pn.pane.Bokeh(root, sizing_mode="stretch_both"),
+    )
+
+
+def bokeh_chart_pane(item: Any) -> Any:
+    """Embed an API-rendered Bokeh ``json_item`` chart without its legend."""
+
+    return bokeh_chart_view(item).pane
+
+
+def linked_legend_figure(
+    view: BokehChartView, *, hidden_channels: Sequence[str] = ()
+) -> Any | None:
+    """Build a legend-only figure linked to ``view``'s chart renderers.
+
+    Each legend entry lists a dummy renderer that paints the swatch (a plot can
+    only paint renderers it owns) and the chart's real renderers, which the
+    legend's click policy mutes or hides. ``hidden_channels`` drops whole
+    channel groups by matching their legend titles against the chart mapping.
+    Returns ``None`` when no entries remain.
+    """
+
+    from bokeh.models.annotations import Legend, LegendItem
+    from bokeh.models.ranges import Range1d
+    from bokeh.plotting import figure
+
+    hidden_columns = {
+        view.mapping[channel]
+        for channel in hidden_channels
+        if view.mapping.get(channel)
+    }
+    selected = [
+        legend
+        for legend in view.legends
+        if not (legend.title and legend.title in hidden_columns)
+    ]
+    if not selected:
+        return None
+
+    host = figure(
+        toolbar_location=None,
+        title=None,
+        x_range=Range1d(
+            start=LEGEND_HOST_RANGE[0], end=LEGEND_HOST_RANGE[1]
+        ),
+        y_range=Range1d(
+            start=LEGEND_HOST_RANGE[0], end=LEGEND_HOST_RANGE[1]
+        ),
+        min_border=0,
+        sizing_mode="stretch_both",
+        outline_line_alpha=0.0,
+        border_fill_alpha=0.0,
+        background_fill_alpha=0.0,
+    )
+    host.axis.visible = False
+    host.grid.visible = False
+
+    for legend in selected:
+        items = []
+        for entry in legend.items:
+            dummies = []
+            for renderer in entry.renderers:
+                dummy = _legend_swatch_renderer(renderer)
+                if dummy is not None:
+                    host.renderers.append(dummy)
+                    dummies.append(dummy)
+            items.append(
+                LegendItem(
+                    label=entry.label,
+                    renderers=[*dummies, *list(entry.renderers)],
+                )
+            )
+        if not items:
+            continue
+        # The bokeh type stubs expose ``Legend.items`` as a property, so set it
+        # after construction rather than passing it to the dataclass init.
+        hosted = Legend(
+            title=legend.title,
+            click_policy=legend.click_policy,
+        )
+        hosted.items = items
+        host.add_layout(hosted, "center")
+    if not host.legend:
+        return None
+    return host
+
+
+def _legend_swatch_renderer(renderer: Any) -> Any:
+    """Clone a chart renderer into a one-row dummy that paints its legend swatch.
+
+    Legend swatches are painted through the hosting plot's view manager, so a
+    renderer owned only by the chart figure has no view in the legend figure and
+    its swatch stays blank. The clone copies the glyph styling and one row of
+    the source data (for field-driven styling); its chart coordinates normally
+    fall outside the host's fixed range, so it does not paint in the plot area.
+    """
+
+    from bokeh.models.renderers import GlyphRenderer
+    from bokeh.models.sources import ColumnDataSource
+
+    source = getattr(renderer, "data_source", None)
+    data = getattr(source, "data", None)
+    if not isinstance(source, ColumnDataSource) or not data:
+        return None
+    columns: dict[str, list[Any]] = {}
+    for key, values in data.items():
+        try:
+            row = list(values)[:1]
+        except TypeError:
+            row = [values]
+        if not row:
+            return None
+        columns[key] = row
+    try:
+        glyph = renderer.glyph.clone()
+    except (AttributeError, TypeError):  # pragma: no cover - exotic renderer
+        return None
+    return GlyphRenderer(
+        glyph=glyph,
+        data_source=ColumnDataSource(data=columns),
+        name=f"legend-swatch-{renderer.id}",
+    )
 # The notice is an HTML pane too, so it carries its own stylesheet. Fixing it to
 # the viewport keeps transient messages out of the shell's layout.
 NOTICE_CSS = """
@@ -359,6 +529,11 @@ class DashboardShell:
         self._legend_channel_support: dict[
             tuple[str, tuple[Any, ...]], tuple[str, ...]
         ] = {}
+        # Parsed Bokeh charts keyed by figure ID. Linked legend panes reuse the
+        # chart's renderers so their click policy mutates the chart glyphs. A
+        # ``None`` value records a Bokeh chart that rendered without a document
+        # (no data or a render error), which has no legend to host.
+        self._bokeh_views: dict[str, BokehChartView | None] = {}
 
         # Session-local drafts keyed by figure ID. A draft holds only the
         # settings fields the user has changed, so publishing writes just those
@@ -1544,6 +1719,7 @@ class DashboardShell:
         ]
         for figure_id in removed_figures:
             figure_card = self._figure_cards.pop(figure_id)
+            self._bokeh_views.pop(figure_id, None)
             self._grid_item_ids.pop(str(id(figure_card)), None)
             if self._grid is not None:
                 self._grid.remove_card(figure_card)
@@ -1644,6 +1820,7 @@ class DashboardShell:
         self._scene_buttons = {}
         self._grid = None
         self._figure_cards = {}
+        self._bokeh_views = {}
         self._legend_cards = {}
         self._grid_item_ids = {}
         self.tray_card = None
@@ -2045,6 +2222,9 @@ class DashboardShell:
         return template, payload
 
     def _render_chart(self, figure: dict[str, Any]) -> Any:
+        figure_id = str(figure.get("id") or "")
+        # A chart re-render invalidates any legend pane built from its models.
+        self._bokeh_views.pop(figure_id, None)
         mappings = figure.get("mappings", {})
         query = self._figure_query(figure)
         if isinstance(query, str):
@@ -2094,13 +2274,23 @@ class DashboardShell:
             )
         if renderer == "bokeh" and render_bokeh is not None and template_payload:
             if document is None:
+                if figure_id:
+                    self._bokeh_views[figure_id] = None
                 return empty_chart_placeholder(figure, start, end)
+            _template, payload = template_payload
             try:
-                return bokeh_chart_pane(document)
+                view = bokeh_chart_view(
+                    document, mapping=payload.get("mapping") or {}
+                )
             except (TypeError, ValueError) as exc:
+                if figure_id:
+                    self._bokeh_views[figure_id] = None
                 return chart_placeholder(
                     f"Could not load chart: {exc}", error=True
                 )
+            if figure_id:
+                self._bokeh_views[figure_id] = view
+            return view.pane
         if image is None:
             return empty_chart_placeholder(figure, start, end)
         return pn.pane.Image(image, sizing_mode="stretch_both")
@@ -2158,13 +2348,32 @@ class DashboardShell:
 
         render_legend = getattr(self.client, "render_legend_png", None)
         template_payload = self._template_chart_payload(figure)
-        if render_legend is None or template_payload is None:
+        if template_payload is None:
             return chart_placeholder(
                 "Legend rendering is unavailable for this figure.",
                 error=True,
                 kind="legend",
             )
         _template, payload = template_payload
+        if payload.get("renderer") == "bokeh" and getattr(
+            self.client, "render_chart_bokeh", None
+        ) is not None:
+            figure_id = str(figure.get("id") or "")
+            if figure_id not in self._bokeh_views:
+                # The chart pane loads first; its document carries the legend.
+                return chart_placeholder("Loading legend.", kind="legend")
+            view = self._bokeh_views[figure_id]
+            if view is None:
+                return chart_placeholder(
+                    "No legend entries in this range.", kind="legend"
+                )
+            return self._linked_legend_pane(view, legend)
+        if render_legend is None:
+            return chart_placeholder(
+                "Legend rendering is unavailable for this figure.",
+                error=True,
+                kind="legend",
+            )
         payload = dict(payload)
         payload["hidden_channels"] = list(
             legend.get("hidden_channels") or []
@@ -2184,6 +2393,27 @@ class DashboardShell:
                 "No legend entries in this range.", kind="legend"
             )
         return pn.pane.Image(image, sizing_mode="stretch_both")
+
+    def _linked_legend_pane(
+        self, view: BokehChartView, legend: dict[str, Any]
+    ) -> Any:
+        """Render a Bokeh legend hosted in a figure linked to the chart."""
+
+        try:
+            host = linked_legend_figure(
+                view, hidden_channels=legend.get("hidden_channels") or []
+            )
+        except (AttributeError, TypeError, ValueError) as exc:
+            return chart_placeholder(
+                f"Could not load legend: {exc}",
+                error=True,
+                kind="legend",
+            )
+        if host is None:
+            return chart_placeholder(
+                "No legend entries in this range.", kind="legend"
+            )
+        return pn.pane.Bokeh(host, sizing_mode="stretch_both")
 
     def _render_settings(self) -> pn.Card:
         self.settings_body = pn.Column(

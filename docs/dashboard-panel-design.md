@@ -319,10 +319,10 @@ Shell (custom pn.Row / pn.Column with self-hosted CSS)
     └── SceneGrid (Panel GridStack subclass)
         ├── FigureCard
         │   ├── FigureRibbon (Button; drag handle; click to select)
-        │   └── ChartPane (Image pane or placeholder)
+        │   └── ChartPane (Image or Bokeh pane, or placeholder)
         └── LegendCard
             ├── FigureRibbon (Button; drag handle; click to select)
-            └── LegendPane (Image pane or placeholder)
+            └── LegendPane (Image or Bokeh pane, or placeholder)
 └── Tool SpeedDial (fixed bottom-right; Lock / Figure / Legend)
 ```
 
@@ -636,25 +636,30 @@ grid is discarded. The selected scene is stored in per-user UI state.
   `mappings.aggregation` selects the reducer behind the plotted `value`.
   `x_label` and `y_label` are applied to the axes. Matplotlib images have no
   client-side hover tooltip; Bokeh figures use the renderer's native tools,
-  hover, and per-figure legend.
+  hover, and an interactive legend.
 - Color grouping draws one colored line per distinct `group` value: group values
   `a`/`b`/`c` create three lines. Matplotlib images carry no separate legend;
-  Bokeh figures use the renderer's native per-figure legend. `color = none` draws
-  a single ungrouped line.
+  Bokeh chart payloads carry native legends that the dashboard detaches and
+  renders in a linked legend pane. `color = none` draws a single ungrouped line.
 - `204 No Content` shows "No data available." A failed chart shows an inline
   error and does not break the scene. A template the Bokeh renderer does not
   support (currently non-cartesian coords and linked child axes) reports a clear
   inline error; the matplotlib target remains available.
-- A legend pane is a second card type. `ReadClient.render_legend_png(...)` calls
-  `POST /charts/legend.png` with the linked figure's request plus hidden channels
-  and a font size; `ReadClient.legend_entries(...)` calls `POST /charts/legend`
-  to discover which channels the figure actually produces. Legend panes stay
-  matplotlib-based, so they render the same image for either target; the payload
-  still carries the renderer so switching a figure between targets invalidates
-  the legend cache and refreshes every linked legend card. The API builds the
-  same template specs as the chart, feeds them to `LegendAccumulator` restricted
-  to the visible channels, and renders them with
-  `MatplotlibRenderer.render_legend`. The linked figure keeps every series.
+- A legend pane is a second card type. For a matplotlib figure,
+  `ReadClient.render_legend_png(...)` calls `POST /charts/legend.png` with the
+  linked figure's request plus hidden channels and a font size; the API builds
+  the same template specs as the chart, feeds them to `LegendAccumulator`
+  restricted to the visible channels, and renders them with
+  `MatplotlibRenderer.render_legend`. For a Bokeh figure, the dashboard parses
+  the chart document, detaches its native legends, and hosts them in a
+  legend-only Bokeh figure. Chart and legend panes share the Panel session
+  document, so the legend's click policy mutes or hides the chart's renderers;
+  each entry pairs a one-row cloned-glyph dummy (which paints the swatch) with
+  the real chart renderers. Hidden channels drop legend groups by matching the
+  group column against the figure's mapping. `ReadClient.legend_entries(...)`
+  calls `POST /charts/legend` to discover which channels the figure actually
+  produces. The linked figure keeps every series, and both paths show the same
+  legend-shaped empty state when no entries remain.
 - Charts and legends for every item in the selected scene are loaded on scene
   open and re-rendered after publishing a linked figure. Lazy viewport loading is
   a follow-up.

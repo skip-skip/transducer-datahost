@@ -1423,6 +1423,35 @@ def bokeh_document_item() -> dict[str, Any]:
     return json_item(bokeh_figure(title="Renderer test"))
 
 
+def bokeh_document_item_with_legend(
+    *,
+    columns: tuple[str, ...] = ("series_id",),
+    labels: tuple[str, ...] = ("alpha", "beta"),
+) -> dict[str, Any]:
+    from bokeh.embed import json_item
+    from bokeh.models import Legend, LegendItem
+    from bokeh.plotting import figure as bokeh_figure
+
+    plot = bokeh_figure(title="Renderer test")
+    renderers = [
+        plot.scatter([0, 1], [0, 1], fill_color="#1f77b4", size=10)
+        for _label in labels
+    ]
+    for column in columns:
+        plot.add_layout(
+            Legend(
+                items=[
+                    LegendItem(label=label, renderers=[renderer])
+                    for label, renderer in zip(labels, renderers, strict=True)
+                ],
+                title=column,
+                click_policy="mute",
+            ),
+            "right",
+        )
+    return json_item(plot)
+
+
 def test_the_settings_card_offers_a_renderer_selector(tmp_path) -> None:
     shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
     shell.create_scene()
@@ -1436,6 +1465,8 @@ def test_the_settings_card_offers_a_renderer_selector(tmp_path) -> None:
 
 
 def test_changing_the_renderer_requests_a_bokeh_document(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
     import transducer_dashboard.workspace as workspace_module
 
     client = FakeReadClient(api_catalog())
@@ -1443,11 +1474,11 @@ def test_changing_the_renderer_requests_a_bokeh_document(tmp_path, monkeypatch) 
     client.bokeh_item = item
     panes: list[Any] = []
 
-    def fake_pane(payload):
+    def fake_view(payload, *, mapping=None):
         panes.append(payload)
-        return pn.pane.Markdown("bokeh")
+        return SimpleNamespace(pane=pn.pane.Markdown("bokeh"))
 
-    monkeypatch.setattr(workspace_module, "bokeh_chart_pane", fake_pane)
+    monkeypatch.setattr(workspace_module, "bokeh_chart_view", fake_view)
     shell, store = make_shell(tmp_path, client=client)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
@@ -1468,6 +1499,116 @@ def test_changing_the_renderer_requests_a_bokeh_document(tmp_path, monkeypatch) 
 
 
 def test_changing_the_renderer_refreshes_linked_legends(tmp_path) -> None:
+    from bokeh.models import GlyphRenderer
+
+    client = FakeReadClient(api_catalog())
+    client.bokeh_item = bokeh_document_item_with_legend()
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+    before = len(client.legend_calls)
+
+    shell.settings_chart_renderer.value = "bokeh"
+
+    # The linked legend shares the chart's Bokeh document, so no PNG legend is
+    # requested for a Bokeh figure.
+    assert len(client.legend_calls) == before
+    chart = shell.figure_cards[figure["id"]].chart
+    legend_chart = shell.legend_cards[legend["id"]].chart
+    assert isinstance(chart, pn.pane.Bokeh)
+    assert isinstance(legend_chart, pn.pane.Bokeh)
+    assert list(chart.object.legend) == []
+
+    host = legend_chart.object
+    chart_renderers = list(chart.object.select({"type": GlyphRenderer}))
+    assert [entry.title for entry in host.legend] == ["series_id"]
+    assert host.legend[0].click_policy == "mute"
+    for entry in host.legend[0].items:
+        assert entry.renderers[-1] in chart_renderers
+        assert entry.renderers[0] not in chart_renderers
+
+
+def test_bokeh_legend_entries_stay_clickable_in_the_session_document() -> None:
+    from bokeh.document import Document
+    from bokeh.models import GlyphRenderer
+
+    from transducer_dashboard.workspace import (
+        bokeh_chart_view,
+        linked_legend_figure,
+    )
+
+    view = bokeh_chart_view(
+        bokeh_document_item_with_legend(),
+        mapping={"color": "series_id"},
+    )
+    host = linked_legend_figure(view, hidden_channels=["color"])
+    assert host is None
+
+    host = linked_legend_figure(view)
+    assert host is not None
+    document = Document()
+    root = pn.Column(view.pane, pn.pane.Bokeh(host)).get_root(doc=document)
+    document.add_root(root)
+    chart_renderers = [
+        model
+        for model in view.root.references()
+        if isinstance(model, GlyphRenderer)
+    ]
+    assert chart_renderers
+    assert all(renderer.document is document for renderer in chart_renderers)
+    entry = host.legend[0].items[0]
+    assert entry.renderers[-1].document is document
+
+
+def test_a_bokeh_figure_without_legend_entries_shows_an_empty_legend(
+    tmp_path,
+) -> None:
+    client = FakeReadClient(api_catalog())
+    client.bokeh_item = bokeh_document_item()
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+
+    shell.settings_chart_renderer.value = "bokeh"
+
+    card = shell.legend_cards[legend["id"]]
+    assert isinstance(card.chart, pn.pane.HTML)
+    assert "No legend entries" in card.chart.object
+
+
+def test_a_bokeh_legend_waits_for_the_chart_document(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    client.bokeh_item = bokeh_document_item_with_legend()
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+    shell.settings_chart_renderer.value = "bokeh"
+    before = len(client.legend_calls)
+    shell._bokeh_views.clear()
+
+    chart = shell._render_legend(legend)
+
+    assert isinstance(chart, pn.pane.HTML)
+    assert "Loading legend" in chart.object
+    assert len(client.legend_calls) == before
+
+
+def test_a_bokeh_legend_without_chart_data_shows_an_empty_legend(tmp_path) -> None:
     client = FakeReadClient(api_catalog())
     shell, _ = make_shell(tmp_path, client=client)
     shell.create_scene()
@@ -1481,8 +1622,10 @@ def test_changing_the_renderer_refreshes_linked_legends(tmp_path) -> None:
 
     shell.settings_chart_renderer.value = "bokeh"
 
-    assert len(client.legend_calls) == before + 1
-    assert client.legend_calls[-1]["payload"]["renderer"] == "bokeh"
+    card = shell.legend_cards[legend["id"]]
+    assert isinstance(card.chart, pn.pane.HTML)
+    assert "No legend entries" in card.chart.object
+    assert len(client.legend_calls) == before
 
 
 def test_a_bokeh_chart_without_an_api_document_falls_back_to_png(tmp_path, monkeypatch) -> None:
@@ -1516,6 +1659,54 @@ def test_bokeh_chart_pane_rejects_a_malformed_document() -> None:
         bokeh_chart_pane({"doc": {}})
     with pytest.raises(ValueError, match="not a Bokeh document"):
         bokeh_chart_pane(None)
+
+
+def test_bokeh_chart_view_detaches_the_native_legends() -> None:
+    from transducer_dashboard.workspace import bokeh_chart_view
+
+    view = bokeh_chart_view(bokeh_document_item_with_legend())
+
+    assert isinstance(view.pane, pn.pane.Bokeh)
+    assert view.legends
+    assert all(not plot.legend for plot in view.plots)
+    assert all(legend.title == "series_id" for legend in view.legends)
+
+
+def test_linked_legend_figure_pairs_swatch_dummies_with_chart_renderers() -> None:
+    from bokeh.models import GlyphRenderer
+
+    from transducer_dashboard.workspace import (
+        bokeh_chart_view,
+        linked_legend_figure,
+    )
+
+    view = bokeh_chart_view(bokeh_document_item_with_legend())
+    host = linked_legend_figure(view)
+    assert host is not None
+    chart_renderers = list(view.root.select({"type": GlyphRenderer}))
+    assert chart_renderers
+    entry = host.legend[0].items[0]
+    assert len(entry.renderers) == 2
+    assert entry.renderers[0] not in chart_renderers
+    assert entry.renderers[1] in chart_renderers
+    assert host.legend[0].click_policy == "mute"
+
+
+def test_linked_legend_figure_filters_hidden_channels_by_mapping() -> None:
+    from transducer_dashboard.workspace import (
+        bokeh_chart_view,
+        linked_legend_figure,
+    )
+
+    view = bokeh_chart_view(
+        bokeh_document_item_with_legend(columns=("series_id", "location")),
+        mapping={"color": "series_id", "marker": "location"},
+    )
+
+    host = linked_legend_figure(view, hidden_channels=["color"])
+    assert host is not None
+    assert [legend.title for legend in host.legend] == ["location"]
+    assert linked_legend_figure(view, hidden_channels=["color", "marker"]) is None
 
 
 def test_reverting_chart_settings_to_the_default_clears_the_draft(tmp_path) -> None:
@@ -2642,7 +2833,7 @@ def test_a_remote_publish_rerenders_only_the_figure_card(tmp_path) -> None:
 
 def test_a_remote_renderer_publish_refreshes_the_figure_and_legend(tmp_path) -> None:
     broker = ChangeBroker()
-    item = bokeh_document_item()
+    item = bokeh_document_item_with_legend()
     client_a = FakeReadClient(api_catalog())
     client_b = FakeReadClient(api_catalog())
     client_a.bokeh_item = item
@@ -2669,8 +2860,9 @@ def test_a_remote_renderer_publish_refreshes_the_figure_and_legend(tmp_path) -> 
 
     assert len(client_b.bokeh_calls) == before_bokeh + 1
     assert client_b.bokeh_calls[-1]["payload"]["renderer"] == "bokeh"
-    assert len(client_b.legend_calls) == before_legend + 1
-    assert client_b.legend_calls[-1]["payload"]["renderer"] == "bokeh"
+    # A Bokeh legend is rebuilt from the chart document, not fetched as a PNG.
+    assert len(client_b.legend_calls) == before_legend
+    assert isinstance(shell_b.legend_cards[legend["id"]].chart, pn.pane.Bokeh)
 
 
 def test_a_remote_publish_preserves_a_local_draft_and_still_conflicts(

@@ -325,13 +325,13 @@ Scene canvas (right of the drawers):
   item. It is replaced by the real card as soon as the item arrives, without
   rebuilding the rest of the shell.
 - **Lock** disables moving, resizing, painting, selection, and both draw tools.
-- Each figure and legend pane has a title ribbon and a rendered image. Click the
-  ribbon to select and highlight it; drag the ribbon to move it; drag the
-  lower-right corner to resize. Resizing snaps to whole cells as you drag, so
-  the image reflows to the cell grid rather than to the exact pointer position.
-  Layouts persist immediately and survive reloads and restarts. Items stay
-  inside the fixed canvas; when it fills up, creating another item reports that
-  the scene has no room instead of growing the grid.
+- Each figure and legend pane has a title ribbon and a rendered chart, image, or
+  interactive Bokeh figure. Click the ribbon to select and highlight it; drag
+  the ribbon to move it; drag the lower-right corner to resize. Resizing snaps
+  to whole cells as you drag, so the chart reflows to the cell grid rather than
+  to the exact pointer position. Layouts persist immediately and survive reloads
+  and restarts. Items stay inside the fixed canvas; when it fills up, creating
+  another item reports that the scene has no room instead of growing the grid.
 
 Charts:
 
@@ -362,17 +362,24 @@ Charts:
   `YYYY-MM-DDT23:59:59.999999`; the fallback window uses `SITE_TIMEZONE`.
   Identical render requests are cached in the API for 60 seconds.
 - A color grouping draws one colored line per distinct group value (values
-  `a`/`b`/`c` produce three lines). The figure image itself carries no separate
-  legend; add a **Legend** pane to show the linked figure's legend groups. The
-  mapped x and y labels are applied to the figure's axes. As a rendered image,
-  the chart has no client-side hover tooltips.
-- A legend pane renders through `ReadClient.render_legend_png(...)`, which calls
-  `POST /charts/legend.png` with the linked figure's window, template, mapping,
-  settings, hidden channels, and font size. `ReadClient.legend_entries(...)`
-  calls `POST /charts/legend` to learn which channels that figure actually
-  produces, so the drawer only offers relevant checkboxes. Both endpoints reuse
-  `LegendAccumulator` and `MatplotlibRenderer.render_legend`; a pane with every
-  channel hidden, or with no data, renders a legend-shaped empty state.
+  `a`/`b`/`c` produce three lines). The figure card never draws a legend: the
+  dashboard detaches a Bokeh figure's native legends before embedding it, and
+  matplotlib images have no legend. Add a **Legend** pane to show the linked
+  figure's groups. The mapped x and y labels are applied to the figure's axes.
+  Matplotlib images have no client-side hover tooltips; Bokeh figures keep the
+  renderer's tools and hover behavior.
+- A matplotlib figure's legend pane renders through
+  `ReadClient.render_legend_png(...)`, which calls `POST /charts/legend.png` with
+  the linked figure's window, template, mapping, settings, hidden channels, and
+  font size. A Bokeh figure's legend pane is built from the chart document: the
+  dashboard hosts the detached native legend in a legend-only Bokeh figure in
+  the same Panel session document, so the legend's click policy mutes or hides
+  the chart's renderers. Hidden channels drop the legend groups whose column is
+  named by the figure's mapping; no legend PNG request is made for Bokeh
+  figures. `ReadClient.legend_entries(...)` calls `POST /charts/legend` to learn
+  which channels that figure actually produces, so the drawer only offers
+  relevant checkboxes. A pane with every channel hidden, or with no data,
+  renders a legend-shaped empty state.
 - `204 No Content` says no data is available; the dashboard draws a chart-shaped
   empty figure with the title, labels, and requested range. A read API failure
   shows an inline error without breaking the rest of the scene.
