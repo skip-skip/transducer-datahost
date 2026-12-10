@@ -559,6 +559,88 @@ class SceneGrid(pn.layout.GridStack):
           }
         }
 
+        // GridStack starts a drag from its handle, which is the whole card in
+        // the shadow-DOM layout, and it ignores a mousedown whose target is a
+        // form control. Gate the drag helper instead of moving its handle:
+        // accept a gesture only when it passed through the header ribbon, and
+        // re-target that event at the item so GridStack's form-control guard
+        // does not reject the ribbon Button. Nothing here changes the card DOM
+        // or the helper's drag element.
+        function from_ribbon(event) {
+          if (typeof event.composedPath === 'function') {
+            for (const node of event.composedPath()) {
+              if (
+                node &&
+                node.classList &&
+                node.classList.contains('figure-ribbon')
+              ) {
+                return true;
+              }
+            }
+            return false;
+          }
+          let node = event.target;
+          while (node) {
+            if (
+              node.classList &&
+              node.classList.contains('figure-ribbon')
+            ) {
+              return true;
+            }
+            node = node.parentNode || node.host || null;
+          }
+          return false;
+        }
+        function gate_drag_handle(item) {
+          const helper = item.ddElement && item.ddElement.ddDraggable;
+          if (!helper || helper.tdRibbonGate) {
+            return;
+          }
+          const original = helper._mouseDown;
+          if (typeof original !== 'function') {
+            return;
+          }
+          const frozen = helper.disabled !== false;
+          const gated = function (event) {
+            // A mousedown from the card body must not start a drag. Returning
+            // without touching the event leaves widget interactions alone.
+            if (!event || !event.target || !from_ribbon(event)) {
+              return true;
+            }
+            const retargeted = new Proxy(event, {
+              get(object, property) {
+                if (property === 'target') {
+                  return item;
+                }
+                const value = Reflect.get(object, property, object);
+                return typeof value === 'function'
+                  ? value.bind(object)
+                  : value;
+              }
+            });
+            return original(retargeted);
+          };
+          if (!frozen) {
+            // Disable with the old handler still in place so the listener is
+            // detached, then install the gate and re-attach it.
+            helper.disable();
+          }
+          helper._mouseDown = gated;
+          if (!frozen) {
+            helper.enable();
+          }
+          helper.tdRibbonGate = true;
+        }
+        function gate_drag_handles() {
+          if (!gridstack.el) {
+            return;
+          }
+          for (const item of gridstack.getGridItems()) {
+            gate_drag_handle(item);
+          }
+        }
+        state.gate_drag_handles = gate_drag_handles;
+
         const paint = document.createElement('div');
         paint.className = 'td-paint';
         grid.prepend(paint);
@@ -738,6 +820,7 @@ class SceneGrid(pn.layout.GridStack):
         }
         state.apply_lock = apply_lock;
         apply_lock(data.locked);
+        gate_drag_handles();
 
         grid.addEventListener('pointerdown', (event) => {
           if (data.locked || pending || event.button !== 0) {
@@ -964,6 +1047,11 @@ class SceneGrid(pn.layout.GridStack):
         "locked": """
         if (state.apply_lock) {
           state.apply_lock(data.locked)
+        }
+        // Locking destroys the drag helpers, so the gate has to be re-applied
+        // when they are rebuilt.
+        if (state.gate_drag_handles) {
+          state.gate_drag_handles()
         }
         """,
         "remote_layout": """

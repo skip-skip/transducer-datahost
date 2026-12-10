@@ -161,6 +161,45 @@ def test_scene_grid_uses_the_ribbon_as_the_drag_handle() -> None:
     assert "float: true" in render
 
 
+def test_the_drag_gate_starts_only_from_the_ribbon() -> None:
+    render = SceneGrid._scripts["render"]
+
+    # The ribbon lives in a card shadow root, so the gesture is recognised from
+    # the composed event path rather than a querySelector-based handle.
+    assert "function from_ribbon(event)" in render
+    assert "event.composedPath()" in render
+    assert "node.classList.contains('figure-ribbon')" in render
+    assert "function gate_drag_handle(item)" in render
+    assert "if (!event || !event.target || !from_ribbon(event)) {" in render
+    # GridStack ignores drags that start on a form control, so ribbon events
+    # are re-targeted at the item before the original handler sees them.
+    assert "if (property === 'target') {" in render
+    assert "return original(retargeted);" in render
+    # The card DOM and the helper's drag element are left untouched.
+    assert "helper.dragEl = " not in render
+    assert "shadowRoot" not in render
+
+
+def test_the_drag_gate_swaps_its_listener_in_the_right_order() -> None:
+    render = SceneGrid._scripts["render"]
+
+    # disable() must run while the original bound handler is still installed,
+    # otherwise the old listener would remain and bypass the gate.
+    disable_at = render.index("helper.disable();")
+    replace_at = render.index("helper._mouseDown = gated;")
+    enable_at = render.index("helper.enable();")
+    assert disable_at < replace_at < enable_at
+
+
+def test_the_drag_gate_is_reapplied_after_the_lock_state_changes() -> None:
+    lock_script = SceneGrid._scripts["locked"]
+
+    # Locking destroys the drag helpers, so the gate must be re-applied when
+    # they are rebuilt on unlock.
+    assert "if (state.gate_drag_handles) {" in lock_script
+    assert "state.gate_drag_handles()" in lock_script
+
+
 def test_scene_grid_starts_unlocked() -> None:
     grid = SceneGrid(ncols=GRID_COLUMNS, nrows=6)
 
