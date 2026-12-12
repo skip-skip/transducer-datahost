@@ -25,7 +25,7 @@ import io
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, cast
 
 import panel as pn
@@ -73,6 +73,30 @@ from .state import (
 RAIL_TAB_WIDTH = 44
 DRAWER_WIDTH = 340
 HEADER_HEIGHT = 56
+
+DATASET_EXPORT_ROW_LIMIT = 10000
+DATASET_PROBE_ROWS = 2000
+DATASET_READING_FIELDS = [
+    "location",
+    "location_id",
+    "serial_number",
+    "channel_no",
+    "identification",
+    "unit",
+    "data_kind",
+    "series_id",
+    "file_id",
+    "ts",
+    "ts_utc",
+    "value",
+    "filename",
+    "download_time",
+    "is_aquifer_test",
+    "timezone",
+]
+DATASET_COLUMN_FILTER_FIELDS = DATASET_READING_FIELDS
+DATASET_DATE_FIELDS = ["ts", "ts_utc", "download_time"]
+DATASET_VALUE_FIELDS = ["value"]
 
 SHELL_CSS = """
 .td-shell { background: #f5f6f8; }
@@ -2165,8 +2189,53 @@ class DashboardShell:
         )
 
     def _render_dataset_detail_page(self, dataset: dict[str, Any]) -> pn.Column:
-        name = html.escape(str(dataset.get("name", "Untitled dataset")))
-        op_count = datasets.count_operations(dataset)
+        dataset_id = str(dataset.get("id"))
+        name = str(dataset.get("name", "Untitled dataset"))
+        operations = dataset.get("operations", []) if isinstance(dataset.get("operations"), list) else []
+
+        name_input = pn.widgets.TextInput(
+            name="Dataset name",
+            value=name,
+            sizing_mode="stretch_width",
+            margin=(0, 0, 8, 0),
+        )
+
+        def on_name(event: Any, did: str = dataset_id) -> None:
+            if event.type == "changed" and event.name == "value":
+                self._rename_dataset(did, str(event.new or ""))
+
+        name_input.param.watch(on_name, "value", onlychanged=True)
+
+        add_type = pn.widgets.Select(
+            name="Add operation",
+            options={
+                "Column filter": "column_filter",
+                "Date range": "date_range",
+                "Value range": "value_range",
+            },
+            value="column_filter",
+            width=220,
+            margin=0,
+        )
+        add_button = pn.widgets.Button(name="Add", button_type="primary", width=90, margin=0)
+        add_button.on_click(
+            lambda event, did=dataset_id, sel=add_type: self._add_dataset_operation(did, str(sel.value))
+        )
+
+        op_rows: list[Any] = []
+        for index, op in enumerate(operations):
+            if isinstance(op, dict):
+                op_rows.append(self._render_operation_row(dataset_id, op, index=index, total=len(operations)))
+        if not op_rows:
+            op_rows.append(
+                pn.pane.HTML(
+                    "<div style='padding:0.75rem;border:1px dashed #b8c0cc;border-radius:0.4rem;color:#5b6472;'>"
+                    "No operations yet. Add a column filter or range to define this subset.</div>",
+                    sizing_mode="stretch_width",
+                    margin=0,
+                )
+            )
+
         return pn.Column(
             pn.Row(
                 pn.widgets.Button(
@@ -2178,19 +2247,16 @@ class DashboardShell:
                 ),
                 margin=(0, 0, 12, 0),
             ),
+            pn.pane.HTML("<h2 style='margin:0 0 0.5rem 0;'>Dataset</h2>", sizing_mode="stretch_width"),
+            name_input,
+            pn.Row(add_type, add_button, sizing_mode="stretch_width", styles={"align-items": "end"}, margin=(0, 0, 12, 0)),
             pn.pane.HTML(
-                f"<h2 style='margin:0 0 0.25rem 0;'>{name}</h2>"
-                f"<p class='td-muted' style='margin:0;color:#5b6472;'>"
-                f"{op_count} operation{'s' if op_count != 1 else ''}. "
-                "Operations editor coming in ticket 004.</p>",
-                sizing_mode="stretch_width",
-                margin=(0, 0, 16, 0),
-            ),
-            pn.pane.HTML(
-                "<div style='padding:1rem;border:1px dashed #b8c0cc;border-radius:0.4rem;"
-                "color:#5b6472;background:#fff;'>Dataset operations sub-page placeholder.</div>",
+                f"<p class='td-muted' style='margin:0 0 0.75rem 0;color:#5b6472;'>"
+                f"{len(operations)} operation{'s' if len(operations) != 1 else ''}. "
+                "Operations are ANDed in order and save immediately.</p>",
                 sizing_mode="stretch_width",
             ),
+            pn.Column(*op_rows, sizing_mode="stretch_width", margin=0),
             css_classes=["td-canvas"],
             sizing_mode="stretch_both",
             styles={
@@ -2269,6 +2335,407 @@ class DashboardShell:
             },
             margin=0,
         )
+
+    # -- dataset operations sub-page (ticket 004) -------------------------
+
+    def _render_operation_row(
+        self, dataset_id: str, operation: dict[str, Any], *, index: int, total: int
+    ) -> pn.Column:
+        op_id = str(operation.get("id"))
+        op_type = str(operation.get("type"))
+        title = {
+            "column_filter": "Column filter",
+            "date_range": "Date range",
+            "value_range": "Value range",
+        }.get(op_type, op_type or "Operation")
+
+        up = pn.widgets.Button(name="Up", button_type="default", width=55, margin=0, disabled=index == 0)
+        down = pn.widgets.Button(
+            name="Down", button_type="default", width=65, margin=0, disabled=index >= total - 1
+        )
+        delete = pn.widgets.Button(name="Delete", button_type="danger", width=75, margin=0)
+        up.on_click(lambda event, did=dataset_id, oid=op_id, i=index: self._move_dataset_operation(did, oid, i - 1))
+        down.on_click(lambda event, did=dataset_id, oid=op_id, i=index: self._move_dataset_operation(did, oid, i + 1))
+        delete.on_click(lambda event, did=dataset_id, oid=op_id: self._delete_dataset_operation(did, oid))
+
+        if op_type == "column_filter":
+            body = self._render_column_filter_editor(dataset_id, operation)
+        elif op_type == "date_range":
+            body = self._render_date_range_editor(dataset_id, operation)
+        elif op_type == "value_range":
+            body = self._render_value_range_editor(dataset_id, operation)
+        else:
+            body = pn.pane.HTML(f"<div>Unknown operation type: {html.escape(str(op_type))}</div>", margin=0)
+
+        return pn.Column(
+            pn.Row(
+                pn.pane.HTML(
+                    f"<strong>{index + 1}. {html.escape(title)}</strong>",
+                    sizing_mode="stretch_width",
+                    margin=0,
+                ),
+                up,
+                down,
+                delete,
+                sizing_mode="stretch_width",
+                styles={"align-items": "center", "gap": "0.5rem"},
+                margin=(0, 0, 8, 0),
+            ),
+            body,
+            sizing_mode="stretch_width",
+            styles={
+                "padding": "0.75rem",
+                "border": "1px solid #d8dde6",
+                "border-radius": "0.4rem",
+                "margin-bottom": "0.75rem",
+                "background": "#fbfcfe",
+            },
+        )
+
+    def _render_column_filter_editor(self, dataset_id: str, operation: dict[str, Any]) -> pn.Column:
+        op_id = str(operation.get("id"))
+        field = str(operation.get("field", DATASET_COLUMN_FILTER_FIELDS[0]))
+        if field not in DATASET_COLUMN_FILTER_FIELDS:
+            field = DATASET_COLUMN_FILTER_FIELDS[0]
+        options = self._dataset_field_values(field)
+        include = [v for v in operation.get("include", []) if isinstance(v, (str, int, float, bool))]
+        exclude = [v for v in operation.get("exclude", []) if isinstance(v, (str, int, float, bool))]
+        for value in include + exclude:
+            if value not in options:
+                options.append(value)
+        # CrossSelector options must be non-empty for usability; keep stable order.
+        option_values = options if options else include + [v for v in exclude if v not in include]
+        selected = [v for v in include if v in option_values]
+
+        field_select = pn.widgets.Select(
+            name="Field",
+            options=DATASET_COLUMN_FILTER_FIELDS,
+            value=field,
+            width=260,
+            margin=(0, 0, 8, 0),
+        )
+        selector = pn.widgets.CrossSelector(
+            name="Values (selected = include)",
+            value=selected,
+            options=option_values,
+            definition_order=False,
+            height=260,
+            sizing_mode="stretch_width",
+            margin=0,
+        )
+
+        def on_field(event: Any) -> None:
+            if event.type != "changed" or event.name != "value":
+                return
+            new_field = str(event.new)
+            values = self._dataset_field_values(new_field)
+            # New field starts with all values included.
+            self._update_dataset_operation(dataset_id, op_id, field=new_field, include=list(values), exclude=[])
+
+        def on_values(event: Any) -> None:
+            if event.type != "changed" or event.name != "value":
+                return
+            selected_values = list(event.new or [])
+            selected_set = set(selected_values)
+            all_values = list(selector.options)
+            excluded = [v for v in all_values if v not in selected_set]
+            self._update_dataset_operation(dataset_id, op_id, include=selected_values, exclude=excluded)
+
+        field_select.param.watch(on_field, "value", onlychanged=True)
+        selector.param.watch(on_values, "value", onlychanged=True)
+        return pn.Column(field_select, selector, sizing_mode="stretch_width")
+
+    def _render_date_range_editor(self, dataset_id: str, operation: dict[str, Any]) -> pn.Column:
+        op_id = str(operation.get("id"))
+        field = "ts"  # v1: only ts date range
+        start = self._coerce_datetime(operation.get("start")) or datetime.now() - timedelta(days=7)
+        end = self._coerce_datetime(operation.get("end")) or datetime.now()
+        if end < start:
+            start, end = end, start
+
+        # Slider needs bounds; widen around current selection.
+        span = end - start
+        pad = span / 4 if span.total_seconds() > 0 else timedelta(days=1)
+        bound_start = start - pad
+        bound_end = end + pad
+
+        field_display = pn.widgets.StaticText(name="Field", value="ts", margin=(0, 0, 8, 0))
+        slider = pn.widgets.DateRangeSlider(
+            name="Date range (ts)",
+            start=bound_start,
+            end=bound_end,
+            value=(start, end),
+            sizing_mode="stretch_width",
+            margin=0,
+        )
+
+        def on_range(event: Any) -> None:
+            if event.type != "changed" or event.name != "value":
+                return
+            value = event.new
+            if not isinstance(value, (tuple, list)) or len(value) != 2:
+                return
+            new_start, new_end = value
+            if new_start is None or new_end is None:
+                return
+            self._update_dataset_operation(
+                dataset_id,
+                op_id,
+                field="ts",
+                start=self._datetime_to_iso(new_start),
+                end=self._datetime_to_iso(new_end),
+            )
+
+        # value_throttled avoids saving on every drag tick; fallback to value.
+        watched = "value_throttled" if "value_throttled" in slider.param else "value"
+        slider.param.watch(on_range, watched, onlychanged=True)
+        return pn.Column(field_display, slider, sizing_mode="stretch_width")
+
+    def _render_value_range_editor(self, dataset_id: str, operation: dict[str, Any]) -> pn.Column:
+        op_id = str(operation.get("id"))
+        field = str(operation.get("field", "value"))
+        if field not in DATASET_VALUE_FIELDS:
+            field = "value"
+        try:
+            min_value = float(operation.get("min", 0.0))
+        except (TypeError, ValueError):
+            min_value = 0.0
+        try:
+            max_value = float(operation.get("max", 0.0))
+        except (TypeError, ValueError):
+            max_value = 0.0
+        if max_value < min_value:
+            min_value, max_value = max_value, min_value
+
+        field_select = pn.widgets.Select(
+            name="Field", options=DATASET_VALUE_FIELDS, value=field, width=260, margin=(0, 0, 8, 0)
+        )
+        # RangeSlider is used as the value-range control; bounds are widened around current values.
+        span = abs(max_value - min_value)
+        pad = span * 0.25 if span > 0 else max(abs(max_value), 1.0)
+        start_bound = min_value - pad
+        end_bound = max_value + pad
+        step = pad / 100 if pad > 0 else 0.01
+        slider = pn.widgets.RangeSlider(
+            name="Value range",
+            start=start_bound,
+            end=end_bound,
+            value=(min_value, max_value),
+            step=step,
+            sizing_mode="stretch_width",
+            margin=0,
+        )
+        min_input = pn.widgets.FloatInput(name="Min", value=min_value, width=160, margin=0)
+        max_input = pn.widgets.FloatInput(name="Max", value=max_value, width=160, margin=0)
+
+        def on_field(event: Any) -> None:
+            if event.type == "changed" and event.name == "value":
+                self._update_dataset_operation(dataset_id, op_id, field=str(event.new))
+
+        def on_slider(event: Any) -> None:
+            if event.type != "changed" or event.name != "value":
+                return
+            value = event.new
+            if not isinstance(value, (tuple, list)) or len(value) != 2:
+                return
+            lo, hi = float(value[0]), float(value[1])
+            self._update_dataset_operation(dataset_id, op_id, min=lo, max=hi)
+
+        def on_min(event: Any) -> None:
+            if event.type == "changed" and event.name == "value" and event.new is not None:
+                self._update_dataset_operation(dataset_id, op_id, min=float(event.new))
+
+        def on_max(event: Any) -> None:
+            if event.type == "changed" and event.name == "value" and event.new is not None:
+                self._update_dataset_operation(dataset_id, op_id, max=float(event.new))
+
+        field_select.param.watch(on_field, "value", onlychanged=True)
+        slider.param.watch(on_slider, "value", onlychanged=True)
+        min_input.param.watch(on_min, "value", onlychanged=True)
+        max_input.param.watch(on_max, "value", onlychanged=True)
+        return pn.Column(
+            field_select,
+            slider,
+            pn.Row(min_input, max_input, sizing_mode="stretch_width"),
+            sizing_mode="stretch_width",
+        )
+
+    def _dataset_field_values(self, field: str) -> list[Any]:
+        """Return unique values for a reading field (bounded probe)."""
+        values: list[Any] = []
+        seen: set[str] = set()
+
+        def add(value: Any) -> None:
+            if value is None:
+                return
+            key = repr(value)
+            if key in seen:
+                return
+            seen.add(key)
+            values.append(value)
+
+        # Probe a bounded sample of readings from the read API.
+        readings = getattr(self.client, "readings", None)
+        if callable(readings):
+            end = datetime.now()
+            start = end - timedelta(days=30)
+            try:
+                offset = 0
+                limit = 1000
+                while offset < DATASET_PROBE_ROWS:
+                    payload = readings(
+                        self.session.token,
+                        start=start.isoformat(),
+                        end=end.isoformat(),
+                        limit=min(limit, DATASET_PROBE_ROWS - offset),
+                        offset=offset,
+                        tz="local",
+                    )
+                    rows = payload.get("data", []) if isinstance(payload, dict) else []
+                    if not isinstance(rows, list) or not rows:
+                        break
+                    for row in rows:
+                        if isinstance(row, dict) and field in row:
+                            add(row.get(field))
+                    offset += len(rows)
+                    if len(rows) < limit:
+                        break
+            except (ReadApiError, TypeError, ValueError):
+                pass
+
+        # Fallback: keep any values already referenced by existing operations.
+        if not values:
+            for ds in self._state.get("datasets", []):
+                if not isinstance(ds, dict):
+                    continue
+                for op in ds.get("operations", []):
+                    if not isinstance(op, dict) or op.get("field") != field:
+                        continue
+                    for v in list(op.get("include", [])) + list(op.get("exclude", [])):
+                        add(v)
+
+        # Keep values JSON-friendly/stable for selectors.
+        normalized: list[Any] = []
+        for value in values:
+            if isinstance(value, (str, int, float, bool)):
+                normalized.append(value)
+            else:
+                normalized.append(str(value))
+        return normalized
+
+    @staticmethod
+    def _coerce_datetime(value: Any) -> datetime | None:
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, str) and value.strip():
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _datetime_to_iso(value: Any) -> str:
+        if isinstance(value, datetime):
+            return value.isoformat()
+        return str(value)
+
+    def _rename_dataset(self, dataset_id: str, name: str) -> None:
+        label = self.session.label
+
+        def operation(data: dict[str, Any]) -> None:
+            datasets.rename_dataset(data, dataset_id, name)
+            scenes.set_ui(data, label, selected_dataset_id=dataset_id, page=PAGE_DATASETS)
+
+        try:
+            self._state, _ = self.store.mutate(operation)
+        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+        self._clear_notice()
+        self.refresh()
+
+    def _add_dataset_operation(self, dataset_id: str, op_type: str) -> None:
+        label = self.session.label
+
+        # Compute defaults outside the state lock (may probe read API).
+        if op_type == "column_filter":
+            field = DATASET_COLUMN_FILTER_FIELDS[0]
+            values = self._dataset_field_values(field)
+            new_op = datasets.make_column_filter(field, include=list(values), exclude=[])
+        elif op_type == "date_range":
+            now = datetime.now()
+            start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            new_op = datasets.make_date_range("ts", start=start.isoformat(), end=now.isoformat())
+        elif op_type == "value_range":
+            new_op = datasets.make_value_range("value", minimum=0.0, maximum=1.0)
+        else:
+            self._notify(f"Unsupported operation type: {op_type}", error=True)
+            self.refresh()
+            return
+
+        def operation(data: dict[str, Any]) -> dict[str, Any]:
+            created = datasets.add_operation(data, dataset_id, dict(new_op))
+            scenes.set_ui(data, label, selected_dataset_id=dataset_id, page=PAGE_DATASETS)
+            return created
+
+        try:
+            self._state, _ = self.store.mutate(operation)
+        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+        self._clear_notice()
+        self.refresh()
+
+    def _update_dataset_operation(self, dataset_id: str, operation_id: str, **changes: Any) -> None:
+        label = self.session.label
+
+        def operation(data: dict[str, Any]) -> None:
+            datasets.update_operation(data, dataset_id, operation_id, **changes)
+            scenes.set_ui(data, label, selected_dataset_id=dataset_id, page=PAGE_DATASETS)
+
+        try:
+            self._state, _ = self.store.mutate(operation)
+        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+        self._clear_notice()
+        # No full refresh needed for every keystroke, but keeps UI consistent/easy.
+        self.refresh()
+
+    def _delete_dataset_operation(self, dataset_id: str, operation_id: str) -> None:
+        label = self.session.label
+
+        def operation(data: dict[str, Any]) -> None:
+            datasets.delete_operation(data, dataset_id, operation_id)
+            scenes.set_ui(data, label, selected_dataset_id=dataset_id, page=PAGE_DATASETS)
+
+        try:
+            self._state, _ = self.store.mutate(operation)
+        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+        self._clear_notice()
+        self.refresh()
+
+    def _move_dataset_operation(self, dataset_id: str, operation_id: str, new_index: int) -> None:
+        label = self.session.label
+
+        def operation(data: dict[str, Any]) -> None:
+            ds = datasets.get_dataset(data, dataset_id)
+            ops = ds.get("operations", [])
+            if not isinstance(ops, list) or new_index < 0 or new_index >= len(ops):
+                return
+            datasets.reorder_operation(data, dataset_id, operation_id, new_index)
+            scenes.set_ui(data, label, selected_dataset_id=dataset_id, page=PAGE_DATASETS)
+
+        try:
+            self._state, _ = self.store.mutate(operation)
+        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+        self._clear_notice()
+        self.refresh()
 
     def _dataset_csv(self, dataset_id: str) -> io.StringIO:
         dataset = datasets.find_dataset(self._state, dataset_id)

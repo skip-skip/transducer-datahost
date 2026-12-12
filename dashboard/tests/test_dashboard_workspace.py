@@ -367,6 +367,9 @@ def _pane_texts(obj: Any) -> list[str]:
     label = getattr(obj, "label", None)
     if isinstance(label, str):
         texts.append(label)
+    widget_value = getattr(obj, "value", None)
+    if isinstance(widget_value, str):
+        texts.append(widget_value)
     for child in getattr(obj, "objects", []) or []:
         texts.extend(_pane_texts(child))
     return texts
@@ -3081,11 +3084,12 @@ def test_datasets_page_lists_adds_opens_and_deletes_datasets(tmp_path) -> None:
     assert shell.selected_dataset_id == created["id"]
     assert shell.selected_page == "datasets"
 
-    # Detail/sub-page placeholder (ticket 004 will replace).
+    # Detail/sub-page (ticket 004).
     detail = shell.view.objects[1]
     detail_text = "\n".join(_pane_texts(detail))
     assert "Subset A" in detail_text
     assert "Back to datasets" in detail_text
+    assert "Add operation" in detail_text
 
     shell._back_to_datasets()
     assert shell.selected_dataset_id is None
@@ -3105,3 +3109,50 @@ def test_datasets_page_lists_adds_opens_and_deletes_datasets(tmp_path) -> None:
     after_text = "\n".join(_pane_texts(after))
     assert "No datasets yet" in after_text
     assert store.load()["datasets"] == []
+
+
+def test_dataset_operations_subpage_adds_updates_and_reorders(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Ops")
+    assert ds is not None
+    did = ds["id"]
+
+    # Add operations through shell actions (UI wiring uses these).
+    shell._add_dataset_operation(did, "column_filter")
+    shell._add_dataset_operation(did, "date_range")
+    shell._add_dataset_operation(did, "value_range")
+    state = store.load()
+    dataset = next(d for d in state["datasets"] if d["id"] == did)
+    assert [op["type"] for op in dataset["operations"]] == [
+        "column_filter",
+        "date_range",
+        "value_range",
+    ]
+
+    # Update operations (immediate-save behavior).
+    col_id = dataset["operations"][0]["id"]
+    date_id = dataset["operations"][1]["id"]
+    val_id = dataset["operations"][2]["id"]
+    shell._update_dataset_operation(did, col_id, field="serial_number", include=["A"], exclude=["B"])
+    shell._update_dataset_operation(did, date_id, start="2026-01-01T00:00:00", end="2026-01-02T00:00:00")
+    shell._update_dataset_operation(did, val_id, min=1.5, max=3.5)
+
+    # Reorder and delete.
+    shell._move_dataset_operation(did, val_id, 0)
+    shell._delete_dataset_operation(did, date_id)
+
+    state = store.load()
+    dataset = next(d for d in state["datasets"] if d["id"] == did)
+    assert [op["type"] for op in dataset["operations"]] == ["value_range", "column_filter"]
+    assert dataset["operations"][0]["min"] == 1.5
+    assert dataset["operations"][0]["max"] == 3.5
+    assert dataset["operations"][1]["field"] == "serial_number"
+    assert dataset["operations"][1]["include"] == ["A"]
+    assert dataset["operations"][1]["exclude"] == ["B"]
+
+    # Rename persists.
+    shell._rename_dataset(did, "Ops renamed")
+    state = store.load()
+    dataset = next(d for d in state["datasets"] if d["id"] == did)
+    assert dataset["name"] == "Ops renamed"
