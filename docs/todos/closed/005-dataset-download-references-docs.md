@@ -1,6 +1,6 @@
 # 005 - Dataset download, references, and docs
 
-- Status: open
+- Status: closed
 - Priority: medium
 - Owner: unassigned
 - Related: `002-datasets-state-domain.md`, `003-datasets-list-page.md`, `004-dataset-operations-subpage.md`
@@ -41,12 +41,12 @@ Complete dataset download/reference behavior and document the new multi-page dat
 
 ## Acceptance criteria
 
-- [ ] Download action produces a CSV for the selected dataset.
-- [ ] CSV contains rows matching the dataset operations (per confirmed data source).
-- [ ] Export respects agreed safety bounds (row/time/size limit) and surfaces errors clearly.
-- [ ] Reference count remains `0` and is documented as "no dataset binding yet".
-- [ ] Docs updated: `docs/dashboard.md`, `docs/data-model.md`, and roadmap/design docs as needed.
-- [ ] Ticket(s) moved to `closed/` when complete.
+- [x] Download action produces a CSV for the selected dataset.
+- [x] CSV contains rows matching the dataset operations (per confirmed data source).
+- [x] Export respects agreed safety bounds (row/time/size limit) and surfaces errors clearly.
+- [x] Reference count remains `0` and is documented as "no dataset binding yet".
+- [x] Docs updated: `docs/dashboard.md`, `docs/data-model.md`, and roadmap/design docs as needed.
+- [x] Ticket(s) moved to `closed/` when complete.
 
 ## Files likely touched
 

@@ -111,7 +111,7 @@ in PostgreSQL.
 
 ```json
 {
-  "version": 4,
+  "version": 5,
   "scenes": [
     {
       "id": "6b1e0c...",
@@ -148,9 +148,35 @@ in PostgreSQL.
     "analyst-1": {
       "selected_scene_id": "6b1e0c...",
       "selected_figure_id": "5f0c8e...",
-      "scenes_tray_collapsed": false
+      "scenes_tray_collapsed": false,
+      "page": "dashboards",
+      "selected_dataset_id": null
     }
-  }
+  },
+  "datasets": [
+    {
+      "id": "a1b2c3...",
+      "name": "GC-1980 January",
+      "operations": [
+        {
+          "id": "op-1...",
+          "type": "date_range",
+          "field": "ts",
+          "start": "2026-01-01T00:00:00",
+          "end": "2026-01-31T00:00:00"
+        },
+        {
+          "id": "op-2...",
+          "type": "column_filter",
+          "field": "serial_number",
+          "include": ["GC-1980"],
+          "exclude": []
+        }
+      ],
+      "created_at": "2026-11-11T13:00:00Z",
+      "updated_at": "2026-11-11T13:00:00Z"
+    }
+  ]
 }
 ```
 
@@ -187,7 +213,18 @@ Rules:
 - The selected scene, selected figure, scenes drawer collapse state, selected page,
   and selected dataset are stored per token label under `ui`. The settings drawer
   collapse state and unpublished figure drafts are session-only and are not persisted.
+- `datasets` are shared between every valid read token. Each dataset stores `id`,
+  `name`, `operations`, `created_at`, and `updated_at`. A dataset is a saved
+  definition over the read API's readings, not a copied row set. Operations are
+  ANDed in list order:
+  - `column_filter` stores `field`, `include`, and `exclude` lists; a row matches
+    when its value is in `include` (when non-empty) and not in `exclude`.
+  - `date_range` stores `field`, `start`, and `end` ISO timestamps; a row matches
+    when its timestamp is inside the inclusive range.
+  - `value_range` stores `field`, `min`, and `max`; a row matches when its numeric
+    value is inside the inclusive range.
 - Figure and scene IDs are UUIDs because there is no database identity column.
+  Dataset IDs are UUIDs for the same reason.
 
 A version 4 state document is migrated additively to version 5 on first load (scenes
 preserved; `datasets` and new UI defaults added). Version 1/2/3 documents are
@@ -211,12 +248,18 @@ Write safety:
 ## 4. UI
 
 A single header banner spans the full width of the viewport in three regions:
-the brand `Transducer dashboard` on the left, the selected scene name and its
-figure count (`Demo · 2 figures`, or `No scene selected`) in the center, and
-`Signed in as <user>` with Sign out on the right. It is fixed to the top of the
-screen at a constant height: it does not widen with the grid and does not move
+a page selector on the left (`Dashboards` / `Datasets`), the selected scene name
+and its figure count (`Demo · 2 figures`, or `No scene selected`) in the center,
+and `Signed in as <user>` with Sign out on the right. It is fixed to the top of
+the screen at a constant height: it does not widen with the grid and does not move
 when the canvas scrolls. The canvas below the banner is just the grid; the scene
 title and count are not repeated there.
+
+The page selector replaces the former brand text and switches between the
+Dashboards workspace and the Datasets browser. The selected page is persisted
+per token label in `ui[<label>].page` (default `dashboards`), so a reload returns
+to the last page. The Datasets page hides the scene name in the header center
+because it does not operate on a scene.
 
 Left rail (two independent full-height ribbon drawers):
 
@@ -383,6 +426,59 @@ Charts:
 - `204 No Content` says no data is available; the dashboard draws a chart-shaped
   empty figure with the title, labels, and requested range. A read API failure
   shows an inline error without breaking the rest of the scene.
+
+### Datasets page
+
+The Datasets page replaces the scene grid with a single list of dataset rows. It
+uses the same header and page selector; the header center shows no scene name.
+The selected page and selected dataset are persisted per token label
+(`ui[<label>].page`, `ui[<label>].selected_dataset_id`).
+
+- Each row shows the dataset name as a link, its operation count, its reference
+  count, a `Delete` control, and a `Download` control. Rows are ordered by the
+  shared `datasets` list order.
+- `+ Add dataset` creates a dataset with a default generated name, persists it,
+  selects it, and opens its operations sub-page.
+- Clicking a dataset name opens its operations sub-page (see below). The list is
+  hidden while a dataset is open, and a back control returns to the list.
+- `Delete` takes two clicks (delete, then `Confirm`), matching scene and figure
+  deletion. Deleting a dataset does not delete any reading rows.
+- Reference count is always `0` for now: no figure-to-dataset binding exists in
+  this phase. The count is shown for the eventual binding feature.
+- All reference counts are `0`; datasets are shared state and do not depend on a
+  scene.
+
+Dataset operations sub-page:
+
+- The title is editable and saves immediately; a blank name is rejected.
+- `+ Add operation` offers `column_filter`, `date_range`, and `value_range`.
+  Operations are ANDed in list order and edits save immediately (no Publish step).
+- `column_filter`: a field selector (currently every potential reading column),
+  plus a CrossSelector. Every unique server value discovered for the field starts
+  in the Include pane; moving values to Exclude removes matching rows.
+- `date_range`: a field selector (default `ts`) with start and end timestamps.
+- `value_range`: a `value` field selector with minimum and maximum numbers.
+- Each operation can be moved up/down in the order and deleted.
+
+Download:
+
+- `Download` produces a CSV named `dataset-<safe-name>-<YYYYmmdd-HHMMSS>.csv`
+  containing the reading rows that match the dataset operations, not only the
+  dataset definition.
+- The row source is the read API `/readings`, paged with `limit`/`offset`.
+  Supported operations are compiled to API filters to narrow the fetch: a single
+  `serial_number`, `channel_no`, or `data_kind` include and the `ts` date range
+  become query parameters. Every operation is still applied client-side so the
+  CSV matches the definition even when an operation cannot be compiled.
+- Export is enabled only when the dataset has a `date_range` operation on `ts`
+  (the read API requires a bounded `start`/`end`) and a capped probe finds at
+  most 10,000 matching rows. The probe stops at 10,001 rows.
+- When the probe exceeds 10,000 rows the button is disabled with a tooltip such
+  as `Dataset too large to export (>10,000 rows)`. When the dataset has no `ts`
+  date range it is disabled with `Add a Date range (ts) operation before export.`
+  Other read API failures surface as `Export unavailable: <reason>`.
+- Larger-than-memory exports are not attempted; there is no background export
+  job. Export only streams rows the capped probe already covered.
 
 ## 5. Read API additions
 

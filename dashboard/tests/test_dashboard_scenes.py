@@ -596,6 +596,8 @@ def test_ui_defaults_and_updates() -> None:
         "selected_figure_id": None,
         "selected_legend_id": None,
         "scenes_tray_collapsed": False,
+        "page": "dashboards",
+        "selected_dataset_id": None,
     }
 
     ui = scenes.set_ui(

@@ -6,7 +6,7 @@ from typing import Any
 import panel as pn
 import pytest
 
-from transducer_dashboard import chart_templates, scenes, time_windows
+from transducer_dashboard import chart_templates, datasets, scenes, time_windows
 from transducer_dashboard.auth import Session
 from transducer_dashboard.grid import GRID_BACKGROUND
 from transducer_dashboard.notifications import ChangeBroker
@@ -3112,11 +3112,12 @@ def test_datasets_page_lists_adds_opens_and_deletes_datasets(tmp_path) -> None:
 
 
 def test_dataset_operations_subpage_adds_updates_and_reorders(tmp_path) -> None:
-    shell, store = make_shell(tmp_path, label="alice")
+    shell, store = make_shell(tmp_path, label="alice", client=FakeReadClient())
     shell.page_selector.value = "datasets"
     ds = shell.create_dataset("Ops")
     assert ds is not None
     did = ds["id"]
+    shell.client.readings = lambda token, **params: {"data": [], "pagination": {"count": 0}}  # type: ignore[attr-defined]
 
     # Add operations through shell actions (UI wiring uses these).
     shell._add_dataset_operation(did, "column_filter")
@@ -3134,8 +3135,12 @@ def test_dataset_operations_subpage_adds_updates_and_reorders(tmp_path) -> None:
     col_id = dataset["operations"][0]["id"]
     date_id = dataset["operations"][1]["id"]
     val_id = dataset["operations"][2]["id"]
-    shell._update_dataset_operation(did, col_id, field="serial_number", include=["A"], exclude=["B"])
-    shell._update_dataset_operation(did, date_id, start="2026-01-01T00:00:00", end="2026-01-02T00:00:00")
+    shell._update_dataset_operation(
+        did, col_id, field="serial_number", include=["A"], exclude=["B"]
+    )
+    shell._update_dataset_operation(
+        did, date_id, start="2026-01-01T00:00:00", end="2026-01-02T00:00:00"
+    )
     shell._update_dataset_operation(did, val_id, min=1.5, max=3.5)
 
     # Reorder and delete.
@@ -3156,3 +3161,72 @@ def test_dataset_operations_subpage_adds_updates_and_reorders(tmp_path) -> None:
     state = store.load()
     dataset = next(d for d in state["datasets"] if d["id"] == did)
     assert dataset["name"] == "Ops renamed"
+
+
+def test_dataset_download_exports_matching_rows_and_enforces_limit(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Export")
+    assert ds is not None
+    did = ds["id"]
+
+    # Date range compiles to /readings params; column filter applied client-side.
+    def set_ops(data):
+        ds = datasets.get_dataset(data, did)
+        ds["operations"] = [
+            datasets.make_date_range("ts", start="2026-01-01T00:00:00", end="2026-01-31T00:00:00"),
+            datasets.make_column_filter("serial_number", include=["SN1"], exclude=[]),
+        ]
+        return ds
+
+    store.mutate(set_ops)
+    shell._state = store.load()
+
+    rows = [
+        {"ts": "2026-01-02T00:00:00", "serial_number": "SN1", "value": 1.0, "location": "A"},
+        {"ts": "2026-01-03T00:00:00", "serial_number": "SN2", "value": 2.0, "location": "B"},
+        {"ts": "2026-01-04T00:00:00", "serial_number": "SN1", "value": 3.0, "location": "A"},
+    ]
+    calls = []
+
+    def fake_readings(token, **params):
+        calls.append(dict(params))
+        return {
+            "data": rows,
+            "pagination": {
+                "count": len(rows),
+                "offset": params.get("offset", 0),
+                "limit": params.get("limit", 1000),
+            },
+        }
+
+    shell.client.readings = fake_readings  # type: ignore[attr-defined]
+
+    eligible, count, reason = shell._dataset_export_status(datasets.get_dataset(shell._state, did))
+    assert eligible is True
+    assert count == 2
+    assert reason == ""
+    assert calls[0]["start"] == "2026-01-01T00:00:00"
+    assert calls[0]["end"] == "2026-01-31T00:00:00"
+
+    buf = shell._dataset_csv(did)
+    text = buf.getvalue()
+    assert "serial_number" in text.splitlines()[0]
+    assert "SN1" in text
+    assert "SN2" not in text
+
+    # Over-limit probe disables export.
+    many_rows = [
+        {"ts": "2026-01-02T00:00:00", "serial_number": "SN1", "value": float(i)}
+        for i in range(10002)
+    ]
+    shell.client.readings = lambda token, **params: {  # type: ignore[attr-defined]
+        "data": many_rows,
+        "pagination": {"count": len(many_rows)},
+    }
+    eligible2, count2, reason2 = shell._dataset_export_status(
+        datasets.get_dataset(shell._state, did)
+    )
+    assert eligible2 is False
+    assert count2 > 10000
+    assert "too large" in reason2.lower()

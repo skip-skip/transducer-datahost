@@ -2311,14 +2311,20 @@ class DashboardShell:
             delete_button.on_click(lambda event, did=dataset_id: self._request_delete_dataset(did))
             delete_control = delete_button
 
+        eligible, row_count, reason = self._dataset_export_status(dataset)
         download = pn.widgets.FileDownload(
             label="Download",
             button_type="default",
             width=100,
             margin=0,
-            filename=f"dataset-{dataset_id}.csv",
+            filename=self._dataset_csv_filename(dataset),
             callback=lambda did=dataset_id: self._dataset_csv(did),
+            disabled=not eligible,
         )
+        if not eligible:
+            download.description = reason
+        elif row_count is not None:
+            download.description = f"Export {row_count} matching rows as CSV."
 
         return pn.Row(
             name_button,
@@ -2737,24 +2743,249 @@ class DashboardShell:
         self._clear_notice()
         self.refresh()
 
+    def _dataset_csv_filename(self, dataset: dict[str, Any] | None) -> str:
+        name = str(dataset.get("name", "dataset")) if isinstance(dataset, dict) else "dataset"
+        safe = (
+            "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in name).strip("-")
+            or "dataset"
+        )
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        return f"dataset-{safe}-{stamp}.csv"
+
+    def _dataset_has_bounded_window(self, dataset: dict[str, Any]) -> bool:
+        ops = dataset.get("operations", []) if isinstance(dataset.get("operations"), list) else []
+        return any(
+            isinstance(op, dict)
+            and op.get("type") == "date_range"
+            and op.get("field") == "ts"
+            for op in ops
+        )
+
+    def _dataset_export_status(
+        self, dataset: dict[str, Any] | None
+    ) -> tuple[bool, int | None, str]:
+        """Return (eligible, count_or_none, reason).
+
+        Uses a capped probe (max 10,001 matching rows). Export requires a bounded
+        ts date_range operation because /readings requires start/end.
+        """
+        if not isinstance(dataset, dict):
+            return False, None, "Dataset not found."
+        if not self._dataset_has_bounded_window(dataset):
+            return False, None, "Add a Date range (ts) operation before export."
+        readings = getattr(self.client, "readings", None)
+        if not callable(readings):
+            return False, None, "Read API client does not support readings export."
+        try:
+            _rows, total = self._collect_dataset_rows(
+                dataset, max_rows=DATASET_EXPORT_ROW_LIMIT + 1
+            )
+        except Exception as exc:
+            return False, None, f"Export unavailable: {exc}"
+        if total > DATASET_EXPORT_ROW_LIMIT:
+            return (
+                False,
+                total,
+                f"Dataset too large to export (>{DATASET_EXPORT_ROW_LIMIT:,} rows).",
+            )
+        return True, total, ""
+
+    def _collect_dataset_rows(
+        self, dataset: dict[str, Any], *, max_rows: int | None = None
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Fetch matching reading rows for dataset operations.
+
+        Compiles supported operations to /readings filters where possible:
+        - single column_filter on serial_number/channel_no/data_kind -> API params
+        - single date_range on ts -> start/end params
+        Remaining operations are applied client-side. Probe mode stops after max_rows.
+        """
+        operations = (
+            dataset.get("operations", [])
+            if isinstance(dataset.get("operations"), list)
+            else []
+        )
+        params: dict[str, Any] = {"tz": "local"}
+        client_ops: list[dict[str, Any]] = []
+
+        serial_values: list[str] | None = None
+        channel_values: list[int] | None = None
+        data_kind_values: list[str] | None = None
+        start_value: str | None = None
+        end_value: str | None = None
+
+        for op in operations:
+            if not isinstance(op, dict):
+                continue
+            op_type = op.get("type")
+            if op_type == "column_filter":
+                field = str(op.get("field", ""))
+                include = [
+                    v
+                    for v in op.get("include", [])
+                    if isinstance(v, (str, int, float, bool))
+                ]
+                exclude = [
+                    v
+                    for v in op.get("exclude", [])
+                    if isinstance(v, (str, int, float, bool))
+                ]
+                # Compile simple single-value include filters to API params for narrowing.
+                if (
+                    field == "serial_number"
+                    and len(include) == 1
+                    and not exclude
+                    and isinstance(include[0], str)
+                ):
+                    serial_values = [include[0]]
+                elif field == "channel_no" and len(include) == 1 and not exclude:
+                    try:
+                        channel_values = [int(include[0])]
+                    except (TypeError, ValueError):
+                        pass
+                elif (
+                    field == "data_kind"
+                    and len(include) == 1
+                    and not exclude
+                    and isinstance(include[0], str)
+                ):
+                    data_kind_values = [include[0]]
+                # Always apply client-side too for correctness.
+                client_ops.append(op)
+            elif op_type == "date_range":
+                if str(op.get("field")) == "ts" and start_value is None and end_value is None:
+                    start_value = str(op.get("start"))
+                    end_value = str(op.get("end"))
+                client_ops.append(op)
+            elif op_type == "value_range":
+                client_ops.append(op)
+            else:
+                client_ops.append(op)
+
+        # /readings requires a bounded start/end window; fall back defensively.
+        if start_value is None or end_value is None:
+            end_dt = datetime.now()
+            start_dt = end_dt - timedelta(days=30)
+            start_value = start_value or start_dt.isoformat()
+            end_value = end_value or end_dt.isoformat()
+
+        params["start"] = start_value
+        params["end"] = end_value
+        if serial_values and len(serial_values) == 1:
+            params["serial"] = serial_values[0]
+        if channel_values and len(channel_values) == 1:
+            params["channel"] = channel_values[0]
+        if data_kind_values and len(data_kind_values) == 1:
+            params["data_kind"] = data_kind_values[0]
+
+        matched: list[dict[str, Any]] = []
+        total = 0
+        offset = 0
+        limit = 1000
+        readings = getattr(self.client, "readings", None)
+        if not callable(readings):
+            raise ReadApiError(501, "read client does not support readings export")
+
+        while True:
+            payload = readings(self.session.token, offset=offset, limit=limit, **params)
+            rows = payload.get("data", []) if isinstance(payload, dict) else []
+            if not isinstance(rows, list) or not rows:
+                break
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if self._dataset_row_matches(row, client_ops):
+                    total += 1
+                    if max_rows is None or len(matched) < max_rows:
+                        matched.append(row)
+                    if max_rows is not None and total > max_rows:
+                        return matched, total
+            offset += len(rows)
+            if len(rows) < limit:
+                break
+            # Safety bound for export path.
+            if offset > 50000:
+                break
+        return matched, total
+
+    @staticmethod
+    def _dataset_row_matches(row: dict[str, Any], operations: list[dict[str, Any]]) -> bool:
+        for op in operations:
+            op_type = op.get("type")
+            if op_type == "column_filter":
+                field = str(op.get("field", ""))
+                value = row.get(field)
+                include = op.get("include", [])
+                exclude = op.get("exclude", [])
+                if isinstance(include, list) and include:
+                    if value not in include:
+                        return False
+                if isinstance(exclude, list) and value in exclude:
+                    return False
+            elif op_type == "date_range":
+                field = str(op.get("field", "ts"))
+                raw = row.get(field)
+                if raw is None:
+                    return False
+                try:
+                    dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                    start = datetime.fromisoformat(str(op.get("start")).replace("Z", "+00:00"))
+                    end = datetime.fromisoformat(str(op.get("end")).replace("Z", "+00:00"))
+                except Exception:
+                    return False
+                if dt.tzinfo is None and start.tzinfo is not None:
+                    start = start.replace(tzinfo=None)
+                    end = end.replace(tzinfo=None)
+                if dt.tzinfo is not None and start.tzinfo is None:
+                    dt = dt.replace(tzinfo=None)
+                if dt < start or dt > end:
+                    return False
+            elif op_type == "value_range":
+                field = str(op.get("field", "value"))
+                value = row.get(field)
+                min_raw = op.get("min")
+                max_raw = op.get("max")
+                if value is None or min_raw is None or max_raw is None:
+                    return False
+                try:
+                    num = float(value)
+                    min_v = float(min_raw)
+                    max_v = float(max_raw)
+                except (TypeError, ValueError):
+                    return False
+                if num < min_v or num > max_v:
+                    return False
+        return True
+
     def _dataset_csv(self, dataset_id: str) -> io.StringIO:
         dataset = datasets.find_dataset(self._state, dataset_id)
-        name = str(dataset.get("name", "dataset")) if isinstance(dataset, dict) else "dataset"
-        safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in name).strip("-") or "dataset"
-        # Ticket 005 will compile operations and enforce the 10k-row export cap.
-        # For now return a definition-only CSV so the list-page download control is wired.
+        if not isinstance(dataset, dict):
+            raise ValueError("dataset not found")
+        if not self._dataset_has_bounded_window(dataset):
+            raise ValueError(
+                "Add a Date range (ts) operation before export "
+                "(read API requires a bounded time window)."
+            )
+
+        rows, total = self._collect_dataset_rows(dataset, max_rows=DATASET_EXPORT_ROW_LIMIT + 1)
+        if total > DATASET_EXPORT_ROW_LIMIT:
+            raise ValueError(
+                f"Dataset too large to export ({total} rows; limit is {DATASET_EXPORT_ROW_LIMIT})."
+            )
+
+        columns: list[str] = [c for c in DATASET_READING_FIELDS if any(c in row for row in rows)]
+        extra = sorted({k for row in rows for k in row.keys() if k not in columns})
+        columns.extend(extra)
+        if not columns:
+            columns = list(DATASET_READING_FIELDS)
+
         buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow(["dataset_id", "dataset_name", "operation_count", "reference_count", "note"])
-        writer.writerow([
-            dataset_id,
-            name,
-            datasets.count_operations(dataset) if isinstance(dataset, dict) else 0,
-            datasets.count_references(self._state, dataset_id),
-            "Export of matching reading rows is implemented in ticket 005.",
-        ])
+        writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
         buf.seek(0)
-        buf.name = f"{safe}.csv"
+        buf.name = self._dataset_csv_filename(dataset)
         return buf
 
     def _render_rail(self) -> pn.Row:

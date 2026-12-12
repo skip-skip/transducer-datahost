@@ -173,6 +173,13 @@ the CDN to `connect-src`.
 
 State remains one JSON file on the `dashboard_state` volume.
 
+> **Current state is version 5.** It adds shared `datasets` (name plus ordered
+> `column_filter`/`date_range`/`value_range` operations), a `Dashboards` /
+> `Datasets` page selector, and `ui` keys `page` (default `dashboards`) and
+> `selected_dataset_id` (default `null`). A version 4 document is migrated
+> additively on load. The version 4 shape below remains the figure/scene legacy
+> reference.
+
 ```json
 {
   "version": 4,
@@ -291,8 +298,9 @@ personal/shared split and no editor allowlist in the MVP.
 ```text
 Shell (custom pn.Row / pn.Column with self-hosted CSS)
 ├── Header banner (three-region grid, fixed to the viewport at full width)
-│   ├── Left: "Transducer dashboard"
-│   ├── Center: scene name · figure count ("No scene selected" when none)
+│   ├── Left: page selector (Dashboards / Datasets)
+│   ├── Center: scene name · figure count ("No scene selected" when none;
+│   │   blank on Datasets)
 │   └── Right: "Signed in as <user>" and Sign out
 ├── Left ribbon rail (44 px vertical tabs, two independent right-opening drawers,
 │   stacked left-to-right and spanning the viewport height)
@@ -327,8 +335,8 @@ Shell (custom pn.Row / pn.Column with self-hosted CSS)
 ```
 
 The header is a single `pn.pane.HTML` using a CSS grid (`1fr auto 1fr`) so the
-brand, scene summary, and user block stay left, center, and right. It is pinned
-to the viewport with `position: fixed`, a `100vw` width, and a constant
+page selector, scene summary, and user block stay left, center, and right. It is
+pinned to the viewport with `position: fixed`, a `100vw` width, and a constant
 `HEADER_HEIGHT`, so it always covers the top of the screen at full width and
 neither widens with the fixed-size canvas nor moves when that canvas scrolls.
 The pane keeps an equal-height slot in the shell flow so the rail and canvas

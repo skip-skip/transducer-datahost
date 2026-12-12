@@ -287,6 +287,22 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
   the returned `bokeh.embed.json_item` document, and embeds it in a Panel `Bokeh` pane
   with native pan, zoom, and hover. Switching targets previews the figure, refreshes
   linked legends, and publishes like any other chart setting.
+- [x] State version 5: the header brand becomes a `Dashboards` / `Datasets` page
+  selector, `ui` gains `page` and `selected_dataset_id`, and shared `datasets`
+  definitions are added. A v4 document is migrated additively (scenes preserved,
+  datasets and UI defaults added); v1/v2/v3 documents are archived and reset as before.
+- [x] Datasets page: list name, operation count, reference count (always `0`; no
+  figure binding yet), confirmed delete, and add-dataset. Selecting a dataset opens
+  an operations sub-page with rename, reorder, and delete.
+- [x] Dataset operations v1: `column_filter` (field selector plus include/exclude
+  CrossSelector seeded with every unique server value in Include), `date_range` on
+  `ts`, and `value_range` on `value`. Operations are ANDed in order and save
+  immediately.
+- [x] Dataset CSV download: matching `/readings` rows as
+  `dataset-<name>-<timestamp>.csv`. A capped 10,001-row probe enables the button at
+  ≤10,000 rows and disables it with a reason above that. Export requires a `ts`
+  date range because the read API needs a bounded window; simple filters compile to
+  API params and every operation is still applied client-side.
 
 **Exit criteria**
 

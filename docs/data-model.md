@@ -291,7 +291,14 @@ service:
   are ANDed in order and currently support `column_filter` (`field`, `include`,
   `exclude`), `date_range` (`field`, `start`, `end`), and `value_range` (`field`,
   `min`, `max`). Datasets are not materialized row copies; no figure-to-dataset binding
-  exists yet.
+  exists yet, so every reference count is `0`.
+- A dataset can be downloaded as CSV of its matching reading rows. Export reads
+  `/readings` with `limit`/`offset`, requires a `date_range` on `ts` for the API's
+  bounded window, and is allowed only when a capped probe (10,001 rows) finds at most
+  10,000 matching rows. It compiles simple single-value column filters and the date
+  range into API parameters, then applies every operation client-side for correctness.
+  No rows or export state are persisted; the CSV is generated on demand and no
+  background export job exists.
 
 Unpublished figure edits are not part of the document. They live in the browser session
 as a per-figure draft and are discarded on reload; publishing writes the changed figure
