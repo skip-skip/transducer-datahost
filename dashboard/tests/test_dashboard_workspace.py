@@ -294,8 +294,8 @@ def test_create_scene_selects_and_persists_it(tmp_path) -> None:
     assert scene is not None
     assert shell.selected_scene_id == scene["id"]
     assert shell.scene_buttons[scene["id"]].button_type == "primary"
-    assert scene["name"] in shell.header.object
-    assert "0 figures" in shell.header.object
+    assert scene["name"] in shell.header_center.object
+    assert "0 figures" in shell.header_center.object
     assert shell.grid is not None
     assert shell.figure_cards == {}
 
@@ -304,35 +304,41 @@ def test_create_scene_selects_and_persists_it(tmp_path) -> None:
     assert stored["ui"]["alice"]["selected_scene_id"] == scene["id"]
 
 
-def test_the_header_has_brand_scene_and_user(tmp_path) -> None:
+def test_the_header_has_page_selector_scene_and_user(tmp_path) -> None:
     shell, _ = make_shell(tmp_path, label="alice")
     scene = shell.create_scene(name="Demo")
     assert scene is not None
     shell.create_figure(0, 0)
 
-    text = shell.header.object
-    assert "position:fixed" in text
-    assert "width:100vw" in text
-    assert f"height:{HEADER_HEIGHT}px" in text
-    assert "z-index:5000" in text
-    assert "display:grid" in text
-    assert "grid-template-columns:1fr auto 1fr" in text
-    assert "td-header-left" in text
-    assert "Transducer dashboard" in text
-    assert "td-header-center" in text
-    assert "Demo" in text
-    assert "· 1 figure</span>" in text
-    assert "td-header-right" in text
-    assert "Signed in as alice" in text
-    assert text.index("Transducer dashboard") < text.index("Demo")
-    assert text.index("Demo") < text.index("Signed in as")
+    assert shell.page_selector is not None
+    assert list(shell.page_selector.options.values()) == ["dashboards", "datasets"]
+    assert shell.page_selector.value == "dashboards"
+
+    bar = shell.header_bar
+    assert bar is not None
+    assert bar.styles["position"] == "fixed"
+    assert bar.styles["width"] == "100vw"
+    assert bar.height == HEADER_HEIGHT
+    assert bar.styles["z-index"] == "5000"
+    assert bar.styles["display"] == "grid"
+    assert bar.styles["grid-template-columns"] == "1fr auto 1fr"
+
+    left_text = str(shell.header_left)
+    assert "Transducer dashboard" not in left_text
+    assert "Transducer dashboard" not in shell.header_center.object
+    assert "Transducer dashboard" not in shell.header_right.object
+
+    assert "Demo" in shell.header_center.object
+    assert "· 1 figure</span>" in shell.header_center.object
+    assert "Signed in as alice" in shell.header_right.object
+    assert 'action="logout"' in shell.header_right.object
 
 
 def test_the_header_shows_no_scene_before_one_is_selected(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
 
-    assert "No scene selected" in shell.header.object
-    assert "figure" not in shell.header.object
+    assert "No scene selected" in shell.header_center.object
+    assert "figure" not in shell.header_center.object
 
 
 def test_the_header_is_fixed_to_the_viewport(tmp_path) -> None:
@@ -343,9 +349,37 @@ def test_the_header_is_fixed_to_the_viewport(tmp_path) -> None:
     assert shell.view.objects[0] is shell.header
     assert shell.header.height == HEADER_HEIGHT
     assert shell.header.sizing_mode == "stretch_width"
+    assert shell.header_bar is not None
+    assert shell.header_bar.styles["position"] == "fixed"
     assert shell.view.min_width == 0
     assert shell.view.styles["width"] == "100vw"
     assert shell.view.styles["min-width"] == "0"
+
+
+def test_page_selector_switches_to_datasets_and_persists(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.create_scene(name="Demo")
+
+    assert shell.selected_page == "dashboards"
+    assert shell.page_selector is not None
+
+    shell.page_selector.value = "datasets"
+
+    assert shell.selected_page == "datasets"
+    assert "Datasets" in shell.header_center.object
+    assert 'action="logout"' in shell.header_right.object
+    datasets_page = shell.view.objects[1]
+    assert any("No datasets yet" in getattr(obj, "object", "") for obj in datasets_page.objects)
+
+    stored = store.load()
+    assert stored["ui"]["alice"]["page"] == "datasets"
+
+    restored, _ = make_shell(tmp_path, label="alice")
+    assert restored.selected_page == "datasets"
+    assert restored.page_selector is not None
+    assert restored.page_selector.value == "datasets"
+    restored_page = restored.view.objects[1]
+    assert any("No datasets yet" in getattr(obj, "object", "") for obj in restored_page.objects)
 
 
 def test_the_canvas_uses_the_grid_background(tmp_path) -> None:
@@ -679,8 +713,8 @@ def test_scene_names_are_escaped_in_the_header(tmp_path) -> None:
     scene = shell.create_scene(name="<script>alert(1)</script>")
 
     assert scene is not None
-    assert "<script>" not in shell.header.object
-    assert "&lt;script&gt;" in shell.header.object
+    assert "<script>" not in shell.header_center.object
+    assert "&lt;script&gt;" in shell.header_center.object
     assert shell.scene_buttons[scene["id"]].label == "<script>alert(1)</script>"
 
 
@@ -775,7 +809,7 @@ def test_create_figure_creates_a_default_size_figure(tmp_path) -> None:
     assert figure["layout"] == {"x": 4, "y": 3, "w": 3, "h": 2}
     assert shell.selected_figure_id == figure["id"]
     assert "figure-selected" in shell.figure_cards[figure["id"]].css_classes
-    assert "· 1 figure</span>" in shell.header.object
+    assert "· 1 figure</span>" in shell.header_center.object
 
     stored = store.load()
     assert stored["scenes"][0]["figures"][0]["layout"] == {
@@ -853,7 +887,7 @@ def test_a_new_figure_is_appended_to_the_live_grid(tmp_path) -> None:
     assert second["id"] in shell.figure_cards
     assert shell.selected_figure_id == second["id"]
     assert "figure-selected" in shell.figure_cards[second["id"]].css_classes
-    assert "· 2 figures</span>" in shell.header.object
+    assert "· 2 figures</span>" in shell.header_center.object
 
 
 def test_a_new_figure_loads_only_its_own_chart(tmp_path, monkeypatch) -> None:
@@ -892,7 +926,7 @@ def test_creating_a_figure_never_resizes_the_grid(tmp_path) -> None:
     assert shell.rail is rail
     assert shell.tray_card is tray
     assert second["id"] in shell.figure_cards
-    assert "· 2 figures</span>" in shell.header.object
+    assert "· 2 figures</span>" in shell.header_center.object
 
 
 def test_painting_is_ignored_while_locked(tmp_path) -> None:
@@ -2743,7 +2777,7 @@ def test_a_remote_create_appends_only_the_new_card(tmp_path) -> None:
     assert second is not None
     assert second["id"] in shell_b.figure_cards
     assert shell_b.figure_cards[first["id"]] is existing
-    assert "2 figures" in shell_b.header.object
+    assert "2 figures" in shell_b.header_center.object
 
 
 def test_a_remote_legend_create_appends_the_legend_card(tmp_path) -> None:
@@ -2758,7 +2792,7 @@ def test_a_remote_legend_create_appends_the_legend_card(tmp_path) -> None:
 
     assert legend is not None
     assert legend["id"] in shell_b.legend_cards
-    assert "1 legend" in shell_b.header.object
+    assert "1 legend" in shell_b.header_center.object
 
 
 def test_a_remote_figure_delete_removes_its_cards_and_selection(tmp_path) -> None:
@@ -2783,7 +2817,7 @@ def test_a_remote_figure_delete_removes_its_cards_and_selection(tmp_path) -> Non
     assert legend["id"] not in shell_b.legend_cards
     assert shell_b.selected_figure_id is None
     assert shell_b.selected_legend_id is None
-    assert "0 figures" in shell_b.header.object
+    assert "0 figures" in shell_b.header_center.object
 
 
 def test_a_remote_legend_delete_removes_only_that_card(tmp_path) -> None:
@@ -2975,8 +3009,8 @@ def test_a_remote_scene_delete_falls_back_to_a_remaining_scene(tmp_path) -> None
     shell_a.confirm_delete_scene()
 
     assert shell_b.selected_scene_id == first["id"]
-    assert "First" in shell_b.header.object
-    assert "Second" not in shell_b.header.object
+    assert "First" in shell_b.header_center.object
+    assert "Second" not in shell_b.header_center.object
 
 def test_a_remote_scene_delete_elsewhere_drops_its_tray_tab(tmp_path) -> None:
     broker = ChangeBroker()
@@ -3018,4 +3052,4 @@ def test_a_remote_change_in_another_scene_leaves_the_view_alone(tmp_path) -> Non
     assert len(shell_b.client.render_calls) == before
     # Scene create is not broadcast, so the tray only changes on the next
     # explicit refresh; the canvas stays on the selected scene.
-    assert "First" in shell_b.header.object
+    assert "First" in shell_b.header_center.object

@@ -56,6 +56,9 @@ from .state import (
     GRID_ROWS,
     GRID_WIDTH,
     LEGEND_CHANNELS,
+    PAGE_DASHBOARDS,
+    PAGE_DATASETS,
+    PAGES,
     StateError,
     StateStore,
     normalize_chart_settings,
@@ -123,6 +126,11 @@ ASPECT_OPTIONS = {
 }
 SCALE_OPTIONS = {"Linear": "linear", "Log": "log"}
 RENDERER_OPTIONS = {"Matplotlib (PNG)": "matplotlib", "Bokeh (interactive)": "bokeh"}
+PAGE_OPTIONS = {
+    "Dashboards": PAGE_DASHBOARDS,
+    "Datasets": PAGE_DATASETS,
+}
+PAGE_LABELS = {value: label for label, value in PAGE_OPTIONS.items()}
 
 
 # The legend host figure uses a fixed range that chart coordinates rarely land
@@ -517,6 +525,7 @@ class DashboardShell:
         self._selected_scene_id: str | None = None
         self._selected_figure_id: str | None = None
         self._selected_legend_id: str | None = None
+        self._selected_page: str = PAGE_DASHBOARDS
         self._tray_collapsed = False
         self._settings_collapsed = False
         self._delete_confirm = False
@@ -559,7 +568,12 @@ class DashboardShell:
         self.tool_button: pn.widgets.Button
         self.tool_options: pn.Column
         self.tool_buttons: dict[str, pn.widgets.Button] = {}
-        self.header: pn.pane.HTML | None = None
+        self.header: pn.Column | None = None
+        self.header_bar: pn.Row | None = None
+        self.header_left: pn.Row | None = None
+        self.header_center: pn.pane.HTML | None = None
+        self.header_right: pn.pane.HTML | None = None
+        self.page_selector: pn.widgets.Select | None = None
         self._grid: SceneGrid | None = None
         self._figure_cards: dict[str, FigureCard] = {}
         self._legend_cards: dict[str, LegendCard] = {}
@@ -656,6 +670,10 @@ class DashboardShell:
         return self._selected_legend_id
 
     @property
+    def selected_page(self) -> str:
+        return self._selected_page
+
+    @property
     def tool(self) -> str:
         return self._tool
 
@@ -693,14 +711,17 @@ class DashboardShell:
         stored_scene = ui["selected_scene_id"]
         stored_figure = ui["selected_figure_id"]
         stored_legend = ui["selected_legend_id"]
+        stored_page = ui.get("page", PAGE_DASHBOARDS)
         self._selected_scene_id = self._resolve_scene(stored_scene)
         self._selected_figure_id = self._resolve_figure(stored_figure)
         self._selected_legend_id = self._resolve_legend(stored_legend)
+        self._selected_page = stored_page if stored_page in PAGES else PAGE_DASHBOARDS
 
         if (
             stored_scene != self._selected_scene_id
             or stored_figure != self._selected_figure_id
             or stored_legend != self._selected_legend_id
+            or stored_page != self._selected_page
         ):
             self._save_ui()
 
@@ -753,6 +774,7 @@ class DashboardShell:
         figure_id = self._selected_figure_id
         legend_id = self._selected_legend_id
         collapsed = self._tray_collapsed
+        page = self._selected_page
         try:
             self._state, _ = self.store.mutate(
                 lambda data: scenes.set_ui(
@@ -762,6 +784,7 @@ class DashboardShell:
                     selected_figure_id=figure_id,
                     selected_legend_id=legend_id,
                     scenes_tray_collapsed=collapsed,
+                    page=page,
                 )
             )
         except (scenes.SceneError, StateError) as exc:
@@ -1829,27 +1852,34 @@ class DashboardShell:
         self.settings_body = None
         self.rail = None
         self._refresh_tool()
-        self._view.objects = [
-            self._render_header(),
-            pn.Row(
-                self._render_rail(),
-                self._render_canvas(),
-                sizing_mode="stretch_both",
-                styles={"min-height": "0"},
-            ),
-            self.conflict_modal,
-            self.notice,
-            self.tool_dial,
-        ]
+        objects: list[Any] = [self._render_header(), self._render_page(), self.conflict_modal, self.notice]
+        if self._selected_page == PAGE_DASHBOARDS:
+            objects.append(self.tool_dial)
+        self._view.objects = objects
 
-    def _render_header(self) -> pn.pane.HTML:
+    def _render_page(self) -> pn.viewable.Viewable:
+        if self._selected_page == PAGE_DATASETS:
+            return self._render_datasets_page()
+        return pn.Row(
+            self._render_rail(),
+            self._render_canvas(),
+            sizing_mode="stretch_both",
+            styles={"min-height": "0"},
+        )
+
+    def _render_header(self) -> pn.Row:
         label = html.escape(self.session.label)
         scene = (
             scenes.find_scene(self._state, self._selected_scene_id)
             if self._selected_scene_id is not None
             else None
         )
-        if scene is None:
+        if self._selected_page == PAGE_DATASETS:
+            summary = (
+                f"<strong>Datasets</strong> "
+                f'<span class="td-muted" style="{MUTED_STYLE}">· define data subsets</span>'
+            )
+        elif scene is None:
             summary = (
                 f'<span class="td-muted" style="{MUTED_STYLE}">'
                 "No scene selected</span>"
@@ -1868,26 +1898,113 @@ class DashboardShell:
                     f"{'s' if legend_count != 1 else ''}"
                 )
             summary += "</span>"
-        self.header = pn.pane.HTML(
-            f'<div class="td-header" style="{HEADER_GRID_STYLE}">'
-            '<div class="td-header-left" style="justify-self:start">'
-            "<strong>Transducer dashboard</strong>"
-            "</div>"
-            f'<div class="td-header-center" style="{HEADER_CENTER_STYLE}">'
-            f"{summary}</div>"
-            f'<div class="td-header-right" style="{HEADER_RIGHT_STYLE}">'
+
+        self.page_selector = pn.widgets.Select(
+            options=PAGE_OPTIONS,
+            value=self._selected_page,
+            width=160,
+            margin=0,
+            sizing_mode="fixed",
+        )
+        self.page_selector.param.watch(self._on_page_change, "value")
+
+        left = pn.Row(
+            self.page_selector,
+            sizing_mode="fixed",
+            width=220,
+            margin=0,
+            styles={"justify-self": "start", "align-items": "center"},
+        )
+        center = pn.pane.HTML(
+            f'<div style="{HEADER_CENTER_STYLE}">{summary}</div>',
+            sizing_mode="stretch_width",
+            margin=0,
+        )
+        right = pn.pane.HTML(
+            f'<div style="{HEADER_RIGHT_STYLE}">'
             f'<span class="td-muted" style="{MUTED_STYLE}">'
             f"Signed in as {label}</span>"
             '<form method="post" action="logout" style="margin:0">'
             '<button type="submit">Sign out</button></form>'
-            "</div>"
             "</div>",
-            # Keep a same-height placeholder in the flow so the rail and canvas
-            # start below the fixed banner.
+            sizing_mode="stretch_width",
+            margin=0,
+        )
+        header_bar = pn.Row(
+            left,
+            center,
+            right,
             height=HEADER_HEIGHT,
             sizing_mode="stretch_width",
+            margin=0,
+            styles={
+                "position": "fixed",
+                "top": "0",
+                "left": "0",
+                "right": "0",
+                "width": "100vw",
+                "box-sizing": "border-box",
+                "z-index": "5000",
+                "display": "grid",
+                "grid-template-columns": "1fr auto 1fr",
+                "align-items": "center",
+                "gap": "1rem",
+                "background": "#fff",
+                "border-bottom": "1px solid #d8dde6",
+                "padding": "0.65rem 1rem",
+            },
         )
+        # Flow placeholder so content starts below fixed header.
+        self.header = pn.Column(
+            header_bar,
+            pn.Spacer(height=HEADER_HEIGHT, sizing_mode="stretch_width", margin=0),
+            sizing_mode="stretch_width",
+            height=HEADER_HEIGHT,
+            margin=0,
+        )
+        self.header_bar = header_bar
+        self.header_left = left
+        self.header_center = center
+        self.header_right = right
         return self.header
+
+    def _on_page_change(self, event: Any) -> None:
+        page = event.new
+        if page not in PAGES or page == self._selected_page:
+            return
+        self._selected_page = page
+        self._cancel_pending_publish()
+        self._delete_confirm = False
+        self._clear_notice()
+        self._save_ui()
+        self.refresh()
+
+    def _render_datasets_page(self) -> pn.Column:
+        return pn.Column(
+            pn.pane.HTML(
+                "<h2 style='margin:0 0 0.5rem 0;'>Datasets</h2>"
+                "<p class='td-muted' style='margin:0;color:#5b6472;'>"
+                "Dataset definitions will appear here. "
+                "Use this page to create named subsets of the main data block."
+                "</p>",
+                sizing_mode="stretch_width",
+            ),
+            pn.pane.HTML(
+                "<div style='margin-top:1rem;padding:1rem;border:1px dashed #b8c0cc;"
+                "border-radius:0.4rem;color:#5b6472;background:#fff;'>"
+                "No datasets yet. Dataset creation and operations are coming in tickets 002-005."
+                "</div>",
+                sizing_mode="stretch_width",
+            ),
+            css_classes=["td-canvas"],
+            sizing_mode="stretch_both",
+            styles={
+                "padding": "1rem 1.25rem",
+                "background": "#fff",
+                "min-height": "0",
+                "overflow-y": "auto",
+            },
+        )
 
     def _render_rail(self) -> pn.Row:
         self.rail = pn.Row(

@@ -150,12 +150,17 @@ LEGEND_KEYS = frozenset(
 REQUIRED_LEGEND_KEYS = LEGEND_KEYS - {"hidden_channels"}
 LEGEND_CHANNELS = ("color", "marker", "style")
 LAYOUT_KEYS = frozenset({"x", "y", "w", "h"})
+PAGE_DASHBOARDS = "dashboards"
+PAGE_DATASETS = "datasets"
+PAGES = (PAGE_DASHBOARDS, PAGE_DATASETS)
+
 UI_KEYS = frozenset(
     {
         "selected_scene_id",
         "selected_figure_id",
         "selected_legend_id",
         "scenes_tray_collapsed",
+        "page",
     }
 )
 
@@ -170,6 +175,7 @@ def default_ui() -> dict[str, Any]:
         "selected_figure_id": None,
         "selected_legend_id": None,
         "scenes_tray_collapsed": False,
+        "page": PAGE_DASHBOARDS,
     }
 
 
@@ -577,6 +583,11 @@ def validate_ui(entry: Any, where: str = "ui") -> None:
         entry["scenes_tray_collapsed"], bool
     ):
         raise StateError(f"{where}.scenes_tray_collapsed must be a boolean")
+    if "page" in entry:
+        page = entry["page"]
+        if page not in PAGES:
+            allowed = ", ".join(PAGES)
+            raise StateError(f"{where}.page must be one of: {allowed}")
 
 
 def validate_state(data: Any) -> dict[str, Any]:
