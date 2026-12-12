@@ -1,7 +1,7 @@
 # Data Model
 
 > **Status:** Sections 1–10 describe the implemented `transducer` model, the `ingest`
-> queue, and the v4 dashboard state. Section 11 describes the Phase 10 `observation`
+> queue, and the v5 dashboard state. Section 11 describes the Phase 10 `observation`
 > results schema, which is **implemented locally (uncommitted)** but not yet verified
 > on the VM or cut over from the legacy tables. See
 > [ADR-029](decisions.md#adr-029-unified-observation-results-schema-with-typed-provenance).
@@ -283,8 +283,15 @@ service:
 - Each figure stores `id`, `title`, `x_label`, `y_label`, optional `template`,
   optional figure-level `aggregation`, `mappings`, a grid `layout` (`x`, `y`, `w`,
   `h`), `created_at`, and `updated_at`.
-- `ui[<read-token label>]`: selected scene, selected figure, and scenes drawer collapse
-  state (stored as `scenes_tray_collapsed`).
+- `ui[<read-token label>]`: selected scene, selected figure, scenes drawer collapse
+  state (`scenes_tray_collapsed`), selected page (`page`, default `dashboards`), and
+  selected dataset (`selected_dataset_id`, default `null`).
+- `datasets`: shared named subset definitions over the transducer data-block. Each
+  dataset stores `id`, `name`, `operations`, `created_at`, and `updated_at`. Operations
+  are ANDed in order and currently support `column_filter` (`field`, `include`,
+  `exclude`), `date_range` (`field`, `start`, `end`), and `value_range` (`field`,
+  `min`, `max`). Datasets are not materialized row copies; no figure-to-dataset binding
+  exists yet.
 
 Unpublished figure edits are not part of the document. They live in the browser session
 as a per-figure draft and are discarded on reload; publishing writes the changed figure
@@ -306,12 +313,13 @@ today in the site time zone. A figure may override that range, and a figure with
 both dates cleared uses the global `DASHBOARD_DEFAULT_WINDOW_DAYS` window.
 
 A version 3 document is archived as `state.v3.json` and replaced with a fresh empty
-version 4 document on first load; version 1 and version 2 documents are archived as
-`state.v1.json` and `state.v2.json` under the same rule. Archived files are never
-published into the shared scenes. See
+version 5 document on first load; version 1 and version 2 documents are archived as
+`state.v1.json` and `state.v2.json` under the same rule. Version 4 documents are
+migrated additively to version 5 (scenes preserved, `datasets` added, UI defaults
+filled). Archived files are never published into the shared scenes. See
 [dashboard-panel-design.md](dashboard-panel-design.md#4-state-model-version-4) for
-the document shape, atomic-write behavior, and backup procedure. Migrating this state
-into PostgreSQL later would not change the timeseries schema.
+the legacy document shape, atomic-write behavior, and backup procedure. Migrating this
+state into PostgreSQL later would not change the timeseries schema.
 
 ## 11. Unified results schema (Phase 10)
 

@@ -182,18 +182,18 @@ Rules:
   figures default to the trailing 30 days ending today in `SITE_TIMEZONE`; a
   figure with dates uses that fixed range, and a figure without them (including
   figures created before the default) uses the global window from
-  `DASHBOARD_DEFAULT_WINDOW_DAYS`. State version 4 remains unchanged because
-  these keys are optional and older figures stay valid.
-- The selected scene, selected figure, and scenes drawer collapse state are stored
-  per token label under `ui`. The settings drawer collapse state and unpublished
-  figure drafts are session-only and are not persisted.
+  `DASHBOARD_DEFAULT_WINDOW_DAYS`. These keys remain optional so older figures stay
+  valid across additive state migrations.
+- The selected scene, selected figure, scenes drawer collapse state, selected page,
+  and selected dataset are stored per token label under `ui`. The settings drawer
+  collapse state and unpublished figure drafts are session-only and are not persisted.
 - Figure and scene IDs are UUIDs because there is no database identity column.
 
-A version 3 state document is archived to `state.v3.json` and replaced with a
-fresh empty version 4 document on first load. Version 1 and version 2 documents are
-archived as `state.v1.json` and `state.v2.json`, respectively, under the same rule.
-No settings from any archive are imported into the shared scenes; they can only be
-recreated by hand.
+A version 4 state document is migrated additively to version 5 on first load (scenes
+preserved; `datasets` and new UI defaults added). Version 1/2/3 documents are
+archived as `state.v1.json` / `state.v2.json` / `state.v3.json` and replaced with a
+fresh empty version 5 document. No settings from any archive are imported into the
+shared scenes; they can only be recreated by hand.
 
 Write safety:
 
@@ -491,11 +491,11 @@ section 3.
 
 ### State load failures
 
-A version 3 document is archived to `state.v3.json` on first load, and the
-dashboard starts with an empty version 4 document (section 3). Version 1 and
-version 2 documents are archived as `state.v1.json` and `state.v2.json` under the
-same rule. Any other `StateError` means the file is genuinely malformed. Inspect
-`state.json.bak` and restore it as above rather than deleting the volume.
+A version 4 document is migrated additively to version 5 on first load. Version 1/2/3
+documents are archived to `state.v1.json` / `state.v2.json` / `state.v3.json` and the
+dashboard starts with an empty version 5 document (section 3). Any other `StateError`
+means the file is genuinely malformed. Inspect `state.json.bak` and restore it as
+above rather than deleting the volume.
 
 ### Local development
 

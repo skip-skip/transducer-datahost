@@ -54,23 +54,31 @@ def make_scene(
 
 
 def make_document(
-    *scenes: dict[str, Any], ui: dict[str, Any] | None = None
+    *scenes: dict[str, Any],
+    ui: dict[str, Any] | None = None,
+    datasets: list[dict[str, Any]] | None = None,
+    version: int = 5,
 ) -> dict[str, Any]:
-    return {"version": 4, "scenes": list(scenes), "ui": ui or {}}
+    return {
+        "version": version,
+        "scenes": list(scenes),
+        "ui": ui or {},
+        "datasets": [] if datasets is None else list(datasets),
+    }
 
 
 def write_document(tmp_path, document: dict[str, Any]) -> None:
     (tmp_path / "state.json").write_text(json.dumps(document), encoding="utf-8")
 
 
-def test_ensure_creates_default_v4_state(tmp_path) -> None:
+def test_ensure_creates_default_state(tmp_path) -> None:
     store = StateStore(tmp_path)
 
     store.ensure()
 
     assert (tmp_path / "state.json").exists()
     assert store.load() == default_state()
-    assert default_state()["version"] == 4
+    assert default_state()["version"] == 5
 
 
 def test_roundtrip_and_backup(tmp_path) -> None:
@@ -164,9 +172,7 @@ def test_accepts_all_supported_mappings(tmp_path) -> None:
     )
 
 
-def test_legacy_figure_fields_are_normalized_without_rewriting_the_file(
-    tmp_path,
-) -> None:
+def test_legacy_figure_fields_are_normalized_and_v4_is_migrated(tmp_path) -> None:
     store = StateStore(tmp_path)
     store.ensure()
     legacy = make_figure("f1")
@@ -178,7 +184,7 @@ def test_legacy_figure_fields_are_normalized_without_rewriting_the_file(
         "aggregation": "sum",
         "color": "identification",
     }
-    write_document(tmp_path, make_document(make_scene(figures=[legacy])))
+    write_document(tmp_path, make_document(make_scene(figures=[legacy]), version=4))
 
     loaded = store.load()["scenes"][0]["figures"][0]
 
@@ -189,9 +195,16 @@ def test_legacy_figure_fields_are_normalized_without_rewriting_the_file(
         "y": "value",
         "color": "identification",
     }
-    assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) == (
-        make_document(make_scene(figures=[legacy]))
-    )
+    persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert persisted["version"] == 5
+    assert persisted["datasets"] == []
+    assert persisted["scenes"][0]["figures"][0]["template"] == "timeseries"
+    assert persisted["scenes"][0]["figures"][0]["aggregation"] == "sum"
+    assert persisted["scenes"][0]["figures"][0]["mappings"] == {
+        "x": "ts",
+        "y": "value",
+        "color": "identification",
+    }
 
 
 def test_template_fields_accept_new_values_without_a_state_version_bump(
@@ -245,7 +258,7 @@ def test_a_single_cell_is_a_valid_figure_size(tmp_path) -> None:
     }
 
 
-def test_chart_and_template_settings_normalize_without_rewriting_the_file(
+def test_v4_document_migrates_to_v5_without_rewriting_unknown_chart_settings(
     tmp_path,
 ) -> None:
     store = StateStore(tmp_path)
@@ -255,7 +268,7 @@ def test_chart_and_template_settings_normalize_without_rewriting_the_file(
         chart_settings={"grid": False},
         template_settings={"bivariate": {"line_width": 3.5}},
     )
-    write_document(tmp_path, make_document(make_scene(figures=[figure])))
+    write_document(tmp_path, make_document(make_scene(figures=[figure]), version=4))
 
     loaded = store.load()["scenes"][0]["figures"][0]
 
@@ -268,9 +281,9 @@ def test_chart_and_template_settings_normalize_without_rewriting_the_file(
         "renderer": "matplotlib",
     }
     assert loaded["template_settings"] == {"bivariate": {"line_width": 3.5}}
-    assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) == (
-        make_document(make_scene(figures=[figure]))
-    )
+    persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert persisted["version"] == 5
+    assert persisted["datasets"] == []
 
 
 def test_default_figures_fill_in_chart_settings() -> None:
@@ -609,22 +622,22 @@ def test_legends_are_optional_and_normalize_to_an_empty_list(tmp_path) -> None:
     assert scene["legends"] == []
 
 
-def test_a_legend_without_hidden_channels_is_normalized_in_memory(
-    tmp_path,
-) -> None:
+def test_a_legend_without_hidden_channels_is_normalized_in_memory(tmp_path) -> None:
     store = StateStore(tmp_path)
     store.ensure()
     legend = make_legend("l1")
     del legend["hidden_channels"]
     document = make_document(
-        make_scene(figures=[make_figure("f1")], legends=[legend])
+        make_scene(figures=[make_figure("f1")], legends=[legend]), version=4
     )
     write_document(tmp_path, document)
 
     loaded = store.load()["scenes"][0]["legends"][0]
 
     assert loaded["hidden_channels"] == []
-    assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) == document
+    persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert persisted["version"] == 5
+    assert persisted["datasets"] == []
 
 
 def test_normalize_legend_drops_unknown_and_duplicate_channels() -> None:
@@ -730,3 +743,95 @@ def test_a_figure_and_a_legend_cannot_both_be_selected(tmp_path) -> None:
 
     with pytest.raises(StateError, match="cannot select"):
         store.load()
+
+
+def make_dataset(dataset_id: str = "ds1", **overrides: Any) -> dict[str, Any]:
+    dataset = {
+        "id": dataset_id,
+        "name": "Dataset 1",
+        "operations": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    dataset.update(overrides)
+    return dataset
+
+
+def test_v4_state_migrates_to_v5_with_datasets_default(tmp_path) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    write_document(
+        tmp_path,
+        {"version": 4, "scenes": [make_scene()], "ui": {"alice": {"selected_scene_id": "s1"}}},
+    )
+
+    loaded = store.load()
+
+    assert loaded["version"] == 5
+    assert loaded["datasets"] == []
+    assert loaded["scenes"][0]["id"] == "s1"
+    assert loaded["ui"]["alice"]["selected_scene_id"] == "s1"
+    assert loaded["ui"]["alice"]["page"] == "dashboards"
+    assert loaded["ui"]["alice"]["selected_dataset_id"] is None
+
+
+def test_dataset_state_validation_accepts_operations() -> None:
+    from transducer_dashboard.state import validate_state
+
+    document = make_document(
+        make_scene(),
+        datasets=[
+            make_dataset(
+                operations=[
+                    {"id": "op1", "type": "column_filter", "field": "location", "include": ["A"], "exclude": []},
+                    {"id": "op2", "type": "date_range", "field": "ts", "start": "2026-01-01", "end": "2026-02-01"},
+                    {"id": "op3", "type": "value_range", "field": "value", "min": 0, "max": 1.5},
+                ]
+            )
+        ],
+        ui={"alice": {"page": "datasets", "selected_dataset_id": "ds1"}},
+    )
+
+    validated = validate_state(document)
+    assert validated["datasets"][0]["operations"][0]["type"] == "column_filter"
+
+
+@pytest.mark.parametrize(
+    "dataset, match",
+    [
+        ({"id": "", "name": "D", "operations": [], "created_at": "t", "updated_at": "t"}, "non-empty"),
+        ({"id": "ds1", "name": "", "operations": [], "created_at": "t", "updated_at": "t"}, "non-empty"),
+        ({"id": "ds1", "name": "D", "operations": {}, "created_at": "t", "updated_at": "t"}, "must be a list"),
+        (
+            {"id": "ds1", "name": "D", "operations": [{"id": "op1", "type": "bad", "field": "x"}], "created_at": "t", "updated_at": "t"},
+            "type must be one of",
+        ),
+        (
+            {
+                "id": "ds1",
+                "name": "D",
+                "operations": [{"id": "op1", "type": "column_filter", "field": "location", "include": "A", "exclude": []}],
+                "created_at": "t",
+                "updated_at": "t",
+            },
+            "must be a list",
+        ),
+        (
+            {"id": "ds1", "name": "D", "operations": [{"id": "op1", "type": "value_range", "field": "value", "min": "nope", "max": 1}], "created_at": "t", "updated_at": "t"},
+            "must be a number",
+        ),
+    ],
+)
+def test_rejects_invalid_datasets(dataset: dict[str, Any], match: str) -> None:
+    from transducer_dashboard.state import validate_state
+
+    with pytest.raises(StateError, match=match):
+        validate_state(make_document(datasets=[dataset]))
+
+
+def test_rejects_unknown_selected_dataset_reference() -> None:
+    from transducer_dashboard.state import validate_state
+
+    document = make_document(ui={"alice": {"page": "datasets", "selected_dataset_id": "missing"}})
+    with pytest.raises(StateError, match="must reference a dataset"):
+        validate_state(document)

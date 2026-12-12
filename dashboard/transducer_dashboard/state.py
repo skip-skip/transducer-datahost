@@ -8,9 +8,9 @@ atomically replaces ``state.json``.
 Version 1 documents (personal/shared figures) are archived to ``state.v1.json``.
 Version 2 documents (series-based figures) are archived to ``state.v2.json``.
 Version 3 documents (mappings without an aggregation method) are archived to
-``state.v3.json``. Any of them is replaced with a fresh version 4 document, whose
-figures describe their chart through labels, column mappings, and an aggregation
-method instead of a single series.
+``state.v3.json``. Any of them is replaced with a fresh version 5 document.
+Version 4 documents are migrated additively to version 5 (scenes preserved,
+``datasets`` added).
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from typing import Any
 
 from filelock import FileLock
 
-STATE_VERSION = 4
+STATE_VERSION = 5
 STATE_FILENAME = "state.json"
 BACKUP_FILENAME = "state.json.bak"
 ARCHIVE_V1_FILENAME = "state.v1.json"
@@ -99,7 +99,8 @@ DEFAULT_CHART_SETTINGS = {
 }
 CHART_SETTING_KEYS = frozenset(DEFAULT_CHART_SETTINGS)
 
-STATE_KEYS = frozenset({"version", "scenes", "ui"})
+STATE_KEYS = frozenset({"version", "scenes", "ui", "datasets"})
+REQUIRED_STATE_KEYS = frozenset({"version", "scenes", "ui", "datasets"})
 SCENE_KEYS = frozenset(
     {"id", "name", "figures", "legends", "created_at", "updated_at"}
 )
@@ -161,8 +162,19 @@ UI_KEYS = frozenset(
         "selected_legend_id",
         "scenes_tray_collapsed",
         "page",
+        "selected_dataset_id",
     }
 )
+
+DATASET_KEYS = frozenset({"id", "name", "operations", "created_at", "updated_at"})
+REQUIRED_DATASET_KEYS = DATASET_KEYS
+OPERATION_KEYS = frozenset(
+    {"id", "type", "field", "include", "exclude", "start", "end", "min", "max"}
+)
+OPERATION_TYPES = ("column_filter", "date_range", "value_range")
+COLUMN_FILTER_KEYS = frozenset({"id", "type", "field", "include", "exclude"})
+DATE_RANGE_KEYS = frozenset({"id", "type", "field", "start", "end"})
+VALUE_RANGE_KEYS = frozenset({"id", "type", "field", "min", "max"})
 
 
 class StateError(RuntimeError):
@@ -176,11 +188,22 @@ def default_ui() -> dict[str, Any]:
         "selected_legend_id": None,
         "scenes_tray_collapsed": False,
         "page": PAGE_DASHBOARDS,
+        "selected_dataset_id": None,
+    }
+
+
+def default_dataset(name: str, dataset_id: str, now: str) -> dict[str, Any]:
+    return {
+        "id": dataset_id,
+        "name": name,
+        "operations": [],
+        "created_at": now,
+        "updated_at": now,
     }
 
 
 def default_state() -> dict[str, Any]:
-    return {"version": STATE_VERSION, "scenes": [], "ui": {}}
+    return {"version": STATE_VERSION, "scenes": [], "ui": {}, "datasets": []}
 
 
 def _check_keys(
@@ -211,6 +234,44 @@ def _optional_string(value: Any, where: str) -> str | None:
         return None
     if not isinstance(value, str) or not value.strip():
         raise StateError(f"{where} must be a non-empty string or null")
+    return value
+
+
+def _string_list(value: Any, where: str) -> list[str]:
+    if not isinstance(value, list):
+        raise StateError(f"{where} must be a list")
+    cleaned: list[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or not item.strip():
+            raise StateError(f"{where}[{index}] must be a non-empty string")
+        cleaned.append(item)
+    return cleaned
+
+
+def _scalar_list(value: Any, where: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise StateError(f"{where} must be a list")
+    cleaned: list[Any] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, (str, int, float, bool)) or item is None:
+            raise StateError(f"{where}[{index}] must be a string, number, or boolean")
+        if isinstance(item, str) and not item.strip():
+            raise StateError(f"{where}[{index}] must not be blank")
+        if isinstance(item, float) and not math.isfinite(item):
+            raise StateError(f"{where}[{index}] must be finite")
+        cleaned.append(item)
+    return cleaned
+
+
+def _number_or_string(value: Any, where: str) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise StateError(f"{where} must be a number or string")
+    if isinstance(value, str):
+        if not value.strip():
+            raise StateError(f"{where} must not be blank")
+        return value
+    if isinstance(value, float) and not math.isfinite(value):
+        raise StateError(f"{where} must be finite")
     return value
 
 
@@ -404,7 +465,7 @@ def normalize_legend(legend: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_state(data: dict[str, Any]) -> dict[str, Any]:
-    """Return an in-memory state document with legacy figures normalized."""
+    """Return an in-memory state document with legacy/additive fields normalized."""
 
     normalized = dict(data)
     normalized["scenes"] = [
@@ -417,6 +478,18 @@ def normalize_state(data: dict[str, Any]) -> dict[str, Any]:
         }
         for scene in data["scenes"]
     ]
+    normalized["datasets"] = list(data.get("datasets", []))
+    ui: dict[str, Any] = {}
+    for label, entry in data.get("ui", {}).items():
+        if isinstance(entry, dict):
+            merged = default_ui()
+            for key in UI_KEYS:
+                if key in entry:
+                    merged[key] = entry[key]
+            ui[label] = merged
+        else:
+            ui[label] = entry
+    normalized["ui"] = ui
     return normalized
 
 
@@ -561,6 +634,69 @@ def _validate_scene(scene: Any, where: str) -> None:
         seen_legends.add(legend_id)
 
 
+def _number(value: Any, where: str) -> float | int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise StateError(f"{where} must be a number")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise StateError(f"{where} must be finite")
+    return value
+
+
+def _validate_operation(operation: Any, where: str) -> None:
+    if not isinstance(operation, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(operation, OPERATION_KEYS, where, required=False)
+    op_type = operation.get("type")
+    if op_type not in OPERATION_TYPES:
+        allowed = ", ".join(OPERATION_TYPES)
+        raise StateError(f"{where}.type must be one of {allowed}")
+
+    required = {
+        "column_filter": COLUMN_FILTER_KEYS,
+        "date_range": DATE_RANGE_KEYS,
+        "value_range": VALUE_RANGE_KEYS,
+    }[op_type]
+    _check_keys(operation, required, where, required=True)
+    _non_empty_string(operation["id"], f"{where}.id")
+    _non_empty_string(operation["field"], f"{where}.field")
+
+    if op_type == "column_filter":
+        _scalar_list(operation["include"], f"{where}.include")
+        _scalar_list(operation["exclude"], f"{where}.exclude")
+    elif op_type == "date_range":
+        _number_or_string(operation["start"], f"{where}.start")
+        _number_or_string(operation["end"], f"{where}.end")
+    else:
+        _number(operation["min"], f"{where}.min")
+        _number(operation["max"], f"{where}.max")
+
+
+def _validate_dataset(dataset: Any, where: str) -> None:
+    if not isinstance(dataset, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(dataset, DATASET_KEYS, where, required=False)
+    missing = sorted(REQUIRED_DATASET_KEYS - set(dataset))
+    if missing:
+        raise StateError(f"{where} is missing keys: {', '.join(missing)}")
+
+    _non_empty_string(dataset["id"], f"{where}.id")
+    _non_empty_string(dataset["name"], f"{where}.name")
+    _non_empty_string(dataset["created_at"], f"{where}.created_at")
+    _non_empty_string(dataset["updated_at"], f"{where}.updated_at")
+
+    operations = dataset["operations"]
+    if not isinstance(operations, list):
+        raise StateError(f"{where}.operations must be a list")
+    seen: set[str] = set()
+    for index, operation in enumerate(operations):
+        op_where = f"{where}.operations[{index}]"
+        _validate_operation(operation, op_where)
+        op_id = operation["id"]
+        if op_id in seen:
+            raise StateError(f"{op_where}.id is a duplicate")
+        seen.add(op_id)
+
+
 def validate_ui(entry: Any, where: str = "ui") -> None:
     if not isinstance(entry, dict):
         raise StateError(f"{where} must be an object")
@@ -572,6 +708,8 @@ def validate_ui(entry: Any, where: str = "ui") -> None:
         _optional_string(entry["selected_figure_id"], f"{where}.selected_figure_id")
     if "selected_legend_id" in entry:
         _optional_string(entry["selected_legend_id"], f"{where}.selected_legend_id")
+    if "selected_dataset_id" in entry:
+        _optional_string(entry["selected_dataset_id"], f"{where}.selected_dataset_id")
     if (
         entry.get("selected_figure_id") is not None
         and entry.get("selected_legend_id") is not None
@@ -595,7 +733,10 @@ def validate_state(data: Any) -> dict[str, Any]:
         raise StateError("state must be a JSON object")
     if data.get("version") != STATE_VERSION:
         raise StateError(f"unsupported state version {data.get('version')!r}")
-    _check_keys(data, STATE_KEYS, "state", required=True)
+    _check_keys(data, STATE_KEYS, "state", required=False)
+    missing = sorted(REQUIRED_STATE_KEYS - set(data))
+    if missing:
+        raise StateError(f"state is missing keys: {', '.join(missing)}")
 
     scenes = data["scenes"]
     if not isinstance(scenes, list):
@@ -622,6 +763,18 @@ def validate_state(data: Any) -> dict[str, Any]:
                 raise StateError(f"legend id {legend_id!r} is a duplicate")
             legend_ids.add(legend_id)
 
+    datasets = data.get("datasets", [])
+    if not isinstance(datasets, list):
+        raise StateError("state.datasets must be a list")
+    dataset_ids: set[str] = set()
+    for index, dataset in enumerate(datasets):
+        where = f"state.datasets[{index}]"
+        _validate_dataset(dataset, where)
+        dataset_id = dataset["id"]
+        if dataset_id in dataset_ids:
+            raise StateError(f"{where}.id is a duplicate")
+        dataset_ids.add(dataset_id)
+
     ui = data["ui"]
     if not isinstance(ui, dict):
         raise StateError("state.ui must be an object")
@@ -629,6 +782,15 @@ def validate_state(data: Any) -> dict[str, Any]:
         if not isinstance(label, str) or not label.strip():
             raise StateError("state.ui keys must be non-empty strings")
         validate_ui(entry, f"state.ui[{label!r}]")
+        if isinstance(entry, dict):
+            selected_dataset_id = entry.get("selected_dataset_id")
+            if (
+                selected_dataset_id is not None
+                and selected_dataset_id not in dataset_ids
+            ):
+                raise StateError(
+                    f"state.ui[{label!r}].selected_dataset_id must reference a dataset"
+                )
 
     return data
 
@@ -694,6 +856,14 @@ class StateStore:
                 fresh = default_state()
                 self._write_unlocked(fresh)
                 return fresh
+            if version == 4:
+                migrated = dict(data)
+                migrated["version"] = STATE_VERSION
+                migrated.setdefault("datasets", [])
+                migrated.setdefault("ui", {})
+                migrated = normalize_state(validate_state(migrated))
+                self._write_unlocked(migrated)
+                return migrated
         return normalize_state(validate_state(data))
 
     def _read_unlocked(self) -> dict[str, Any]:
