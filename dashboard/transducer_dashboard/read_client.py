@@ -126,6 +126,39 @@ class ReadClient:
             raise ReadApiError(404, "series not found")
         return data
 
+    def readings(
+        self,
+        token: str,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        data_kind: str | None = None,
+        tz: str = "local",
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return a page of reading rows from the read API."""
+
+        params: dict[str, Any] = {"tz": tz, "limit": limit, "offset": offset}
+        for key, value in (
+            ("start", start),
+            ("end", end),
+            ("serial", serial),
+            ("channel", channel),
+            ("data_kind", data_kind),
+        ):
+            if value is not None:
+                params[key] = value
+        payload = self._get(token, "/readings", params=params)
+        if not isinstance(payload, dict):
+            raise ReadApiError(502, "read API returned an invalid readings response")
+        data = payload.get("data")
+        if not isinstance(data, list):
+            payload = {**payload, "data": []}
+        return payload
+
     def points(
         self,
         token: str,

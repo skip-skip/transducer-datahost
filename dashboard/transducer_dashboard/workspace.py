@@ -19,7 +19,9 @@ it pushes the figure settings ribbon (and the canvas) to the right.
 
 from __future__ import annotations
 
+import csv
 import html
+import io
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -28,7 +30,7 @@ from typing import Any, cast
 
 import panel as pn
 
-from . import chart_templates, scenes, time_windows
+from . import chart_templates, datasets, scenes, time_windows
 from .auth import Session
 from .grid import (
     GRID_BACKGROUND,
@@ -525,6 +527,7 @@ class DashboardShell:
         self._selected_scene_id: str | None = None
         self._selected_figure_id: str | None = None
         self._selected_legend_id: str | None = None
+        self._selected_dataset_id: str | None = None
         self._selected_page: str = PAGE_DASHBOARDS
         self._tray_collapsed = False
         self._settings_collapsed = False
@@ -533,6 +536,7 @@ class DashboardShell:
         self._locked = False
         self._dial_open = False
         self._legend_delete_confirm_id: str | None = None
+        self._dataset_delete_confirm_id: str | None = None
         # Channels the read API says the linked figure actually produces. Keyed
         # by figure and settings so a mapping change asks the API again.
         self._legend_channel_support: dict[
@@ -674,6 +678,10 @@ class DashboardShell:
         return self._selected_page
 
     @property
+    def selected_dataset_id(self) -> str | None:
+        return self._selected_dataset_id
+
+    @property
     def tool(self) -> str:
         return self._tool
 
@@ -711,16 +719,19 @@ class DashboardShell:
         stored_scene = ui["selected_scene_id"]
         stored_figure = ui["selected_figure_id"]
         stored_legend = ui["selected_legend_id"]
+        stored_dataset = ui.get("selected_dataset_id")
         stored_page = ui.get("page", PAGE_DASHBOARDS)
         self._selected_scene_id = self._resolve_scene(stored_scene)
         self._selected_figure_id = self._resolve_figure(stored_figure)
         self._selected_legend_id = self._resolve_legend(stored_legend)
+        self._selected_dataset_id = self._resolve_dataset(stored_dataset)
         self._selected_page = stored_page if stored_page in PAGES else PAGE_DASHBOARDS
 
         if (
             stored_scene != self._selected_scene_id
             or stored_figure != self._selected_figure_id
             or stored_legend != self._selected_legend_id
+            or stored_dataset != self._selected_dataset_id
             or stored_page != self._selected_page
         ):
             self._save_ui()
@@ -768,11 +779,19 @@ class DashboardShell:
             return None
         return stored
 
+    def _resolve_dataset(self, stored: str | None) -> str | None:
+        if stored is None:
+            return None
+        if datasets.find_dataset(self._state, stored) is None:
+            return None
+        return stored
+
     def _save_ui(self) -> None:
         label = self.session.label
         scene_id = self._selected_scene_id
         figure_id = self._selected_figure_id
         legend_id = self._selected_legend_id
+        dataset_id = self._selected_dataset_id
         collapsed = self._tray_collapsed
         page = self._selected_page
         try:
@@ -783,16 +802,19 @@ class DashboardShell:
                     selected_scene_id=scene_id,
                     selected_figure_id=figure_id,
                     selected_legend_id=legend_id,
+                    selected_dataset_id=dataset_id,
                     scenes_tray_collapsed=collapsed,
                     page=page,
                 )
             )
         except (scenes.SceneError, StateError) as exc:
-            previous = self._selected_scene_id
+            previous_scene = self._selected_scene_id
+            previous_dataset = self._selected_dataset_id
             self._state = self.store.load()
-            self._selected_scene_id = self._resolve_scene(previous)
+            self._selected_scene_id = self._resolve_scene(previous_scene)
             self._selected_figure_id = None
             self._selected_legend_id = None
+            self._selected_dataset_id = self._resolve_dataset(previous_dataset)
             self._notify(str(exc), error=True)
 
     # -- public actions ----------------------------------------------------
@@ -1975,25 +1997,198 @@ class DashboardShell:
         self._selected_page = page
         self._cancel_pending_publish()
         self._delete_confirm = False
+        self._dataset_delete_confirm_id = None
         self._clear_notice()
         self._save_ui()
         self.refresh()
 
+    # -- dataset actions ---------------------------------------------------
+
+    def _on_add_dataset(self, event: Any = None) -> None:
+        self.create_dataset()
+
+    def create_dataset(self, name: str | None = None) -> dict[str, Any] | None:
+        label = self.session.label
+
+        def operation(data: dict[str, Any]) -> dict[str, Any]:
+            dataset = datasets.create_dataset(data, name)
+            scenes.set_ui(
+                data,
+                label,
+                selected_dataset_id=dataset["id"],
+                page=PAGE_DATASETS,
+            )
+            return dataset
+
+        try:
+            self._state, dataset = self.store.mutate(operation)
+        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return None
+
+        self._selected_dataset_id = dataset["id"]
+        self._selected_page = PAGE_DATASETS
+        self._dataset_delete_confirm_id = None
+        self._clear_notice()
+        self.refresh()
+        return dataset
+
+    def _open_dataset(self, dataset_id: str) -> None:
+        self.select_dataset(dataset_id)
+
+    def select_dataset(self, dataset_id: str) -> None:
+        label = self.session.label
+
+        def operation(data: dict[str, Any]) -> None:
+            if datasets.find_dataset(data, dataset_id) is None:
+                raise datasets.DatasetNotFound("dataset not found")
+            scenes.set_ui(data, label, selected_dataset_id=dataset_id, page=PAGE_DATASETS)
+
+        try:
+            self._state, _ = self.store.mutate(operation)
+        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+
+        self._selected_dataset_id = dataset_id
+        self._selected_page = PAGE_DATASETS
+        self._dataset_delete_confirm_id = None
+        self._clear_notice()
+        self.refresh()
+
+    def _request_delete_dataset(self, dataset_id: str) -> None:
+        self._dataset_delete_confirm_id = dataset_id
+        self._clear_notice()
+        self.refresh()
+
+    def _cancel_delete_dataset(self) -> None:
+        self._dataset_delete_confirm_id = None
+        self.refresh()
+
+    def _confirm_delete_dataset(self, dataset_id: str) -> None:
+        label = self.session.label
+        was_selected = self._selected_dataset_id == dataset_id
+
+        def operation(data: dict[str, Any]) -> None:
+            datasets.delete_dataset(data, dataset_id)
+            selected = None if was_selected else self._selected_dataset_id
+            if selected is not None and datasets.find_dataset(data, selected) is None:
+                selected = None
+            scenes.set_ui(data, label, selected_dataset_id=selected, page=PAGE_DATASETS)
+
+        try:
+            self._state, _ = self.store.mutate(operation)
+        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+
+        if was_selected:
+            self._selected_dataset_id = None
+        self._dataset_delete_confirm_id = None
+        self._clear_notice()
+        self.refresh()
+
+    def _back_to_datasets(self, event: Any = None) -> None:
+        label = self.session.label
+        try:
+            self._state, _ = self.store.mutate(
+                lambda data: scenes.set_ui(
+                    data, label, selected_dataset_id=None, page=PAGE_DATASETS
+                )
+            )
+        except (scenes.SceneError, StateError) as exc:
+            self._recover(str(exc))
+            return
+        self._selected_dataset_id = None
+        self._dataset_delete_confirm_id = None
+        self._clear_notice()
+        self.refresh()
+
     def _render_datasets_page(self) -> pn.Column:
-        return pn.Column(
-            pn.pane.HTML(
-                "<h2 style='margin:0 0 0.5rem 0;'>Datasets</h2>"
-                "<p class='td-muted' style='margin:0;color:#5b6472;'>"
-                "Dataset definitions will appear here. "
-                "Use this page to create named subsets of the main data block."
-                "</p>",
+        if self._selected_dataset_id is not None:
+            dataset = datasets.find_dataset(self._state, self._selected_dataset_id)
+            if dataset is not None:
+                return self._render_dataset_detail_page(dataset)
+            # stale selection; clear on next save/render cycle
+            self._selected_dataset_id = None
+
+        header = pn.Row(
+            pn.Column(
+                pn.pane.HTML(
+                    "<h2 style='margin:0;'>Datasets</h2>"
+                    "<p class='td-muted' style='margin:0.25rem 0 0 0;color:#5b6472;'>"
+                    "Named subsets of the main data block.</p>",
+                    margin=0,
+                    sizing_mode="stretch_width",
+                ),
                 sizing_mode="stretch_width",
+                margin=0,
+            ),
+            pn.widgets.Button(
+                label="Add dataset",
+                button_type="primary",
+                width=120,
+                margin=0,
+                on_click=self._on_add_dataset,
+            ),
+            sizing_mode="stretch_width",
+            styles={"align-items": "flex-start", "justify-content": "space-between"},
+            margin=(0, 0, 16, 0),
+        )
+
+        rows: list[Any] = [self._render_dataset_list_header()]
+        dataset_items = datasets.list_datasets(self._state)
+        if not dataset_items:
+            rows.append(
+                pn.pane.HTML(
+                    "<div style='padding:1rem;border:1px dashed #b8c0cc;border-radius:0.4rem;"
+                    "color:#5b6472;background:#fff;'>No datasets yet. Add a dataset to get started.</div>",
+                    sizing_mode="stretch_width",
+                    margin=0,
+                )
+            )
+        else:
+            for dataset in dataset_items:
+                rows.append(self._render_dataset_row(dataset))
+
+        return pn.Column(
+            header,
+            pn.Column(*rows, sizing_mode="stretch_width", margin=0),
+            css_classes=["td-canvas"],
+            sizing_mode="stretch_both",
+            styles={
+                "padding": "1rem 1.25rem",
+                "background": "#fff",
+                "min-height": "0",
+                "overflow-y": "auto",
+            },
+        )
+
+    def _render_dataset_detail_page(self, dataset: dict[str, Any]) -> pn.Column:
+        name = html.escape(str(dataset.get("name", "Untitled dataset")))
+        op_count = datasets.count_operations(dataset)
+        return pn.Column(
+            pn.Row(
+                pn.widgets.Button(
+                    name="Back to datasets",
+                    button_type="default",
+                    width=150,
+                    margin=0,
+                    on_click=self._back_to_datasets,
+                ),
+                margin=(0, 0, 12, 0),
             ),
             pn.pane.HTML(
-                "<div style='margin-top:1rem;padding:1rem;border:1px dashed #b8c0cc;"
-                "border-radius:0.4rem;color:#5b6472;background:#fff;'>"
-                "No datasets yet. Dataset creation and operations are coming in tickets 002-005."
-                "</div>",
+                f"<h2 style='margin:0 0 0.25rem 0;'>{name}</h2>"
+                f"<p class='td-muted' style='margin:0;color:#5b6472;'>"
+                f"{op_count} operation{'s' if op_count != 1 else ''}. "
+                "Operations editor coming in ticket 004.</p>",
+                sizing_mode="stretch_width",
+                margin=(0, 0, 16, 0),
+            ),
+            pn.pane.HTML(
+                "<div style='padding:1rem;border:1px dashed #b8c0cc;border-radius:0.4rem;"
+                "color:#5b6472;background:#fff;'>Dataset operations sub-page placeholder.</div>",
                 sizing_mode="stretch_width",
             ),
             css_classes=["td-canvas"],
@@ -2005,6 +2200,95 @@ class DashboardShell:
                 "overflow-y": "auto",
             },
         )
+
+    def _render_dataset_list_header(self) -> pn.Row:
+        return pn.Row(
+            pn.pane.HTML("<strong>Name</strong>", width=320, margin=0),
+            pn.pane.HTML("<strong>Operations</strong>", width=120, margin=0),
+            pn.pane.HTML("<strong>References</strong>", width=120, margin=0),
+            pn.pane.HTML("<strong>Delete</strong>", width=100, margin=0),
+            pn.pane.HTML("<strong>Download</strong>", width=120, margin=0),
+            sizing_mode="stretch_width",
+            styles={
+                "padding": "0.5rem 0.25rem",
+                "border-bottom": "1px solid #d8dde6",
+                "align-items": "center",
+                "gap": "0.75rem",
+            },
+            margin=0,
+        )
+
+    def _render_dataset_row(self, dataset: dict[str, Any]) -> pn.Row:
+        dataset_id = str(dataset.get("id"))
+        name = str(dataset.get("name", "Untitled dataset"))
+        ops = datasets.count_operations(dataset)
+        refs = datasets.count_references(self._state, dataset_id)
+
+        name_button = pn.widgets.Button(
+            label=name,
+            button_type="light",
+            align="start",
+            width=300,
+            margin=0,
+        )
+        name_button.on_click(lambda event, did=dataset_id: self._open_dataset(did))
+
+        delete_control: Any
+        if self._dataset_delete_confirm_id == dataset_id:
+            confirm = pn.widgets.Button(label="Confirm", button_type="danger", width=72, margin=0)
+            cancel = pn.widgets.Button(label="Cancel", button_type="default", width=72, margin=0)
+            confirm.on_click(lambda event, did=dataset_id: self._confirm_delete_dataset(did))
+            cancel.on_click(lambda event: self._cancel_delete_dataset())
+            delete_control = pn.Row(confirm, cancel, margin=0, sizing_mode="fixed")
+        else:
+            delete_button = pn.widgets.Button(label="Delete", button_type="danger", width=72, margin=0)
+            delete_button.on_click(lambda event, did=dataset_id: self._request_delete_dataset(did))
+            delete_control = delete_button
+
+        download = pn.widgets.FileDownload(
+            label="Download",
+            button_type="default",
+            width=100,
+            margin=0,
+            filename=f"dataset-{dataset_id}.csv",
+            callback=lambda did=dataset_id: self._dataset_csv(did),
+        )
+
+        return pn.Row(
+            name_button,
+            pn.pane.HTML(f"<div>{ops}</div>", width=120, margin=0),
+            pn.pane.HTML(f"<div>{refs}</div>", width=120, margin=0),
+            pn.Row(delete_control, width=100, margin=0),
+            pn.Row(download, width=120, margin=0),
+            sizing_mode="stretch_width",
+            styles={
+                "padding": "0.55rem 0.25rem",
+                "border-bottom": "1px solid #eef1f5",
+                "align-items": "center",
+                "gap": "0.75rem",
+            },
+            margin=0,
+        )
+
+    def _dataset_csv(self, dataset_id: str) -> io.StringIO:
+        dataset = datasets.find_dataset(self._state, dataset_id)
+        name = str(dataset.get("name", "dataset")) if isinstance(dataset, dict) else "dataset"
+        safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in name).strip("-") or "dataset"
+        # Ticket 005 will compile operations and enforce the 10k-row export cap.
+        # For now return a definition-only CSV so the list-page download control is wired.
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["dataset_id", "dataset_name", "operation_count", "reference_count", "note"])
+        writer.writerow([
+            dataset_id,
+            name,
+            datasets.count_operations(dataset) if isinstance(dataset, dict) else 0,
+            datasets.count_references(self._state, dataset_id),
+            "Export of matching reading rows is implemented in ticket 005.",
+        ])
+        buf.seek(0)
+        buf.name = f"{safe}.csv"
+        return buf
 
     def _render_rail(self) -> pn.Row:
         self.rail = pn.Row(

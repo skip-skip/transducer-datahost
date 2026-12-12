@@ -356,6 +356,22 @@ def test_the_header_is_fixed_to_the_viewport(tmp_path) -> None:
     assert shell.view.styles["min-width"] == "0"
 
 
+def _pane_texts(obj: Any) -> list[str]:
+    texts: list[str] = []
+    value = getattr(obj, "object", None)
+    if isinstance(value, str):
+        texts.append(value)
+    name = getattr(obj, "name", None)
+    if isinstance(name, str):
+        texts.append(name)
+    label = getattr(obj, "label", None)
+    if isinstance(label, str):
+        texts.append(label)
+    for child in getattr(obj, "objects", []) or []:
+        texts.extend(_pane_texts(child))
+    return texts
+
+
 def test_page_selector_switches_to_datasets_and_persists(tmp_path) -> None:
     shell, store = make_shell(tmp_path, label="alice")
     shell.create_scene(name="Demo")
@@ -369,7 +385,7 @@ def test_page_selector_switches_to_datasets_and_persists(tmp_path) -> None:
     assert "Datasets" in shell.header_center.object
     assert 'action="logout"' in shell.header_right.object
     datasets_page = shell.view.objects[1]
-    assert any("No datasets yet" in getattr(obj, "object", "") for obj in datasets_page.objects)
+    assert any("No datasets yet" in text for text in _pane_texts(datasets_page))
 
     stored = store.load()
     assert stored["ui"]["alice"]["page"] == "datasets"
@@ -379,7 +395,7 @@ def test_page_selector_switches_to_datasets_and_persists(tmp_path) -> None:
     assert restored.page_selector is not None
     assert restored.page_selector.value == "datasets"
     restored_page = restored.view.objects[1]
-    assert any("No datasets yet" in getattr(obj, "object", "") for obj in restored_page.objects)
+    assert any("No datasets yet" in text for text in _pane_texts(restored_page))
 
 
 def test_the_canvas_uses_the_grid_background(tmp_path) -> None:
@@ -3053,3 +3069,39 @@ def test_a_remote_change_in_another_scene_leaves_the_view_alone(tmp_path) -> Non
     # Scene create is not broadcast, so the tray only changes on the next
     # explicit refresh; the canvas stays on the selected scene.
     assert "First" in shell_b.header_center.object
+
+def test_datasets_page_lists_adds_opens_and_deletes_datasets(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+
+    shell.page_selector.value = "datasets"
+    assert shell.selected_page == "datasets"
+
+    created = shell.create_dataset("Subset A")
+    assert created is not None
+    assert shell.selected_dataset_id == created["id"]
+    assert shell.selected_page == "datasets"
+
+    # Detail/sub-page placeholder (ticket 004 will replace).
+    detail = shell.view.objects[1]
+    detail_text = "\n".join(_pane_texts(detail))
+    assert "Subset A" in detail_text
+    assert "Back to datasets" in detail_text
+
+    shell._back_to_datasets()
+    assert shell.selected_dataset_id is None
+    page = shell.view.objects[1]
+    page_text = "\n".join(_pane_texts(page))
+    assert "Subset A" in page_text
+    assert "0" in page_text  # operations / refs shown
+
+    # delete requires confirmation
+    shell._request_delete_dataset(created["id"])
+    confirm_page = shell.view.objects[1]
+    confirm_text = "\n".join(_pane_texts(confirm_page))
+    assert "Confirm" in confirm_text
+
+    shell._confirm_delete_dataset(created["id"])
+    after = shell.view.objects[1]
+    after_text = "\n".join(_pane_texts(after))
+    assert "No datasets yet" in after_text
+    assert store.load()["datasets"] == []
