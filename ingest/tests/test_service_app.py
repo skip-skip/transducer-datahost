@@ -83,6 +83,7 @@ def make_job(status: str = "queued", **overrides) -> dict:
         "sha256": SHA,
         "filename": "logger.xle",
         "byte_size": len(COMPLETE_XLE),
+        "source_type": "instrument_continuous",
         "source_client": "workstation",
         "source_ip": "127.0.0.1",
         "status": status,
@@ -233,6 +234,105 @@ def test_upload_rejects_an_incomplete_file(tmp_path: Path) -> None:
 
     assert response.status_code == 400
     assert "incomplete" in response.json()["detail"]
+
+
+def test_upload_rejects_an_invalid_source_type(tmp_path: Path) -> None:
+    client = TestClient(create_app(make_settings(tmp_path)))
+
+    response = client.post(
+        "/v1/uploads",
+        files={"file": ("logger.xle", COMPLETE_XLE, "application/xml")},
+        data={"source_type": "not_a_source"},
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "invalid source_type"
+
+
+def test_upload_rejects_lab_source_type_for_xle(tmp_path: Path) -> None:
+    client = TestClient(create_app(make_settings(tmp_path)))
+
+    response = client.post(
+        "/v1/uploads",
+        files={"file": ("logger.xle", COMPLETE_XLE, "application/xml")},
+        data={"source_type": "lab_order"},
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+
+    assert response.status_code == 400
+    assert "instrument_continuous" in response.json()["detail"]
+
+
+def test_upload_accepts_json_with_lab_source_type(tmp_path: Path, monkeypatch) -> None:
+    from transducer_ingest.service import jobs
+
+    client = TestClient(create_app(make_settings(tmp_path)))
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    payload = (
+        b'{"location":"MCMW-03","collected_at":"2026-11-20T09:00:00",'
+        b'"sample_reference":"S-1","lab_order":{"order_number":"O-1"},'
+        b'"collection_source":{"source_type":"direct_observation","observer":"staff"},'
+        b'"results":[{"parameter":"ARSENIC","unit":"ug/L","value":0.1}]}'
+    )
+
+    def fake_enqueue(conn, **kwargs):
+        return (
+            make_job(
+                sha256=kwargs["sha256"],
+                filename=kwargs["filename"],
+                byte_size=kwargs["byte_size"],
+                source_type=kwargs["source_type"],
+            ),
+            True,
+        )
+
+    monkeypatch.setattr(jobs, "enqueue_job", fake_enqueue)
+
+    response = client.post(
+        "/v1/uploads",
+        files={"file": ("lab.json", payload, "application/json")},
+        data={"source_type": "lab_order"},
+        headers=headers,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["source_type"] == "lab_order"
+
+
+def test_upload_rejects_json_that_is_not_an_object(tmp_path: Path) -> None:
+    client = TestClient(create_app(make_settings(tmp_path)))
+
+    response = client.post(
+        "/v1/uploads",
+        files={"file": ("field.json", b"[]", "application/json")},
+        data={"source_type": "direct_observation"},
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+
+    assert response.status_code == 400
+    assert "must contain an object" in response.json()["detail"]
+
+
+def test_upload_rejects_json_missing_domain_fields(tmp_path: Path) -> None:
+    client = TestClient(create_app(make_settings(tmp_path)))
+
+    response = client.post(
+        "/v1/uploads",
+        files={
+            "file": (
+                "field.json",
+                b'{"location":"MCMW-03","results":[]}',
+                "application/json",
+            )
+        },
+        data={"source_type": "direct_observation"},
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+
+    assert response.status_code == 400
+    assert "non-empty results" in response.json()["detail"]
+    assert "observer" not in response.json()["detail"]
 
 
 def test_upload_enqueues_a_complete_file(tmp_path: Path, monkeypatch) -> None:

@@ -40,6 +40,7 @@ class DashboardSettings:
     session_max_age: int = 28_800
     default_window_days: int = 7
     max_points: int = 2_000
+    max_range_days: int = 430
     site_timezone: str = DEFAULT_SITE_TIMEZONE
     cookie_secure: bool = True
     request_timeout: float = 15.0
@@ -57,6 +58,9 @@ class DashboardSettings:
             raise SettingsError(
                 f"DASHBOARD_SECRET_KEY must be at least {MIN_SECRET_LENGTH} characters"
             )
+        max_range_days = _env_int("DASHBOARD_MAX_RANGE_DAYS", 430)
+        if max_range_days < 1:
+            raise SettingsError("DASHBOARD_MAX_RANGE_DAYS must be positive")
 
         return cls(
             read_api_url=os.environ.get("READ_API_URL", "http://read-api:8080").rstrip("/"),
@@ -67,6 +71,7 @@ class DashboardSettings:
             session_max_age=_env_int("DASHBOARD_SESSION_MAX_AGE", 28_800),
             default_window_days=_env_int("DASHBOARD_DEFAULT_WINDOW_DAYS", 7),
             max_points=_env_int("DASHBOARD_MAX_POINTS", 2_000),
+            max_range_days=max_range_days,
             site_timezone=os.environ.get("SITE_TIMEZONE", DEFAULT_SITE_TIMEZONE),
             cookie_secure=_env_bool("DASHBOARD_COOKIE_SECURE", True),
             request_timeout=float(os.environ.get("DASHBOARD_REQUEST_TIMEOUT", "15")),

@@ -35,13 +35,14 @@ VOLUME_METRICS = (
 )
 
 
-def scan(source: Path) -> list[Path]:
-    """Return every .xle file under ``source``, sorted by path."""
+def scan(source: Path, suffixes: tuple[str, ...] = (".xle",)) -> list[Path]:
+    """Return files under ``source`` with one of ``suffixes``, sorted by path."""
 
+    wanted = {suffix.lower() for suffix in suffixes}
     return sorted(
         path
         for path in source.rglob("*")
-        if path.is_file() and path.suffix.lower() == ".xle"
+        if path.is_file() and path.suffix.lower() in wanted
     )
 
 

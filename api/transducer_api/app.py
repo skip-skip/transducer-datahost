@@ -8,23 +8,34 @@ routes.
 from __future__ import annotations
 
 import ipaddress
+import json
+import logging
 import math
+import time
+from collections import OrderedDict
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg import Connection
 from psycopg.rows import dict_row
+from pydantic import BaseModel, Field
 
+from . import geofig_charts
 from .auth import TokenIdentity, TokenRegistry, make_bearer_dependency
 from .settings import ReadSettings
 
+logger = logging.getLogger(__name__)
+
 TZ_CHOICES = {"local", "utc"}
+CHART_CACHE_TTL_SECONDS = 60
+CHART_CACHE_MAX_ENTRIES = 64
+CHART_CACHE_CONTROL = f"private, max-age={CHART_CACHE_TTL_SECONDS}"
 IMPORT_STATUSES = {
     "imported",
     "warning",
@@ -34,6 +45,62 @@ IMPORT_STATUSES = {
     "skipped_compensated",
 }
 INTERVALS = {"hour", "day"}
+
+
+class ChartRenderRequest(BaseModel):
+    """Template-driven mapping and presentation settings for one chart."""
+
+    template: str
+    mapping: dict[str, str | None] = Field(default_factory=dict)
+    settings: dict[str, Any] = Field(default_factory=dict)
+    template_settings: dict[str, Any] = Field(default_factory=dict)
+    # Renderer target: ``matplotlib`` renders a PNG, ``bokeh`` returns an
+    # interactive document. The PNG endpoints keep accepting this field so a
+    # single payload shape works for every chart request.
+    renderer: str = "matplotlib"
+
+
+class LegendRenderRequest(ChartRenderRequest):
+    """A chart request plus the legend channels the pane leaves out."""
+
+    hidden_channels: list[str] = Field(default_factory=list)
+    fontsize: float = 9.0
+
+
+# User-facing mapping names mapped to curated-view columns. Only these columns
+# can become a chart's Color mapping, so the value can never be raw SQL.
+GROUP_BY_COLUMNS = {
+    "location": "location",
+    "series": "series_id",
+    "serial": "serial_number",
+    "identification": "identification",
+    "unit": "unit",
+    "data_kind": "data_kind",
+    "channel": "channel_no",
+}
+# Curated observation-view columns offered as result-chart Color mappings.
+RESULT_GROUP_BY_COLUMNS = {
+    "location": "location",
+    "parameter": "parameter_code",
+    "unit": "unit",
+    "source_type": "source_type",
+    "method": "method_code",
+    "fraction_type": "fraction_type",
+    "detection_flag": "detection_flag",
+    "quality_flag": "quality_flag",
+    "serial": "serial_number",
+    "channel": "channel_no",
+}
+# Y-data maps to curated-view columns; aggregation names map to SQL functions.
+# Both are whitelisted so neither setting can inject raw SQL.
+Y_COLUMNS = {"value": "value"}
+AGGREGATE_FUNCTIONS = {
+    "mean": "avg",
+    "min": "min",
+    "max": "max",
+    "count": "count",
+    "sum": "sum",
+}
 
 
 def _jsonable(value: Any) -> Any:
@@ -96,9 +163,50 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(settings.cors_origins),
-            allow_methods=["GET"],
-            allow_headers=["Authorization"],
+            allow_methods=["GET", "POST"],
+            allow_headers=["Authorization", "Content-Type"],
         )
+
+    # Charts are expensive to render and identical requests repeat when a scene
+    # opens. The cache is per-app instance, keyed only by request parameters
+    # (never by credential), and bounded so a busy scene cannot grow without
+    # limit.
+    # Values are PNG bytes for image renders and Bokeh document JSON for
+    # interactive renders; ``None`` caches an empty window.
+    chart_cache: OrderedDict[
+        str, tuple[float, bytes | dict[str, Any] | None]
+    ] = OrderedDict()
+
+    def _chart_cache_get(
+        key: str,
+    ) -> tuple[bytes | dict[str, Any] | None, bool]:
+        item = chart_cache.get(key)
+        if item is None:
+            return None, False
+        expires_at, image = item
+        if expires_at <= time.monotonic():
+            chart_cache.pop(key, None)
+            return None, False
+        chart_cache.move_to_end(key)
+        return image, True
+
+    def _chart_cache_put(
+        key: str, image: bytes | dict[str, Any] | None
+    ) -> None:
+        chart_cache[key] = (time.monotonic() + CHART_CACHE_TTL_SECONDS, image)
+        chart_cache.move_to_end(key)
+        while len(chart_cache) > CHART_CACHE_MAX_ENTRIES:
+            chart_cache.popitem(last=False)
+
+    def _chart_response(
+        image: bytes | dict[str, Any] | None,
+    ) -> Response:
+        headers = {"Cache-Control": CHART_CACHE_CONTROL}
+        if image is None:
+            return Response(status_code=204, headers=headers)
+        if isinstance(image, dict):
+            return JSONResponse(content=image, headers=headers)
+        return Response(content=image, media_type="image/png", headers=headers)
 
     def get_conn() -> Generator[Connection, None, None]:
         conn = settings.database.connect()
@@ -565,6 +673,1013 @@ def create_app(settings: ReadSettings | None = None) -> FastAPI:
         return {
             "series_id": series_id,
             "location_id": location_id,
+            "points": points,
+            "bucket_seconds": width_seconds,
+            "tz": tz,
+            "data": _rows(rows),
+        }
+
+    @router.get("/points")
+    def grouped_points(
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> dict[str, Any]:
+        """Bucket readings across series, optionally split by one category."""
+
+        if tz not in TZ_CHOICES:
+            raise HTTPException(status_code=400, detail="tz must be local or utc")
+        if group_by is not None and group_by not in GROUP_BY_COLUMNS:
+            allowed = ", ".join(GROUP_BY_COLUMNS)
+            raise HTTPException(
+                status_code=400, detail=f"group_by must be one of {allowed}"
+            )
+        if y not in Y_COLUMNS:
+            allowed = ", ".join(Y_COLUMNS)
+            raise HTTPException(status_code=400, detail=f"y must be one of {allowed}")
+        if aggregation not in AGGREGATE_FUNCTIONS:
+            allowed = ", ".join(AGGREGATE_FUNCTIONS)
+            raise HTTPException(
+                status_code=400, detail=f"aggregation must be one of {allowed}"
+            )
+        points = _limit(points, settings.max_rows)
+        start_dt = _parse_local_bound(start, settings.site_timezone)
+        end_dt = _parse_local_bound(end, settings.site_timezone)
+        _window(start_dt, end_dt, settings.max_window_days)
+
+        clauses = ["ts >= %s", "ts <= %s"]
+        filter_params: list[Any] = [start_dt, end_dt]
+        for column, value in (
+            ("series_id", series_id),
+            ("serial_number", serial),
+            ("channel_no", channel),
+            ("identification", identification),
+            ("unit", unit),
+            ("location_id", location_id),
+            ("location", location),
+            ("data_kind", data_kind),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = %s")
+                filter_params.append(value)
+        where = " AND ".join(clauses)
+
+        group_column = GROUP_BY_COLUMNS.get(group_by) if group_by else None
+        with conn.cursor(row_factory=dict_row) as cur:
+            groups: list[str] = []
+            if group_column:
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT COALESCE({group_column}::text, '') AS grp
+                    FROM transducer.v_reading_utc
+                    WHERE {where}
+                    ORDER BY grp
+                    """,
+                    tuple(filter_params),
+                )
+                groups = [str(row["grp"]) for row in cur.fetchall()]
+
+        # Share the global row budget across categories so a Color mapping with
+        # many distinct values cannot multiply the response size without bound.
+        target = max(1, points // max(1, len(groups)))
+        span_seconds = (end_dt - start_dt).total_seconds()
+        if target == 1:
+            width_seconds = max(1, math.ceil(span_seconds))
+        else:
+            width_seconds = max(1, math.ceil(span_seconds / (target - 1)))
+        width = f"{width_seconds} seconds"
+
+        group_expr = (
+            "''::text"
+            if group_column is None
+            else f"COALESCE({group_column}::text, '')"
+        )
+        # ``grp`` is constant when no grouping column is selected, but
+        # PostgreSQL still requires it in GROUP BY because the outer query
+        # projects the CTE column. Grouping by a constant is harmless.
+        group_dims = ", grp"
+        value_column = Y_COLUMNS[y]
+        aggregate_function = AGGREGATE_FUNCTIONS[aggregation]
+        aggregate_expr = (
+            "count(*)"
+            if aggregate_function == "count"
+            else f"{aggregate_function}(value)"
+        )
+        if tz == "utc":
+            origin = start_dt.replace(
+                tzinfo=ZoneInfo(settings.site_timezone)
+            ).astimezone(UTC)
+            params: tuple[Any, ...] = (width, origin, *filter_params)
+            bucket_expr = "date_bin(%s::interval, ts_utc, %s::timestamptz)"
+            ts_expr = "bucket AT TIME ZONE max(timezone)"
+            ts_utc_expr = "bucket"
+        else:
+            params = (width, start_dt, *filter_params)
+            bucket_expr = "date_bin(%s::interval, ts, %s::timestamp)"
+            ts_expr = "bucket"
+            ts_utc_expr = "bucket AT TIME ZONE max(timezone)"
+        sql = f"""
+            WITH bucketed AS (
+                SELECT
+                    {bucket_expr} AS bucket,
+                    {group_expr} AS grp,
+                    timezone,
+                    {value_column} AS value
+                FROM transducer.v_reading_utc
+                WHERE {where}
+            )
+            SELECT
+                {ts_expr} AS ts,
+                {ts_utc_expr} AS ts_utc,
+                {aggregate_expr} AS value,
+                min(value) AS min_value,
+                max(value) AS max_value,
+                count(*) AS n,
+                grp AS "group"
+            FROM bucketed
+            GROUP BY bucket{group_dims}
+            ORDER BY bucket{group_dims}
+        """
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(sql, params)
+            rows = list(cur.fetchall())
+        return {
+            "group_by": group_by,
+            "groups": groups,
+            "y": y,
+            "aggregation": aggregation,
+            "points": points,
+            "bucket_seconds": width_seconds,
+            "tz": tz,
+            "data": _rows(rows),
+        }
+
+    @router.get("/charts/timeseries.png")
+    def timeseries_png(
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        x: str = "ts",
+        group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        width: int = 900,
+        height: int = 300,
+        title: str | None = None,
+        x_label: str = "Time",
+        y_label: str = "Value",
+        conn: Connection = Depends(get_conn),
+    ) -> Response:
+        """Render the legacy grouped-points query into a PNG with geofig."""
+
+        if x not in geofig_charts.X_COLUMNS:
+            raise HTTPException(status_code=400, detail="x must be ts or ts_utc")
+        if not geofig_charts.MIN_WIDTH <= width <= geofig_charts.MAX_WIDTH:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "width must be between "
+                    f"{geofig_charts.MIN_WIDTH} and {geofig_charts.MAX_WIDTH}"
+                ),
+            )
+        if not geofig_charts.MIN_HEIGHT <= height <= geofig_charts.MAX_HEIGHT:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "height must be between "
+                    f"{geofig_charts.MIN_HEIGHT} and {geofig_charts.MAX_HEIGHT}"
+                ),
+            )
+        if any(
+            len(label) > 120
+            for label in (title or "", x_label, y_label)
+        ):
+            raise HTTPException(
+                status_code=400, detail="title, x_label and y_label must be <= 120 chars"
+            )
+
+        cache_params: dict[str, Any] = {
+            "start": start,
+            "end": end,
+            "points": points,
+            "tz": tz,
+            "x": x,
+            "group_by": group_by,
+            "y": y,
+            "aggregation": aggregation,
+            "series_id": series_id,
+            "serial": serial,
+            "channel": channel,
+            "identification": identification,
+            "unit": unit,
+            "location_id": location_id,
+            "location": location,
+            "data_kind": data_kind,
+            "width": width,
+            "height": height,
+            "title": title,
+            "x_label": x_label,
+            "y_label": y_label,
+            "site_timezone": settings.site_timezone,
+        }
+        cache_key = json.dumps(
+            cache_params, sort_keys=True, separators=(",", ":"), default=str
+        )
+        cached, hit = _chart_cache_get(cache_key)
+        if hit:
+            return _chart_response(cached)
+
+        payload = grouped_points(
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            group_by=group_by,
+            y=y,
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+        rows = payload["data"]
+        if not rows:
+            _chart_cache_put(cache_key, None)
+            return _chart_response(None)
+        try:
+            image = geofig_charts.render_timeseries_png(
+                rows,
+                site_timezone=settings.site_timezone,
+                x_column=x,
+                y_column=y,
+                color_column=group_by,
+                title=title,
+                x_label=x_label,
+                y_label=y_label,
+                width=width,
+                height=height,
+            )
+        except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            logger.exception("legacy chart rendering failed")
+            raise HTTPException(status_code=500, detail="chart rendering failed") from exc
+        _chart_cache_put(cache_key, image)
+        return _chart_response(image)
+
+    @router.get("/charts/templates")
+    def chart_templates() -> dict[str, Any]:
+        """Return geofig's mapping descriptions without importing a renderer."""
+
+        try:
+            catalog = geofig_charts.describe_templates()
+            if "columns" not in catalog:
+                catalog["columns"] = [
+                    dict(column) for column in geofig_charts.DATA_COLUMNS
+                ]
+            return catalog
+        except geofig_charts.GeofigUnavailable as exc:
+            logger.exception("template catalog is unavailable")
+            raise HTTPException(
+                status_code=503, detail="template catalog is unavailable"
+            ) from exc
+
+    def _validate_chart_request(
+        payload: ChartRenderRequest,
+    ) -> tuple[str, dict[str, str], dict[str, Any], dict[str, Any]]:
+        template = payload.template.strip()
+        if not template or len(template) > 120:
+            raise HTTPException(status_code=400, detail="invalid chart template")
+        try:
+            description = geofig_charts.describe_template(template)
+        except geofig_charts.GeofigUnavailable as exc:
+            raise HTTPException(
+                status_code=503, detail="chart renderer is unavailable"
+            ) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail="unknown chart template") from exc
+        try:
+            mapping = geofig_charts.validate_mapping(description, payload.mapping)
+            chart_settings = geofig_charts.normalize_settings(payload.settings)
+            template_settings = geofig_charts.validate_template_settings(
+                description, payload.template_settings
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return template, mapping, chart_settings, template_settings
+
+    def _renderer_name(payload: ChartRenderRequest) -> str:
+        try:
+            return geofig_charts.normalize_renderer(payload.renderer)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _template_chart_rows(
+        payload: ChartRenderRequest,
+        *,
+        start: str,
+        end: str,
+        points: int,
+        tz: str,
+        aggregation: str,
+        series_id: int | None,
+        serial: str | None,
+        channel: int | None,
+        identification: str | None,
+        unit: str | None,
+        location_id: int | None,
+        location: str | None,
+        data_kind: str | None,
+        conn: Connection,
+    ) -> tuple[
+        str,
+        dict[str, str],
+        dict[str, Any],
+        dict[str, Any],
+        int,
+        list[dict[str, Any]],
+    ]:
+        if tz not in TZ_CHOICES:
+            raise HTTPException(status_code=400, detail="tz must be local or utc")
+        if aggregation not in AGGREGATE_FUNCTIONS:
+            allowed = ", ".join(AGGREGATE_FUNCTIONS)
+            raise HTTPException(
+                status_code=400, detail=f"aggregation must be one of {allowed}"
+            )
+        points = _limit(points, settings.max_rows)
+        template, mapping, chart_settings, template_settings = _validate_chart_request(
+            payload
+        )
+        query = grouped_points(
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            group_by=geofig_charts.group_column_for_mapping(mapping),
+            y="value",
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+        return (
+            template,
+            mapping,
+            chart_settings,
+            template_settings,
+            points,
+            query["data"],
+        )
+
+    def _template_cache_key(
+        *,
+        template: str,
+        mapping: dict[str, str],
+        chart_settings: dict[str, Any],
+        template_settings: dict[str, Any],
+        aggregation: str,
+        start: str,
+        end: str,
+        points: int,
+        tz: str,
+        series_id: int | None,
+        serial: str | None,
+        channel: int | None,
+        identification: str | None,
+        unit: str | None,
+        location_id: int | None,
+        location: str | None,
+        data_kind: str | None,
+        extra: dict[str, Any] | None = None,
+    ) -> str:
+        cache_params: dict[str, Any] = {
+            "template": template,
+            "mapping": mapping,
+            "settings": chart_settings,
+            "template_settings": template_settings,
+            "aggregation": aggregation,
+            "start": start,
+            "end": end,
+            "points": points,
+            "tz": tz,
+            "series_id": series_id,
+            "serial": serial,
+            "channel": channel,
+            "identification": identification,
+            "unit": unit,
+            "location_id": location_id,
+            "location": location,
+            "data_kind": data_kind,
+            "site_timezone": settings.site_timezone,
+        }
+        if extra:
+            cache_params.update(extra)
+        return json.dumps(
+            cache_params, sort_keys=True, separators=(",", ":"), default=str
+        )
+
+    @router.post("/charts/render.png")
+    def render_chart(
+        payload: ChartRenderRequest,
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> Response:
+        """Render a template's declared mappings over legacy ``/points`` buckets."""
+
+        # This endpoint is the PNG compatibility surface; the renderer field is
+        # validated for a consistent 400 but the image is always matplotlib.
+        _renderer_name(payload)
+        (
+            template,
+            mapping,
+            chart_settings,
+            template_settings,
+            points,
+            rows,
+        ) = _template_chart_rows(
+            payload,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+
+        cache_key = _template_cache_key(
+            template=template,
+            mapping=mapping,
+            chart_settings=chart_settings,
+            template_settings=template_settings,
+            aggregation=aggregation,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            extra={"renderer": "matplotlib", "kind": "image"},
+        )
+        cached, hit = _chart_cache_get(cache_key)
+        if hit:
+            return _chart_response(cached)
+
+        if not rows:
+            _chart_cache_put(cache_key, None)
+            return _chart_response(None)
+        try:
+            image = geofig_charts.render_png(
+                rows,
+                site_timezone=settings.site_timezone,
+                template=template,
+                mapping=mapping,
+                settings=chart_settings,
+                template_settings=template_settings,
+            )
+        except NotImplementedError as exc:
+            # Polar templates reject axis-scale assignment; that is a request
+            # problem, not an internal renderer failure.
+            raise HTTPException(
+                status_code=400,
+                detail="chart settings are not supported by this template",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            logger.exception("template chart rendering failed")
+            raise HTTPException(status_code=500, detail="chart rendering failed") from exc
+        _chart_cache_put(cache_key, image)
+        return _chart_response(image)
+
+    @router.post("/charts/render.bokeh")
+    def render_chart_bokeh(
+        payload: ChartRenderRequest,
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> Response:
+        """Render a template as an interactive Bokeh document."""
+
+        renderer = _renderer_name(payload)
+        if renderer != "bokeh":
+            raise HTTPException(
+                status_code=400,
+                detail="renderer must be bokeh for /charts/render.bokeh",
+            )
+        (
+            template,
+            mapping,
+            chart_settings,
+            template_settings,
+            points,
+            rows,
+        ) = _template_chart_rows(
+            payload,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+
+        cache_key = _template_cache_key(
+            template=template,
+            mapping=mapping,
+            chart_settings=chart_settings,
+            template_settings=template_settings,
+            aggregation=aggregation,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            extra={"renderer": "bokeh", "kind": "document"},
+        )
+        cached, hit = _chart_cache_get(cache_key)
+        if hit:
+            return _chart_response(cached)
+
+        if not rows:
+            _chart_cache_put(cache_key, None)
+            return _chart_response(None)
+        try:
+            document = geofig_charts.render_bokeh(
+                rows,
+                site_timezone=settings.site_timezone,
+                template=template,
+                mapping=mapping,
+                settings=chart_settings,
+                template_settings=template_settings,
+            )
+        except geofig_charts.GeofigUnavailable as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="the Bokeh renderer is unavailable",
+            ) from exc
+        except NotImplementedError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="this template is not supported by the Bokeh renderer",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            logger.exception("Bokeh chart rendering failed")
+            raise HTTPException(
+                status_code=500, detail="chart rendering failed"
+            ) from exc
+        _chart_cache_put(cache_key, document)
+        return _chart_response(document)
+
+    def _legend_options(
+        payload: LegendRenderRequest,
+    ) -> tuple[tuple[str, ...], float]:
+        try:
+            hidden = geofig_charts.normalize_hidden_channels(
+                payload.hidden_channels
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        fontsize = float(payload.fontsize)
+        if not math.isfinite(fontsize) or not (
+            geofig_charts.MIN_LEGEND_FONT_SIZE
+            <= fontsize
+            <= geofig_charts.MAX_LEGEND_FONT_SIZE
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "fontsize must be between "
+                    f"{geofig_charts.MIN_LEGEND_FONT_SIZE} and "
+                    f"{geofig_charts.MAX_LEGEND_FONT_SIZE}"
+                ),
+            )
+        return hidden, fontsize
+
+    @router.post("/charts/legend.png")
+    def render_legend_chart(
+        payload: LegendRenderRequest,
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> Response:
+        """Render the legend of a template chart without the chart itself."""
+
+        renderer = _renderer_name(payload)
+        hidden, fontsize = _legend_options(payload)
+        (
+            template,
+            mapping,
+            chart_settings,
+            template_settings,
+            points,
+            rows,
+        ) = _template_chart_rows(
+            payload,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+        cache_key = _template_cache_key(
+            template=template,
+            mapping=mapping,
+            chart_settings=chart_settings,
+            template_settings=template_settings,
+            aggregation=aggregation,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            extra={
+                "kind": "legend",
+                "renderer": renderer,
+                "hidden_channels": list(hidden),
+                "fontsize": fontsize,
+            },
+        )
+        cached, hit = _chart_cache_get(cache_key)
+        if hit:
+            return _chart_response(cached)
+
+        if not rows:
+            _chart_cache_put(cache_key, None)
+            return _chart_response(None)
+        try:
+            image = geofig_charts.render_legend_png(
+                rows,
+                site_timezone=settings.site_timezone,
+                template=template,
+                mapping=mapping,
+                settings=chart_settings,
+                template_settings=template_settings,
+                hidden_channels=hidden,
+                fontsize=fontsize,
+            )
+        except NotImplementedError as exc:
+            # Polar templates reject axis-scale assignment; that is a request
+            # problem, not an internal renderer failure.
+            raise HTTPException(
+                status_code=400,
+                detail="chart settings are not supported by this template",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            logger.exception("legend rendering failed")
+            raise HTTPException(
+                status_code=500, detail="legend rendering failed"
+            ) from exc
+        _chart_cache_put(cache_key, image)
+        return _chart_response(image)
+
+    @router.post("/charts/legend")
+    def legend_chart(
+        payload: LegendRenderRequest,
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        aggregation: str = "mean",
+        series_id: int | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        identification: str | None = None,
+        unit: str | None = None,
+        location_id: int | None = None,
+        location: str | None = None,
+        data_kind: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> dict[str, Any]:
+        """Return a linked figure's legend groups and supported channels."""
+
+        # The groups are target-independent, but validate the field so an
+        # invalid renderer fails the same way on every chart endpoint.
+        _renderer_name(payload)
+        hidden, _ = _legend_options(payload)
+        (
+            template,
+            mapping,
+            chart_settings,
+            template_settings,
+            _points,
+            rows,
+        ) = _template_chart_rows(
+            payload,
+            start=start,
+            end=end,
+            points=points,
+            tz=tz,
+            aggregation=aggregation,
+            series_id=series_id,
+            serial=serial,
+            channel=channel,
+            identification=identification,
+            unit=unit,
+            location_id=location_id,
+            location=location,
+            data_kind=data_kind,
+            conn=conn,
+        )
+        if not rows:
+            return {"channels": [], "groups": []}
+        try:
+            return geofig_charts.legend_model(
+                rows,
+                site_timezone=settings.site_timezone,
+                template=template,
+                mapping=mapping,
+                settings=chart_settings,
+                template_settings=template_settings,
+                hidden_channels=hidden,
+            )
+        except NotImplementedError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="chart settings are not supported by this template",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - never expose renderer internals
+            logger.exception("legend inspection failed")
+            raise HTTPException(
+                status_code=500, detail="legend inspection failed"
+            ) from exc
+
+    @router.get("/results/points")
+    def result_points(
+        start: str,
+        end: str,
+        points: int = Query(2000),
+        tz: str = "local",
+        group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
+        include_nondetects: bool = False,
+        location_id: int | None = None,
+        location: str | None = None,
+        parameter: str | None = None,
+        source_type: str | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        fraction_type: str | None = None,
+        detection_flag: str | None = None,
+        method: str | None = None,
+        quality_flag: str | None = None,
+        conn: Connection = Depends(get_conn),
+    ) -> dict[str, Any]:
+        """Bucket observation results, optionally split by one category."""
+
+        if tz not in TZ_CHOICES:
+            raise HTTPException(status_code=400, detail="tz must be local or utc")
+        if group_by is not None and group_by not in RESULT_GROUP_BY_COLUMNS:
+            allowed = ", ".join(RESULT_GROUP_BY_COLUMNS)
+            raise HTTPException(
+                status_code=400, detail=f"group_by must be one of {allowed}"
+            )
+        if y not in Y_COLUMNS:
+            allowed = ", ".join(Y_COLUMNS)
+            raise HTTPException(status_code=400, detail=f"y must be one of {allowed}")
+        if aggregation not in AGGREGATE_FUNCTIONS:
+            allowed = ", ".join(AGGREGATE_FUNCTIONS)
+            raise HTTPException(
+                status_code=400, detail=f"aggregation must be one of {allowed}"
+            )
+        points = _limit(points, settings.max_rows)
+        start_dt = _parse_local_bound(start, settings.site_timezone)
+        end_dt = _parse_local_bound(end, settings.site_timezone)
+        _window(start_dt, end_dt, settings.max_window_days)
+
+        # The observation view stores instants in observed_at and naive
+        # site-local times alongside them. The site timezone is bound like
+        # every other value; only whitelisted identifiers become SQL text.
+        site_timezone = settings.site_timezone
+        value_clause = (
+            "((value_kind = 'numeric' AND value_num IS NOT NULL) OR "
+            "(value_kind = 'nondetect' AND plot_value IS NOT NULL))"
+            if include_nondetects
+            else "(value_kind = 'numeric' AND value_num IS NOT NULL)"
+        )
+        clauses = [
+            "observed_at >= (%s AT TIME ZONE %s)",
+            "observed_at <= (%s AT TIME ZONE %s)",
+            value_clause,
+        ]
+        filter_params: list[Any] = [
+            start_dt,
+            site_timezone,
+            end_dt,
+            site_timezone,
+        ]
+        for column, value in (
+            ("location_id", location_id),
+            ("location", location),
+            ("parameter_code", parameter),
+            ("source_type", source_type),
+            ("serial_number", serial),
+            ("channel_no", channel),
+            ("fraction_type", fraction_type),
+            ("detection_flag", detection_flag),
+            ("method_code", method),
+            ("quality_flag", quality_flag),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = %s")
+                filter_params.append(value)
+        where = " AND ".join(clauses)
+
+        group_column = RESULT_GROUP_BY_COLUMNS.get(group_by) if group_by else None
+        with conn.cursor(row_factory=dict_row) as cur:
+            groups: list[str] = []
+            if group_column:
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT COALESCE({group_column}::text, '') AS grp
+                    FROM observation.v_result
+                    WHERE {where}
+                    ORDER BY grp
+                    """,
+                    tuple(filter_params),
+                )
+                groups = [str(row["grp"]) for row in cur.fetchall()]
+
+        # Share the global row budget across categories so a Color mapping with
+        # many distinct values cannot multiply the response size without bound.
+        target = max(1, points // max(1, len(groups)))
+        span_seconds = (end_dt - start_dt).total_seconds()
+        if target == 1:
+            width_seconds = max(1, math.ceil(span_seconds))
+        else:
+            width_seconds = max(1, math.ceil(span_seconds / (target - 1)))
+        width = f"{width_seconds} seconds"
+
+        group_expr = (
+            "''::text"
+            if group_column is None
+            else f"COALESCE({group_column}::text, '')"
+        )
+        # ``grp`` is constant when no grouping column is selected, but
+        # PostgreSQL still requires it in GROUP BY because the outer query
+        # projects the CTE column. Grouping by a constant is harmless.
+        group_dims = ", grp"
+        value_column = "plot_value" if include_nondetects else "value_num"
+        aggregate_function = AGGREGATE_FUNCTIONS[aggregation]
+        aggregate_expr = (
+            "count(*)"
+            if aggregate_function == "count"
+            else f"{aggregate_function}(value)"
+        )
+        if tz == "utc":
+            origin = start_dt.replace(
+                tzinfo=ZoneInfo(site_timezone)
+            ).astimezone(UTC)
+            # Placeholders are numbered by their order in the final SQL text:
+            # the SELECT timezone conversion appears before the CTE bucket.
+            params: tuple[Any, ...] = (site_timezone, width, origin, *filter_params)
+            bucket_expr = "date_bin(%s::interval, observed_at, %s::timestamptz)"
+            ts_expr = "bucket AT TIME ZONE %s"
+            ts_utc_expr = "bucket"
+        else:
+            params = (site_timezone, width, site_timezone, start_dt, *filter_params)
+            bucket_expr = (
+                "date_bin(%s::interval, observed_at AT TIME ZONE %s, %s::timestamp)"
+            )
+            ts_expr = "bucket"
+            ts_utc_expr = "bucket AT TIME ZONE %s"
+        sql = f"""
+            WITH bucketed AS (
+                SELECT
+                    {bucket_expr} AS bucket,
+                    {group_expr} AS grp,
+                    {value_column} AS value
+                FROM observation.v_result
+                WHERE {where}
+            )
+            SELECT
+                {ts_expr} AS ts,
+                {ts_utc_expr} AS ts_utc,
+                {aggregate_expr} AS value,
+                min(value) AS min_value,
+                max(value) AS max_value,
+                count(*) AS n,
+                grp AS "group"
+            FROM bucketed
+            GROUP BY bucket{group_dims}
+            ORDER BY bucket{group_dims}
+        """
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(sql, params)
+            rows = list(cur.fetchall())
+        return {
+            "group_by": group_by,
+            "groups": groups,
+            "y": y,
+            "aggregation": aggregation,
             "points": points,
             "bucket_seconds": width_seconds,
             "tz": tz,

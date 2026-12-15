@@ -14,7 +14,7 @@ from psycopg import Connection
 from psycopg.rows import dict_row
 
 JOB_FIELDS = """
-    job_id, sha256, filename, byte_size, source_client, source_ip,
+    job_id, sha256, filename, byte_size, source_type, source_client, source_ip,
     status, import_status, file_id, attempt_count, next_attempt_at,
     locked_at, received_at, started_at, finished_at, error
 """
@@ -22,9 +22,10 @@ JOB_FIELDS = """
 # The UPDATE ... FROM form below puts both the target and the CTE in scope,
 # so RETURNING must qualify the target columns to avoid an ambiguous reference.
 JOB_FIELDS_QUALIFIED = """
-    j.job_id, j.sha256, j.filename, j.byte_size, j.source_client, j.source_ip,
-    j.status, j.import_status, j.file_id, j.attempt_count, j.next_attempt_at,
-    j.locked_at, j.received_at, j.started_at, j.finished_at, j.error
+    j.job_id, j.sha256, j.filename, j.byte_size, j.source_type, j.source_client,
+    j.source_ip, j.status, j.import_status, j.file_id, j.attempt_count,
+    j.next_attempt_at, j.locked_at, j.received_at, j.started_at, j.finished_at,
+    j.error
 """
 
 
@@ -42,6 +43,7 @@ def enqueue_job(
     byte_size: int,
     source_client: str,
     source_ip: str | None,
+    source_type: str = "instrument_continuous",
 ) -> tuple[dict[str, Any], bool]:
     """Insert a queued job, or return the existing job for this SHA.
 
@@ -53,12 +55,12 @@ def enqueue_job(
         cur.execute(
             f"""
             INSERT INTO ingest.job
-                (sha256, filename, byte_size, source_client, source_ip)
-            VALUES (%s, %s, %s, %s, %s)
+                (sha256, filename, byte_size, source_type, source_client, source_ip)
+            VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT (sha256) DO NOTHING
             RETURNING {JOB_FIELDS}
             """,
-            (sha256, filename, byte_size, source_client, source_ip),
+            (sha256, filename, byte_size, source_type, source_client, source_ip),
         )
         row = cur.fetchone()
         if row is not None:

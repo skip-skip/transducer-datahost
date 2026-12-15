@@ -88,7 +88,8 @@ scripts/backup.sh
 What is **not** in the backup:
 
 - Database roles and passwords. They live in `db/init`, `db/migrations`, and
-  `.env`; run the `migrate` service when restoring onto a fresh cluster.
+  `.env`; run the `migrate` service when restoring onto a fresh cluster. The observation
+  schema is defined in `init/06_observations.sql` and `migrations/0002_observations.sql`.
 - The spool volume. It holds uploaded files for queued jobs. Drain the queue
   before a backup if a restore must be able to finish in-flight jobs:
 
@@ -137,7 +138,16 @@ docker compose exec -T db psql -U transducer_admin -d transducer_restore -c \
   "SELECT count(*) AS readings, min(ts), max(ts) FROM transducer.reading;"
 docker compose exec -T db psql -U transducer_admin -d transducer_restore -c \
   "SELECT status, count(*) FROM ingest.job GROUP BY status ORDER BY status;"
+docker compose exec -T db psql -U transducer_admin -d transducer_restore -c \
+  "SELECT status, count(*) FROM observation.source_file GROUP BY status ORDER BY status;"
+docker compose exec -T db psql -U transducer_admin -d transducer_restore -c \
+  "SELECT count(*) AS results FROM observation.result;"
 ```
+
+After a restore or schema change, also run `db/tests/verify_observations.sh` (or
+`db/tests/run_phase1.sh`, which includes it) against a disposable database to recheck
+partitioning, value typing, provenance triggers, `v_result`, role boundaries, and hash
+coverage. Those checks are implemented locally but still need a VM run.
 
 Run this drill at least quarterly and after any schema or loader change. Drop
 the scratch database when finished:
@@ -262,6 +272,117 @@ if a service does not come up:
 ```bash
 docker compose logs migrate
 ```
+
+### Test the geofig branch
+
+The `test/geofig-engine-0.6.0` branch renders dashboard charts in the read API.
+Geofig is an optional extra, so the default image is unchanged; use the
+test-only Compose overlay to build a read API image that installs it from
+TestPyPI. The overlay pins `geofig-engine[full]==0.9.0`, whose `[full]` extra
+includes the Bokeh backend used by the interactive renderer target. Record the
+current branch/commit before switching:
+
+```bash
+git status -sb
+git rev-parse HEAD
+
+git fetch --all --prune
+git checkout test/geofig-engine-0.6.0
+git pull --ff-only
+
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml config
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml build
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml up -d
+docker compose logs -f --tail 100 read-api
+scripts/healthcheck.sh
+```
+
+If the build fails with `FileNotFoundError: 'DESCRIPTION.txt'` while installing
+`FASTAPI-1.0.tar.gz`, the image was built before the dependency split. Pull the
+latest test-branch commit and rebuild; the current `api/Dockerfile.geofig`
+installs API dependencies from PyPI first and geofig with `--no-deps`.
+
+A failed build leaves the previous `read-api` container running, so a PNG smoke
+test against it returns `404`. After a successful rebuild, force-recreate the
+service before testing:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml \
+  up -d --force-recreate read-api dashboard
+```
+
+Smoke-test the PNG endpoint from inside the read API container (it uses the
+token already present in the container environment):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml \
+  exec -T read-api python - <<'PY'
+import os
+import urllib.request
+
+token = os.environ["READ_API_TOKENS"].split(",", 1)[0].split(":", 1)[-1]
+url = (
+    "http://127.0.0.1:8080/charts/timeseries.png"
+    "?start=2026-11-10T00:00:00&end=2026-11-17T00:00:00&points=100"
+)
+request = urllib.request.Request(
+    url, headers={"Authorization": f"Bearer {token}"}
+)
+with urllib.request.urlopen(request) as response:
+    image = response.read()
+    print(response.status, response.headers["Content-Type"], len(image), image[:8])
+PY
+```
+
+`200`, `image/png`, and a `\x89PNG` prefix mean the renderer works. `204` is a
+valid empty-window response.
+
+Smoke-test the interactive target the same way. This confirms the image really
+installed Bokeh, which the `--no-deps` geofig install does not pull in on its
+own:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.geofig.yml \
+  exec -T read-api python - <<'PY'
+import json
+import os
+import urllib.request
+
+token = os.environ["READ_API_TOKENS"].split(",", 1)[0].split(":", 1)[-1]
+url = (
+    "http://127.0.0.1:8080/charts/render.bokeh"
+    "?start=2026-11-10T00:00:00&end=2026-11-17T00:00:00&points=100"
+)
+body = json.dumps(
+    {
+        "template": "timeseries",
+        "mapping": {"x": "ts", "y": "value"},
+        "renderer": "bokeh",
+    }
+).encode()
+request = urllib.request.Request(
+    url,
+    data=body,
+    method="POST",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    },
+)
+with urllib.request.urlopen(request) as response:
+    if response.status == 204:
+        print(204, "empty window")
+    else:
+        payload = json.load(response)
+        print(response.status, payload["root_id"], len(payload["doc"]["roots"]))
+PY
+```
+
+`200` with a `root_id` and at least one document root means the Bokeh target
+works. `204` means the window has no plottable data, and `503` means the image
+is missing the Bokeh dependency. To return to the previous build, check out the
+recorded branch/commit, rebuild without the overlay (`docker compose up -d
+--build`), and restart normally.
 
 ### Rotate database passwords
 

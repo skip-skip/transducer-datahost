@@ -16,6 +16,10 @@ dependencies = [
 [project.optional-dependencies]
 service = [
     "fastapi>=0.110",
+    # FastAPI's native telemetry calls opentelemetry._logs.get_logger() with
+    # positional arguments; OpenTelemetry 1.46 made them keyword-only. Drop
+    # this cap once FastAPI supports 1.46+.
+    "opentelemetry-api>=1.44,<1.46",
     "uvicorn[standard]>=0.29",
     "python-multipart>=0.0.9",
     "tzdata>=2024.1",
@@ -29,6 +33,8 @@ dev = [
     "mypy>=1.10",
     "httpx>=0.27",
     "fastapi>=0.110",
+    # Same FastAPI telemetry cap as the service extra.
+    "opentelemetry-api>=1.44,<1.46",
     "python-multipart>=0.0.9",
 ]
 

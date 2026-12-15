@@ -1,8 +1,8 @@
 # Ingester
 
-The ingestion package parses Solinst `.xle` exports, reports validation results without a
-database, loads uncompensated readings into PostgreSQL, and provides the VM-hosted upload
-API, queue worker, manual uploader, and migration runner.
+The ingestion package parses Solinst `.xle` exports and observation `.json` files,
+reports validation results without a database, loads typed results into PostgreSQL, and
+provides the VM-hosted upload API, queue worker, manual uploader, and migration runner.
 
 ## Layout
 
@@ -16,7 +16,10 @@ ingest/
     validate.py         # statuses, anomaly classification, folder report
     report.py           # database-free report CLI
     db.py               # role-aware POSTGRES_* / UPLOAD_* / INGEST_* / READ_* config
-    load.py             # staging COPY + upsert loader, load_one(), deduplication
+    load.py             # .xle -> observation.source_file/event + typed results, load_one()
+    observation.py      # shared observation schema helpers and timestamp/value handling
+    observation_field.py # direct/instrument_discrete/automated_sampler JSON loader
+    observation_lab.py  # lab_order JSON loader with sample collection lineage
     upload.py           # HTTPS uploader (scan, settle, hash, HEAD, POST, wait)
     cli.py              # ingest/upload/report CLI
     service/
@@ -36,6 +39,7 @@ ingest/
     test_validate.py
     test_report.py
     test_load.py        # pure loader tests + gated DB integration test
+    test_observation.py # typed JSON field/lab loader contracts
     test_service_settings.py
     test_service_spool.py
     test_service_jobs.py
@@ -73,6 +77,7 @@ Manual HTTPS uploader:
 
 ```
 python -m transducer_ingest.cli upload --source <folder> --api <url> \
+    [--source-type instrument_continuous|instrument_discrete|direct_observation|automated_sampler|lab_order] \
     [--token <token>] [--ca <bundle>] [--settle-seconds N] \
     [--wait|--no-wait] [--timeout S] [--wait-timeout S] [--retries N] \
     [--client-name NAME] [--json] [--all]
@@ -88,7 +93,9 @@ python -m transducer_ingest.service.healthcheck
 ```
 
 `transducer-ingest` is the installed entry point for the CLI; `transducer-report` is the
-database-free report. `--source` is scanned recursively for `.xle` files. `--check` exits
+database-free report. `--source` is scanned recursively for `.xle` and `.json` files.
+`--source-type` selects the JSON observation contract; `.xle` files require
+`instrument_continuous`. `--check` exits
 non-zero when the aggregate totals differ from the expected current export. The report
 never imports a database driver.
 
@@ -145,4 +152,6 @@ rows, but never point them at production.
 ## Design reference
 
 See [`../docs/ingestion.md`](../docs/ingestion.md) for selection rules, validation,
-deduplication, the gateway flow, and the manual upload workflow.
+deduplication, the gateway flow, the field/lab JSON contracts, and the manual upload
+workflow. The worker dispatches by job `source_type`: `lab_order` → `load_lab_one`,
+field/discrete/sampler types → `load_field_one`, otherwise `load_one` for `.xle`.

@@ -8,6 +8,10 @@ license = { text = "Proprietary" }
 dependencies = [
     "psycopg[binary]>=3.2",
     "fastapi>=0.110",
+    # FastAPI's native telemetry calls opentelemetry._logs.get_logger() with
+    # positional arguments; OpenTelemetry 1.46 made them keyword-only. Drop
+    # this cap once FastAPI supports 1.46+.
+    "opentelemetry-api>=1.44,<1.46",
     "uvicorn[standard]>=0.29",
     "tzdata>=2024.1",
 ]
@@ -19,6 +23,9 @@ dev = [
     "mypy>=1.10",
     "httpx>=0.27",
 ]
+# Geofig is published on TestPyPI, so this extra must be installed with the
+# explicit index flags documented in api/README.md.
+geofig = ["geofig-engine[full]==0.9.0"]
 
 [project.scripts]
 transducer-api = "transducer_api.app:main"

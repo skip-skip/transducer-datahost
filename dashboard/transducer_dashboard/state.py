@@ -5,62 +5,176 @@ write cycle takes a process-wide re-entrant lock and a file lock, writes a
 temporary file, fsyncs it, keeps the previous version as ``state.json.bak``, and
 atomically replaces ``state.json``.
 
-Version 1 documents (personal/shared figures) are archived to ``state.v1.json``
-and replaced with a fresh version 2 document. Version 1 personal figures are
-never published into the shared scenes of version 2.
-
-An intermediate version 2 draft used top-level ``shared``/``personal`` keys
-instead of ``scenes``/``ui``. Those documents are archived to
-``state.v2-legacy.json`` and replaced with a fresh version 2 document so a
-container left on the abandoned schema still starts.
+Version 1 documents (personal/shared figures) are archived to ``state.v1.json``.
+Version 2 documents (series-based figures) are archived to ``state.v2.json``.
+Version 3 documents (mappings without an aggregation method) are archived to
+``state.v3.json``. Any of them is replaced with a fresh version 5 document.
+Version 4 documents are migrated additively to version 5 (scenes preserved,
+``datasets`` added).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import threading
 from collections.abc import Callable, Mapping
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 from filelock import FileLock
 
-STATE_VERSION = 2
+STATE_VERSION = 5
 STATE_FILENAME = "state.json"
 BACKUP_FILENAME = "state.json.bak"
 ARCHIVE_V1_FILENAME = "state.v1.json"
-ARCHIVE_V2_LEGACY_FILENAME = "state.v2-legacy.json"
+ARCHIVE_V2_FILENAME = "state.v2.json"
+ARCHIVE_V3_FILENAME = "state.v3.json"
 LOCK_FILENAME = ".state.lock"
 
 # Grid configuration for the MVP. Per-scene grids are a follow-up.
 GRID_COLUMNS = 12
-GRID_ROW_HEIGHT = 220
-MIN_FIGURE_WIDTH = 3
-MIN_FIGURE_HEIGHT = 2
+GRID_ROWS = 6
+GRID_ROW_HEIGHT = 110
+# Fixed point scale for the canvas: 110 x 110 px cells, so the grid is
+# 1320 x 660 px. A narrower viewport scrolls the canvas instead of shrinking
+# cards or redistributing columns.
+GRID_CELL_WIDTH = GRID_ROW_HEIGHT
+GRID_WIDTH = GRID_COLUMNS * GRID_CELL_WIDTH
+MIN_FIGURE_WIDTH = 1
+MIN_FIGURE_HEIGHT = 1
+# Non-interactive callers (demo fixtures, scripts) still get a readable figure.
+# The canvas creates whatever span the user paints, down to one cell.
+DEFAULT_FIGURE_WIDTH = 3
+DEFAULT_FIGURE_HEIGHT = 2
 
-RANGES = ("24h", "7d", "30d")
-DEFAULT_RANGE = "7d"
+# Columns offered by the grouped points API. X is temporal, Y is a data column,
+# and Color is categorical: each distinct value becomes its own chart line.
+X_COLUMNS = ("ts", "ts_utc")
+Y_COLUMNS = ("value",)
+AGGREGATIONS = ("mean", "min", "max", "count", "sum")
+COLOR_COLUMNS = (
+    None,
+    "location",
+    "series",
+    "serial",
+    "identification",
+    "unit",
+    "data_kind",
+    "channel",
+    "source_type",
+    "parameter",
+    "fraction_type",
+    "detection_flag",
+    "quality_flag",
+    "method",
+)
+DEFAULT_X_LABEL = "Time"
+DEFAULT_Y_LABEL = "Value"
+DEFAULT_TEMPLATE = "timeseries"
+DEFAULT_AGGREGATION = "mean"
+DEFAULT_MAPPINGS = {
+    "x": "ts",
+    "y": "value",
+    "color": "identification",
+}
 
-STATE_KEYS = frozenset({"version", "scenes", "ui"})
-SCENE_KEYS = frozenset({"id", "name", "figures", "created_at", "updated_at"})
+# Generic presentation options shared by every template. Template-specific
+# options live under ``template_settings[template_key][field_key]``.
+ASPECT_RATIOS = ("auto", "4:3", "3:2", "16:9", "1:1", "2:1")
+AXIS_SCALES = ("linear", "log")
+# Renderer targets the API can produce. ``matplotlib`` keeps the existing PNG
+# path; ``bokeh`` returns an interactive document embedded in a Panel pane.
+RENDERERS = ("matplotlib", "bokeh")
+DEFAULT_CHART_SETTINGS = {
+    "title": "",
+    "grid": True,
+    "aspect": "auto",
+    "xscale": "linear",
+    "yscale": "linear",
+    "renderer": "matplotlib",
+}
+CHART_SETTING_KEYS = frozenset(DEFAULT_CHART_SETTINGS)
+
+STATE_KEYS = frozenset({"version", "scenes", "ui", "datasets"})
+REQUIRED_STATE_KEYS = frozenset({"version", "scenes", "ui", "datasets"})
+SCENE_KEYS = frozenset(
+    {"id", "name", "figures", "legends", "created_at", "updated_at"}
+)
+# ``legends`` is additive: scenes written before legend panes existed load
+# normally and are normalized to an empty list.
+REQUIRED_SCENE_KEYS = SCENE_KEYS - {"legends"}
 FIGURE_KEYS = frozenset(
     {
         "id",
         "title",
-        "location_id",
-        "series_id",
-        "range",
+        "x_label",
+        "y_label",
+        "template",
+        "aggregation",
+        "mappings",
+        "chart_settings",
+        "template_settings",
+        "layout",
+        "created_at",
+        "updated_at",
+        # Optional: absent or null means "use the dashboard-relative window".
+        "start_date",
+        "end_date",
+    }
+)
+REQUIRED_FIGURE_KEYS = FIGURE_KEYS - {
+    "template",
+    "aggregation",
+    "chart_settings",
+    "template_settings",
+    "start_date",
+    "end_date",
+}
+# A legend pane links to one figure in the same scene. ``hidden_channels`` names
+# the geofig legend channels (color, marker, style) the pane should leave out;
+# the linked figure keeps every channel and every series.
+LEGEND_KEYS = frozenset(
+    {
+        "id",
+        "title",
+        "figure_id",
+        "hidden_channels",
         "layout",
         "created_at",
         "updated_at",
     }
 )
+REQUIRED_LEGEND_KEYS = LEGEND_KEYS - {"hidden_channels"}
+LEGEND_CHANNELS = ("color", "marker", "style")
 LAYOUT_KEYS = frozenset({"x", "y", "w", "h"})
+PAGE_DASHBOARDS = "dashboards"
+PAGE_DATASETS = "datasets"
+PAGES = (PAGE_DASHBOARDS, PAGE_DATASETS)
+
 UI_KEYS = frozenset(
-    {"selected_scene_id", "selected_figure_id", "scenes_tray_collapsed"}
+    {
+        "selected_scene_id",
+        "selected_figure_id",
+        "selected_legend_id",
+        "scenes_tray_collapsed",
+        "page",
+        "selected_dataset_id",
+    }
 )
+
+DATASET_KEYS = frozenset({"id", "name", "operations", "created_at", "updated_at"})
+REQUIRED_DATASET_KEYS = DATASET_KEYS
+OPERATION_KEYS = frozenset(
+    {"id", "type", "field", "include", "exclude", "start", "end", "min", "max"}
+)
+OPERATION_TYPES = ("column_filter", "date_range", "value_range")
+COLUMN_FILTER_KEYS = frozenset({"id", "type", "field", "include", "exclude"})
+DATE_RANGE_KEYS = frozenset({"id", "type", "field", "start", "end"})
+VALUE_RANGE_KEYS = frozenset({"id", "type", "field", "min", "max"})
 
 
 class StateError(RuntimeError):
@@ -71,12 +185,25 @@ def default_ui() -> dict[str, Any]:
     return {
         "selected_scene_id": None,
         "selected_figure_id": None,
+        "selected_legend_id": None,
         "scenes_tray_collapsed": False,
+        "page": PAGE_DASHBOARDS,
+        "selected_dataset_id": None,
+    }
+
+
+def default_dataset(name: str, dataset_id: str, now: str) -> dict[str, Any]:
+    return {
+        "id": dataset_id,
+        "name": name,
+        "operations": [],
+        "created_at": now,
+        "updated_at": now,
     }
 
 
 def default_state() -> dict[str, Any]:
-    return {"version": STATE_VERSION, "scenes": [], "ui": {}}
+    return {"version": STATE_VERSION, "scenes": [], "ui": {}, "datasets": []}
 
 
 def _check_keys(
@@ -110,6 +237,44 @@ def _optional_string(value: Any, where: str) -> str | None:
     return value
 
 
+def _string_list(value: Any, where: str) -> list[str]:
+    if not isinstance(value, list):
+        raise StateError(f"{where} must be a list")
+    cleaned: list[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or not item.strip():
+            raise StateError(f"{where}[{index}] must be a non-empty string")
+        cleaned.append(item)
+    return cleaned
+
+
+def _scalar_list(value: Any, where: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise StateError(f"{where} must be a list")
+    cleaned: list[Any] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, (str, int, float, bool)) or item is None:
+            raise StateError(f"{where}[{index}] must be a string, number, or boolean")
+        if isinstance(item, str) and not item.strip():
+            raise StateError(f"{where}[{index}] must not be blank")
+        if isinstance(item, float) and not math.isfinite(item):
+            raise StateError(f"{where}[{index}] must be finite")
+        cleaned.append(item)
+    return cleaned
+
+
+def _number_or_string(value: Any, where: str) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise StateError(f"{where} must be a number or string")
+    if isinstance(value, str):
+        if not value.strip():
+            raise StateError(f"{where} must not be blank")
+        return value
+    if isinstance(value, float) and not math.isfinite(value):
+        raise StateError(f"{where} must be finite")
+    return value
+
+
 def _integer(value: Any, where: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise StateError(f"{where} must be an integer")
@@ -140,28 +305,304 @@ def validate_layout(layout: Any, where: str = "layout") -> None:
         raise StateError(f"{where}.h must be at least {MIN_FIGURE_HEIGHT}")
     if x + width > GRID_COLUMNS:
         raise StateError(f"{where} must fit within {GRID_COLUMNS} columns")
+    if y + height > GRID_ROWS:
+        raise StateError(f"{where} must fit within {GRID_ROWS} rows")
+
+
+def validate_mappings(mappings: Any, where: str = "mappings") -> dict[str, Any]:
+    """Validate the shape of a template's mapping dictionary.
+
+    The read API owns the per-template contract (required keys, accepted types,
+    and whitelisted columns). The dashboard only enforces JSON-safe column keys
+    and values here, so a new geofig template does not require a state version.
+    """
+
+    if not isinstance(mappings, dict):
+        raise StateError(f"{where} must be an object")
+    for key, value in mappings.items():
+        if not isinstance(key, str) or not key or len(key) > 120:
+            raise StateError(
+                f"{where} keys must be non-empty strings of at most 120 chars"
+            )
+        if value is not None and (
+            not isinstance(value, str) or not value or len(value) > 120
+        ):
+            raise StateError(f"{where}.{key} must be a column name or null")
+    return mappings
+
+
+def normalize_chart_settings(settings: Any) -> dict[str, Any]:
+    """Return generic chart settings with defaults filled in."""
+
+    normalized = dict(DEFAULT_CHART_SETTINGS)
+    if isinstance(settings, dict):
+        for key in CHART_SETTING_KEYS:
+            value = settings.get(key)
+            if value is not None:
+                normalized[key] = value
+    return normalized
+
+
+def validate_chart_settings(
+    settings: Any, where: str = "chart_settings"
+) -> dict[str, Any]:
+    """Validate the generic presentation settings shared by all templates."""
+
+    if not isinstance(settings, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(settings, CHART_SETTING_KEYS, where, required=False)
+    if "title" in settings:
+        title = settings["title"]
+        if not isinstance(title, str) or len(title) > 120:
+            raise StateError(f"{where}.title must be a string of at most 120 chars")
+    if "grid" in settings and not isinstance(settings["grid"], bool):
+        raise StateError(f"{where}.grid must be a boolean")
+    if "aspect" in settings and settings["aspect"] not in ASPECT_RATIOS:
+        allowed = ", ".join(ASPECT_RATIOS)
+        raise StateError(f"{where}.aspect must be one of {allowed}")
+    for key in ("xscale", "yscale"):
+        if key in settings and settings[key] not in AXIS_SCALES:
+            allowed = ", ".join(AXIS_SCALES)
+            raise StateError(f"{where}.{key} must be one of {allowed}")
+    if "renderer" in settings and settings["renderer"] not in RENDERERS:
+        allowed = ", ".join(RENDERERS)
+        raise StateError(f"{where}.renderer must be one of {allowed}")
+    return settings
+
+
+def _validate_setting_value(value: Any, where: str) -> None:
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            raise StateError(f"{where} must be finite")
+        return
+    if isinstance(value, str) and len(value) <= 500:
+        return
+    raise StateError(f"{where} must be a string, number, boolean or null")
+
+
+def validate_template_settings(
+    settings: Any, where: str = "template_settings"
+) -> dict[str, Any]:
+    """Validate per-template presentation values without knowing the template."""
+
+    if not isinstance(settings, dict):
+        raise StateError(f"{where} must be an object")
+    if len(settings) > 64:
+        raise StateError(f"{where} has too many templates")
+    for template_key, values in settings.items():
+        if not isinstance(template_key, str) or not template_key or len(template_key) > 120:
+            raise StateError(
+                f"{where} keys must be non-empty strings of at most 120 chars"
+            )
+        if not isinstance(values, dict):
+            raise StateError(f"{where}.{template_key} must be an object")
+        if len(values) > 64:
+            raise StateError(f"{where}.{template_key} has too many fields")
+        for field_key, value in values.items():
+            if not isinstance(field_key, str) or not field_key or len(field_key) > 120:
+                raise StateError(
+                    f"{where}.{template_key} keys must be non-empty strings "
+                    "of at most 120 chars"
+                )
+            _validate_setting_value(
+                value, f"{where}.{template_key}.{field_key}"
+            )
+    return settings
+
+
+def normalize_template_settings(settings: Any) -> dict[str, dict[str, Any]]:
+    """Return a copy of per-template values with any malformed entries dropped."""
+
+    if not isinstance(settings, dict):
+        return {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for template_key, values in settings.items():
+        if isinstance(template_key, str) and isinstance(values, dict):
+            normalized[template_key] = {
+                str(field_key): value for field_key, value in values.items()
+            }
+    return normalized
+
+
+def normalize_figure(figure: dict[str, Any]) -> dict[str, Any]:
+    """Return a v4 figure with template defaults applied.
+
+    Figures written before template-driven mappings stored ``aggregation``
+    inside ``mappings`` and had no ``template`` key. Normalization is read-only:
+    the stored document keeps its original shape until the figure is published.
+    """
+
+    normalized = dict(figure)
+    mappings = dict(figure.get("mappings") or {})
+    aggregation = normalized.get("aggregation")
+    if aggregation is None:
+        aggregation = mappings.get("aggregation", DEFAULT_AGGREGATION)
+    mappings.pop("aggregation", None)
+    normalized["template"] = normalized.get("template") or DEFAULT_TEMPLATE
+    normalized["aggregation"] = aggregation
+    normalized["mappings"] = mappings
+    normalized["chart_settings"] = normalize_chart_settings(
+        figure.get("chart_settings")
+    )
+    normalized["template_settings"] = normalize_template_settings(
+        figure.get("template_settings")
+    )
+    return normalized
+
+
+def normalize_legend(legend: dict[str, Any]) -> dict[str, Any]:
+    """Return a legend pane with optional fields filled in."""
+
+    normalized = dict(legend)
+    channels: list[str] = []
+    for channel in legend.get("hidden_channels") or ():
+        if channel in LEGEND_CHANNELS and channel not in channels:
+            channels.append(channel)
+    normalized["hidden_channels"] = channels
+    return normalized
+
+
+def normalize_state(data: dict[str, Any]) -> dict[str, Any]:
+    """Return an in-memory state document with legacy/additive fields normalized."""
+
+    normalized = dict(data)
+    normalized["scenes"] = [
+        {
+            **scene,
+            "figures": [normalize_figure(figure) for figure in scene["figures"]],
+            "legends": [
+                normalize_legend(legend) for legend in scene.get("legends", [])
+            ],
+        }
+        for scene in data["scenes"]
+    ]
+    normalized["datasets"] = list(data.get("datasets", []))
+    ui: dict[str, Any] = {}
+    for label, entry in data.get("ui", {}).items():
+        if isinstance(entry, dict):
+            merged = default_ui()
+            for key in UI_KEYS:
+                if key in entry:
+                    merged[key] = entry[key]
+            ui[label] = merged
+        else:
+            ui[label] = entry
+    normalized["ui"] = ui
+    return normalized
+
+
+def validate_figure_date(value: Any, where: str) -> str | None:
+    """Validate a canonical ``YYYY-MM-DD`` figure date, allowing ``None``."""
+
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise StateError(f"{where} must be YYYY-MM-DD or null")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise StateError(f"{where} must be YYYY-MM-DD") from exc
+    if parsed.isoformat() != value:
+        raise StateError(f"{where} must be canonical YYYY-MM-DD")
+    return value
+
+
+def validate_figure_date_range(
+    start_date: Any, end_date: Any, where: str = "figure"
+) -> tuple[str | None, str | None]:
+    """Validate both ends of a figure range together."""
+
+    start = validate_figure_date(start_date, f"{where}.start_date")
+    end = validate_figure_date(end_date, f"{where}.end_date")
+    if (start is None) != (end is None):
+        raise StateError(f"{where} requires both start_date and end_date")
+    if (
+        start is not None
+        and end is not None
+        and date.fromisoformat(start) > date.fromisoformat(end)
+    ):
+        raise StateError(f"{where}.end_date must be on or after start_date")
+    return start, end
 
 
 def _validate_figure(figure: Any, where: str) -> None:
     if not isinstance(figure, dict):
         raise StateError(f"{where} must be an object")
-    _check_keys(figure, FIGURE_KEYS, where, required=True)
+    _check_keys(figure, FIGURE_KEYS, where, required=False)
+    missing = sorted(REQUIRED_FIGURE_KEYS - set(figure))
+    if missing:
+        raise StateError(f"{where} is missing keys: {', '.join(missing)}")
 
     _non_empty_string(figure["id"], f"{where}.id")
     _non_empty_string(figure["title"], f"{where}.title")
-    _optional_int(figure["location_id"], f"{where}.location_id")
-    _optional_int(figure["series_id"], f"{where}.series_id")
-    if figure["range"] not in RANGES:
-        raise StateError(f"{where}.range must be one of {', '.join(RANGES)}")
+    _non_empty_string(figure["x_label"], f"{where}.x_label")
+    _non_empty_string(figure["y_label"], f"{where}.y_label")
+    if "template" in figure:
+        template = _optional_string(figure["template"], f"{where}.template")
+        if template is not None and len(template) > 120:
+            raise StateError(f"{where}.template must be at most 120 chars")
+    if "aggregation" in figure and figure["aggregation"] not in AGGREGATIONS:
+        allowed = ", ".join(AGGREGATIONS)
+        raise StateError(f"{where}.aggregation must be one of {allowed}")
+    validate_mappings(figure["mappings"], f"{where}.mappings")
+    if "chart_settings" in figure:
+        validate_chart_settings(figure["chart_settings"], f"{where}.chart_settings")
+    if "template_settings" in figure:
+        validate_template_settings(
+            figure["template_settings"], f"{where}.template_settings"
+        )
     validate_layout(figure["layout"], f"{where}.layout")
+    validate_figure_date_range(
+        figure.get("start_date"), figure.get("end_date"), where
+    )
     _non_empty_string(figure["created_at"], f"{where}.created_at")
     _non_empty_string(figure["updated_at"], f"{where}.updated_at")
+
+
+def _validate_legend(
+    legend: Any, where: str, figure_ids: set[str]
+) -> None:
+    if not isinstance(legend, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(legend, LEGEND_KEYS, where, required=False)
+    missing = sorted(REQUIRED_LEGEND_KEYS - set(legend))
+    if missing:
+        raise StateError(f"{where} is missing keys: {', '.join(missing)}")
+
+    _non_empty_string(legend["id"], f"{where}.id")
+    _non_empty_string(legend["title"], f"{where}.title")
+    figure_id = _non_empty_string(legend["figure_id"], f"{where}.figure_id")
+    if figure_id not in figure_ids:
+        raise StateError(f"{where}.figure_id must reference a figure in the scene")
+
+    hidden = legend.get("hidden_channels", [])
+    if not isinstance(hidden, list):
+        raise StateError(f"{where}.hidden_channels must be a list")
+    seen: set[str] = set()
+    for index, channel in enumerate(hidden):
+        if channel not in LEGEND_CHANNELS:
+            allowed = ", ".join(LEGEND_CHANNELS)
+            raise StateError(
+                f"{where}.hidden_channels[{index}] must be one of {allowed}"
+            )
+        if channel in seen:
+            raise StateError(f"{where}.hidden_channels[{index}] is a duplicate")
+        seen.add(channel)
+
+    validate_layout(legend["layout"], f"{where}.layout")
+    _non_empty_string(legend["created_at"], f"{where}.created_at")
+    _non_empty_string(legend["updated_at"], f"{where}.updated_at")
 
 
 def _validate_scene(scene: Any, where: str) -> None:
     if not isinstance(scene, dict):
         raise StateError(f"{where} must be an object")
-    _check_keys(scene, SCENE_KEYS, where, required=True)
+    _check_keys(scene, SCENE_KEYS, where, required=False)
+    missing = sorted(REQUIRED_SCENE_KEYS - set(scene))
+    if missing:
+        raise StateError(f"{where} is missing keys: {', '.join(missing)}")
 
     _non_empty_string(scene["id"], f"{where}.id")
     _non_empty_string(scene["name"], f"{where}.name")
@@ -180,6 +621,81 @@ def _validate_scene(scene: Any, where: str) -> None:
             raise StateError(f"{figure_where}.id is a duplicate")
         seen.add(figure_id)
 
+    legends = scene.get("legends", [])
+    if not isinstance(legends, list):
+        raise StateError(f"{where}.legends must be a list")
+    seen_legends: set[str] = set()
+    for index, legend in enumerate(legends):
+        legend_where = f"{where}.legends[{index}]"
+        _validate_legend(legend, legend_where, seen)
+        legend_id = legend["id"]
+        if legend_id in seen_legends:
+            raise StateError(f"{legend_where}.id is a duplicate")
+        seen_legends.add(legend_id)
+
+
+def _number(value: Any, where: str) -> float | int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise StateError(f"{where} must be a number")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise StateError(f"{where} must be finite")
+    return value
+
+
+def _validate_operation(operation: Any, where: str) -> None:
+    if not isinstance(operation, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(operation, OPERATION_KEYS, where, required=False)
+    op_type = operation.get("type")
+    if op_type not in OPERATION_TYPES:
+        allowed = ", ".join(OPERATION_TYPES)
+        raise StateError(f"{where}.type must be one of {allowed}")
+
+    required = {
+        "column_filter": COLUMN_FILTER_KEYS,
+        "date_range": DATE_RANGE_KEYS,
+        "value_range": VALUE_RANGE_KEYS,
+    }[op_type]
+    _check_keys(operation, required, where, required=True)
+    _non_empty_string(operation["id"], f"{where}.id")
+    _non_empty_string(operation["field"], f"{where}.field")
+
+    if op_type == "column_filter":
+        _scalar_list(operation["include"], f"{where}.include")
+        _scalar_list(operation["exclude"], f"{where}.exclude")
+    elif op_type == "date_range":
+        _number_or_string(operation["start"], f"{where}.start")
+        _number_or_string(operation["end"], f"{where}.end")
+    else:
+        _number(operation["min"], f"{where}.min")
+        _number(operation["max"], f"{where}.max")
+
+
+def _validate_dataset(dataset: Any, where: str) -> None:
+    if not isinstance(dataset, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(dataset, DATASET_KEYS, where, required=False)
+    missing = sorted(REQUIRED_DATASET_KEYS - set(dataset))
+    if missing:
+        raise StateError(f"{where} is missing keys: {', '.join(missing)}")
+
+    _non_empty_string(dataset["id"], f"{where}.id")
+    _non_empty_string(dataset["name"], f"{where}.name")
+    _non_empty_string(dataset["created_at"], f"{where}.created_at")
+    _non_empty_string(dataset["updated_at"], f"{where}.updated_at")
+
+    operations = dataset["operations"]
+    if not isinstance(operations, list):
+        raise StateError(f"{where}.operations must be a list")
+    seen: set[str] = set()
+    for index, operation in enumerate(operations):
+        op_where = f"{where}.operations[{index}]"
+        _validate_operation(operation, op_where)
+        op_id = operation["id"]
+        if op_id in seen:
+            raise StateError(f"{op_where}.id is a duplicate")
+        seen.add(op_id)
+
 
 def validate_ui(entry: Any, where: str = "ui") -> None:
     if not isinstance(entry, dict):
@@ -190,24 +706,26 @@ def validate_ui(entry: Any, where: str = "ui") -> None:
         _optional_string(entry["selected_scene_id"], f"{where}.selected_scene_id")
     if "selected_figure_id" in entry:
         _optional_string(entry["selected_figure_id"], f"{where}.selected_figure_id")
+    if "selected_legend_id" in entry:
+        _optional_string(entry["selected_legend_id"], f"{where}.selected_legend_id")
+    if "selected_dataset_id" in entry:
+        _optional_string(entry["selected_dataset_id"], f"{where}.selected_dataset_id")
+    if (
+        entry.get("selected_figure_id") is not None
+        and entry.get("selected_legend_id") is not None
+    ):
+        raise StateError(
+            f"{where} cannot select a figure and a legend at the same time"
+        )
     if "scenes_tray_collapsed" in entry and not isinstance(
         entry["scenes_tray_collapsed"], bool
     ):
         raise StateError(f"{where}.scenes_tray_collapsed must be a boolean")
-
-
-def _is_legacy_v2(data: Mapping[Any, Any]) -> bool:
-    """Return True for the abandoned v2 draft with shared/personal scopes."""
-
-    version = data.get("version")
-    return (
-        isinstance(version, int)
-        and not isinstance(version, bool)
-        and version == STATE_VERSION
-        and ("shared" in data or "personal" in data)
-        and "scenes" not in data
-        and "ui" not in data
-    )
+    if "page" in entry:
+        page = entry["page"]
+        if page not in PAGES:
+            allowed = ", ".join(PAGES)
+            raise StateError(f"{where}.page must be one of: {allowed}")
 
 
 def validate_state(data: Any) -> dict[str, Any]:
@@ -215,7 +733,10 @@ def validate_state(data: Any) -> dict[str, Any]:
         raise StateError("state must be a JSON object")
     if data.get("version") != STATE_VERSION:
         raise StateError(f"unsupported state version {data.get('version')!r}")
-    _check_keys(data, STATE_KEYS, "state", required=True)
+    _check_keys(data, STATE_KEYS, "state", required=False)
+    missing = sorted(REQUIRED_STATE_KEYS - set(data))
+    if missing:
+        raise StateError(f"state is missing keys: {', '.join(missing)}")
 
     scenes = data["scenes"]
     if not isinstance(scenes, list):
@@ -223,6 +744,7 @@ def validate_state(data: Any) -> dict[str, Any]:
 
     scene_ids: set[str] = set()
     figure_ids: set[str] = set()
+    legend_ids: set[str] = set()
     for index, scene in enumerate(scenes):
         where = f"state.scenes[{index}]"
         _validate_scene(scene, where)
@@ -235,6 +757,23 @@ def validate_state(data: Any) -> dict[str, Any]:
             if figure_id in figure_ids:
                 raise StateError(f"figure id {figure_id!r} is a duplicate")
             figure_ids.add(figure_id)
+        for legend in scene.get("legends", []):
+            legend_id = legend["id"]
+            if legend_id in legend_ids:
+                raise StateError(f"legend id {legend_id!r} is a duplicate")
+            legend_ids.add(legend_id)
+
+    datasets = data.get("datasets", [])
+    if not isinstance(datasets, list):
+        raise StateError("state.datasets must be a list")
+    dataset_ids: set[str] = set()
+    for index, dataset in enumerate(datasets):
+        where = f"state.datasets[{index}]"
+        _validate_dataset(dataset, where)
+        dataset_id = dataset["id"]
+        if dataset_id in dataset_ids:
+            raise StateError(f"{where}.id is a duplicate")
+        dataset_ids.add(dataset_id)
 
     ui = data["ui"]
     if not isinstance(ui, dict):
@@ -243,6 +782,15 @@ def validate_state(data: Any) -> dict[str, Any]:
         if not isinstance(label, str) or not label.strip():
             raise StateError("state.ui keys must be non-empty strings")
         validate_ui(entry, f"state.ui[{label!r}]")
+        if isinstance(entry, dict):
+            selected_dataset_id = entry.get("selected_dataset_id")
+            if (
+                selected_dataset_id is not None
+                and selected_dataset_id not in dataset_ids
+            ):
+                raise StateError(
+                    f"state.ui[{label!r}].selected_dataset_id must reference a dataset"
+                )
 
     return data
 
@@ -255,7 +803,8 @@ class StateStore:
         self.path = self.directory / STATE_FILENAME
         self.backup_path = self.directory / BACKUP_FILENAME
         self.archive_v1_path = self.directory / ARCHIVE_V1_FILENAME
-        self.archive_v2_legacy_path = self.directory / ARCHIVE_V2_LEGACY_FILENAME
+        self.archive_v2_path = self.directory / ARCHIVE_V2_FILENAME
+        self.archive_v3_path = self.directory / ARCHIVE_V3_FILENAME
         self.lock_path = self.directory / LOCK_FILENAME
         self._lock = FileLock(str(self.lock_path))
         self._mutex = threading.RLock()
@@ -291,17 +840,31 @@ class StateStore:
             return default_state()
         data = self._read_unlocked()
         version = data.get("version")
-        if isinstance(version, int) and not isinstance(version, bool) and version == 1:
-            self._archive_unlocked(self.archive_v1_path, "version 1")
-            fresh = default_state()
-            self._write_unlocked(fresh)
-            return fresh
-        if _is_legacy_v2(data):
-            self._archive_unlocked(self.archive_v2_legacy_path, "legacy version 2")
-            fresh = default_state()
-            self._write_unlocked(fresh)
-            return fresh
-        return validate_state(data)
+        if isinstance(version, int) and not isinstance(version, bool):
+            if version == 1:
+                self._archive_unlocked(self.archive_v1_path, "version 1")
+                fresh = default_state()
+                self._write_unlocked(fresh)
+                return fresh
+            if version == 2:
+                self._archive_unlocked(self.archive_v2_path, "version 2")
+                fresh = default_state()
+                self._write_unlocked(fresh)
+                return fresh
+            if version == 3:
+                self._archive_unlocked(self.archive_v3_path, "version 3")
+                fresh = default_state()
+                self._write_unlocked(fresh)
+                return fresh
+            if version == 4:
+                migrated = dict(data)
+                migrated["version"] = STATE_VERSION
+                migrated.setdefault("datasets", [])
+                migrated.setdefault("ui", {})
+                migrated = normalize_state(validate_state(migrated))
+                self._write_unlocked(migrated)
+                return migrated
+        return normalize_state(validate_state(data))
 
     def _read_unlocked(self) -> dict[str, Any]:
         try:

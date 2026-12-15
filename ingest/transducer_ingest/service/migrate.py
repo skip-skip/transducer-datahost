@@ -38,13 +38,13 @@ ROLES = (
         "transducer_ingest",
         "INGEST_USER",
         "INGEST_PASSWORD",
-        "pg_catalog, transducer, ingest",
+        "pg_catalog, observation, transducer, ingest",
     ),
     (
         "transducer_read",
         "READ_USER",
         "READ_PASSWORD",
-        "pg_catalog, transducer",
+        "pg_catalog, observation, transducer",
     ),
 )
 

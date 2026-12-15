@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -106,6 +108,339 @@ def test_points_forward_location_scope() -> None:
 
     client.points("t", 9, start="a", end="b", points=5)
     assert seen["location_id"] is None
+
+
+def test_grouped_points_forwards_window_and_group() -> None:
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/points"
+        seen.update(request.url.params)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "ts": "2026-11-10T00:00:00",
+                        "value": 1.0,
+                        "group": "LEVEL",
+                    }
+                ]
+            },
+        )
+
+    client = make_client(handler)
+
+    rows = client.grouped_points(
+        "t",
+        start="a",
+        end="b",
+        points=50,
+        tz="local",
+        group_by="identification",
+    )
+
+    assert rows[0]["group"] == "LEVEL"
+    assert dict(seen) == {
+        "start": "a",
+        "end": "b",
+        "points": "50",
+        "tz": "local",
+        "y": "value",
+        "aggregation": "mean",
+        "group_by": "identification",
+    }
+
+    seen.clear()
+    client.grouped_points("t", start="a", end="b", points=50)
+    assert "group_by" not in seen
+    assert seen["y"] == "value"
+    assert seen["aggregation"] == "mean"
+
+
+def test_grouped_points_forwards_y_and_aggregation() -> None:
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/points"
+        seen.update(request.url.params)
+        return httpx.Response(200, json={"data": []})
+
+    client = make_client(handler)
+
+    client.grouped_points(
+        "t",
+        start="a",
+        end="b",
+        points=50,
+        y="min_value",
+        aggregation="sum",
+    )
+
+    assert seen["y"] == "min_value"
+    assert seen["aggregation"] == "sum"
+
+
+def test_chart_png_forwards_params_and_returns_bytes() -> None:
+    seen = {}
+    png = b"\x89PNG\r\n\x1a\nimage"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/charts/timeseries.png"
+        seen.update(request.url.params)
+        assert request.headers.get("authorization") == "Bearer secret"
+        return httpx.Response(200, content=png, headers={"content-type": "image/png"})
+
+    client = make_client(handler)
+
+    result = client.chart_png(
+        "secret",
+        params={
+            "start": "a",
+            "end": "b",
+            "points": 50,
+            "x": "ts_utc",
+            "group_by": "identification",
+            "width": 640,
+        },
+    )
+
+    assert result == png
+    assert dict(seen) == {
+        "start": "a",
+        "end": "b",
+        "points": "50",
+        "x": "ts_utc",
+        "group_by": "identification",
+        "width": "640",
+    }
+
+
+def test_chart_templates_forwards_the_bearer_token() -> None:
+    seen = {}
+    catalog = {"schema": "geofig-engine/template-description", "templates": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/charts/templates"
+        assert request.method == "GET"
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json=catalog)
+
+    client = make_client(handler)
+
+    assert client.chart_templates("secret") == catalog
+    assert seen == {"auth": "Bearer secret"}
+
+
+def test_chart_templates_rejects_a_non_object_payload() -> None:
+    client = make_client(lambda request: httpx.Response(200, json=[]))
+
+    with pytest.raises(ReadApiError, match="invalid template catalog"):
+        client.chart_templates("t")
+
+
+def test_render_chart_png_forwards_query_and_json_body() -> None:
+    seen = {}
+    png = b"\x89PNG\r\n\x1a\nimage"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/charts/render.png"
+        assert request.method == "POST"
+        seen["params"] = dict(request.url.params)
+        seen["body"] = json.loads(request.content)
+        seen["auth"] = request.headers.get("authorization")
+        assert request.headers["content-type"].startswith("application/json")
+        return httpx.Response(200, content=png, headers={"content-type": "image/png"})
+
+    client = make_client(handler)
+
+    result = client.render_chart_png(
+        "secret",
+        params={"start": "a", "end": "b", "points": 50, "aggregation": "sum"},
+        payload={
+            "template": "timeseries",
+            "mapping": {"x": "ts", "y": "value"},
+            "settings": {"title": "Level"},
+        },
+    )
+
+    assert result == png
+    assert seen == {
+        "params": {"start": "a", "end": "b", "points": "50", "aggregation": "sum"},
+        "body": {
+            "template": "timeseries",
+            "mapping": {"x": "ts", "y": "value"},
+            "settings": {"title": "Level"},
+        },
+        "auth": "Bearer secret",
+    }
+
+
+def test_render_chart_png_treats_204_as_no_data() -> None:
+    client = make_client(lambda request: httpx.Response(204))
+
+    assert (
+        client.render_chart_png("t", params={}, payload={"template": "timeseries"})
+        is None
+    )
+
+
+def test_render_chart_png_reports_validation_errors() -> None:
+    client = make_client(
+        lambda request: httpx.Response(400, json={"detail": "unknown chart template"})
+    )
+
+    with pytest.raises(ReadApiError) as excinfo:
+        client.render_chart_png(
+            "t", params={}, payload={"template": "missing"}
+        )
+
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.detail == "unknown chart template"
+
+
+def test_render_chart_bokeh_forwards_query_and_returns_the_document() -> None:
+    seen = {}
+    item = {"target_id": None, "root_id": "p1", "doc": {"roots": []}}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/charts/render.bokeh"
+        assert request.method == "POST"
+        seen["params"] = dict(request.url.params)
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json=item)
+
+    client = make_client(handler)
+
+    result = client.render_chart_bokeh(
+        "secret",
+        params={"start": "a", "end": "b", "points": 50},
+        payload={"template": "timeseries", "renderer": "bokeh"},
+    )
+
+    assert result == item
+    assert seen == {
+        "params": {"start": "a", "end": "b", "points": "50"},
+        "body": {"template": "timeseries", "renderer": "bokeh"},
+    }
+
+
+def test_render_chart_bokeh_treats_204_as_no_data() -> None:
+    client = make_client(lambda request: httpx.Response(204))
+
+    assert (
+        client.render_chart_bokeh(
+            "t", params={}, payload={"template": "timeseries", "renderer": "bokeh"}
+        )
+        is None
+    )
+
+
+def test_render_chart_bokeh_rejects_a_malformed_document() -> None:
+    client = make_client(
+        lambda request: httpx.Response(200, json={"root_id": "p1"})
+    )
+
+    with pytest.raises(ReadApiError) as excinfo:
+        client.render_chart_bokeh(
+            "t", params={}, payload={"template": "timeseries", "renderer": "bokeh"}
+        )
+
+    assert excinfo.value.status_code == 502
+    assert excinfo.value.detail == "read API returned an invalid Bokeh document"
+
+
+def test_chart_png_treats_204_as_no_data() -> None:
+    client = make_client(lambda request: httpx.Response(204))
+
+    assert client.chart_png("t", params={"start": "a"}) is None
+
+
+def test_chart_png_rejects_a_non_png_response() -> None:
+    client = make_client(
+        lambda request: httpx.Response(200, json={"detail": "wrong endpoint"})
+    )
+
+    with pytest.raises(ReadApiError) as excinfo:
+        client.chart_png("t", params={"start": "a"})
+
+    assert "non-PNG" in str(excinfo.value)
+
+
+def test_chart_png_rejects_an_invalid_png_signature() -> None:
+    client = make_client(
+        lambda request: httpx.Response(
+            200, content=b"not-a-png", headers={"content-type": "image/png"}
+        )
+    )
+
+    with pytest.raises(ReadApiError) as excinfo:
+        client.chart_png("t", params={"start": "a"})
+
+    assert "invalid PNG" in str(excinfo.value)
+
+
+def test_result_points_forwards_window_filters_and_nondetects() -> None:
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/results/points"
+        seen.update(request.url.params)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "ts": "2026-11-10T00:00:00",
+                        "ts_utc": "2026-11-10T05:00:00+00:00",
+                        "value": 1.0,
+                        "group": "logger",
+                    }
+                ]
+            },
+        )
+
+    client = make_client(handler)
+
+    rows = client.result_points(
+        "t",
+        start="a",
+        end="b",
+        points=50,
+        tz="utc",
+        group_by="source_type",
+        y="value",
+        aggregation="max",
+        include_nondetects=True,
+        location_id=3,
+        parameter="water_level",
+        source_type="logger",
+        channel=1,
+        quality_flag="good",
+    )
+
+    assert rows[0]["group"] == "logger"
+    assert dict(seen) == {
+        "start": "a",
+        "end": "b",
+        "points": "50",
+        "tz": "utc",
+        "y": "value",
+        "aggregation": "max",
+        "include_nondetects": "true",
+        "group_by": "source_type",
+        "location_id": "3",
+        "parameter": "water_level",
+        "source_type": "logger",
+        "channel": "1",
+        "quality_flag": "good",
+    }
+
+    seen.clear()
+    client.result_points("t", start="a", end="b", points=50)
+    assert "group_by" not in seen
+    assert seen["include_nondetects"] == "false"
+    assert seen["aggregation"] == "mean"
 
 
 def test_transport_failure_becomes_502() -> None:

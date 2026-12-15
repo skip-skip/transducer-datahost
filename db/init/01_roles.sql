@@ -93,10 +93,10 @@ ALTER ROLE transducer_read
          PASSWORD :'read_password';
 
 -- Resolve unqualified names in the application schemas, never in public.
--- The upload role only sees the ingest queue; the worker sees domain tables
--- and the queue; readers stay in the transducer schema.
+-- The upload role only sees the ingest queue; the worker sees the legacy and
+-- observation domain tables plus the queue; readers see both curated schemas.
 ALTER ROLE transducer_upload SET search_path = pg_catalog, ingest;
-ALTER ROLE transducer_ingest SET search_path = pg_catalog, transducer, ingest;
-ALTER ROLE transducer_read SET search_path = pg_catalog, transducer;
+ALTER ROLE transducer_ingest SET search_path = pg_catalog, observation, transducer, ingest;
+ALTER ROLE transducer_read SET search_path = pg_catalog, observation, transducer;
 
 COMMIT;

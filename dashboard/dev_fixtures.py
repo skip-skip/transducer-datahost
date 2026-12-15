@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import math
 import os
+import struct
 import tempfile
-from datetime import datetime
+import zlib
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +24,7 @@ from transducer_dashboard.app import create_app
 from transducer_dashboard.auth import Session
 from transducer_dashboard.read_client import ReadApiError
 from transducer_dashboard.settings import DEFAULT_SITE_TIMEZONE, DashboardSettings
-from transducer_dashboard.state import StateStore
+from transducer_dashboard.state import AGGREGATIONS, StateStore
 from transducer_dashboard.workspace import DashboardShell
 
 DEV_TOKEN = "dev"
@@ -47,6 +49,12 @@ SERIES = [
         "identification": "LEVEL",
         "unit": "ft",
         "data_kind": "level",
+        "source_type": "logger",
+        "parameter": "water_level",
+        "fraction_type": "total",
+        "detection_flag": "detected",
+        "quality_flag": "good",
+        "method": "pressure_transducer",
     },
     {
         "series_id": 11,
@@ -55,6 +63,12 @@ SERIES = [
         "identification": "TEMPERATURE",
         "unit": "C",
         "data_kind": "temperature",
+        "source_type": "logger",
+        "parameter": "temperature",
+        "fraction_type": "total",
+        "detection_flag": "detected",
+        "quality_flag": "review",
+        "method": "thermistor",
     },
     {
         "series_id": 12,
@@ -63,9 +77,39 @@ SERIES = [
         "identification": "LEVEL",
         "unit": "ft",
         "data_kind": "level",
+        "source_type": "lab",
+        "parameter": "water_level",
+        "fraction_type": "dissolved",
+        "detection_flag": "nondetect",
+        "quality_flag": "good",
+        "method": "grab_sample",
     },
 ]
 SERIES_BY_LOCATION = {1: [10, 11], 2: [12], 3: []}
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + kind
+        + data
+        + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    )
+
+
+def _demo_png(rows: list[dict[str, Any]]) -> bytes:
+    """Return a small deterministic PNG for the local-only fake client."""
+
+    width, height = 64, 32
+    color = bytes((70, 130, 180)) if rows else bytes((200, 200, 200))
+    scanlines = b"".join(b"\x00" + color * width for _ in range(height))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", header)
+        + _png_chunk(b"IDAT", zlib.compress(scanlines))
+        + _png_chunk(b"IEND", b"")
+    )
 
 
 class FakeReadClient:
@@ -166,6 +210,132 @@ class FakeReadClient:
             )
         return rows
 
+    def grouped_points(
+        self,
+        token: str,
+        *,
+        start: str,
+        end: str,
+        points: int,
+        tz: str = "local",
+        group_by: str | None = None,
+        y: str = "value",
+        aggregation: str = "mean",
+    ) -> list[dict[str, Any]]:
+        """Deterministic stand-in for the grouped ``/points`` endpoint."""
+
+        self._check(token)
+        if y != "value":
+            raise ReadApiError(400, "y must be one of value")
+        if aggregation not in AGGREGATIONS:
+            allowed = ", ".join(AGGREGATIONS)
+            raise ReadApiError(400, f"aggregation must be one of {allowed}")
+        try:
+            start_dt = datetime.fromisoformat(start)
+            end_dt = datetime.fromisoformat(end)
+        except ValueError as exc:
+            raise ReadApiError(400, "start and end must be ISO timestamps") from exc
+        if end_dt <= start_dt:
+            return []
+
+        series_rows = self.series(token)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for series in series_rows:
+            label = self._group_value(series, group_by)
+            grouped.setdefault(label, []).append(series)
+
+        target = max(2, min(points // max(1, len(grouped)), POINT_LIMIT))
+        step = (end_dt - start_dt) / (target - 1)
+        rows: list[dict[str, Any]] = []
+        for label, members in grouped.items():
+            for index in range(target):
+                timestamp = start_dt + step * index
+                samples: list[float] = []
+                for member in members:
+                    series_id = member["series_id"]
+                    base = 2.0 + (series_id % 7)
+                    amplitude = 0.6 + (series_id % 5) * 0.2
+                    samples.append(
+                        base
+                        + amplitude * math.sin(index / 6.0 + series_id * 0.7)
+                        + 0.15 * math.sin(index / 1.7 + series_id * 0.7)
+                    )
+                if aggregation == "count":
+                    value = float(len(samples))
+                elif aggregation == "min":
+                    value = min(samples)
+                elif aggregation == "max":
+                    value = max(samples)
+                elif aggregation == "sum":
+                    value = sum(samples)
+                else:
+                    value = sum(samples) / len(samples)
+                rows.append(
+                    {
+                        "ts": timestamp.replace(microsecond=0).isoformat(),
+                        "ts_utc": timestamp.replace(
+                            microsecond=0, tzinfo=UTC
+                        ).isoformat(),
+                        "value": round(value, 4),
+                        "min_value": round(min(samples), 4),
+                        "max_value": round(max(samples), 4),
+                        "n": len(samples),
+                        "group": label,
+                    }
+                )
+        return rows
+
+    def chart_png(self, token: str, *, params: dict[str, Any]) -> bytes:
+        """Return a deterministic stand-in for the rendered chart endpoint."""
+
+        rows = self.grouped_points(
+            token,
+            start=params["start"],
+            end=params["end"],
+            points=params["points"],
+            tz=params.get("tz", "local"),
+            group_by=params.get("group_by"),
+            y=params.get("y", "value"),
+            aggregation=params.get("aggregation", "mean"),
+        )
+        return _demo_png(rows)
+
+    @staticmethod
+    def _group_value(series: dict[str, Any], group_by: str | None) -> str:
+        if group_by is None:
+            return ""
+        columns = {
+            "location": "location",
+            "series": "series_id",
+            "serial": "serial_number",
+            "identification": "identification",
+            "unit": "unit",
+            "data_kind": "data_kind",
+            "channel": "channel_no",
+            "source_type": "source_type",
+            "parameter": "parameter",
+            "fraction_type": "fraction_type",
+            "detection_flag": "detection_flag",
+            "quality_flag": "quality_flag",
+            "method": "method",
+        }
+        column = columns.get(group_by)
+        if column is None:
+            return ""
+        if column == "location":
+            for location_id, series_ids in SERIES_BY_LOCATION.items():
+                if series["series_id"] in series_ids:
+                    return next(
+                        (
+                            row["name"]
+                            for row in LOCATIONS
+                            if row["location_id"] == location_id
+                        ),
+                        str(location_id),
+                    )
+            return ""
+        return str(series[column])
+
 
 def default_state_dir() -> Path:
     configured = os.environ.get(DEV_STATE_DIR_ENV)
@@ -197,25 +367,25 @@ def seed_state(store: StateStore, label: str = DEV_LABEL) -> None:
             return
 
         scene = scenes.create_scene(data, "Demo")
-        level = scenes.add_figure(data, scene["id"], 0, 0, range_key="7d")
+        level = scenes.add_figure(data, scene["id"], 0, 0)
         scenes.update_figure(
             data,
             scene["id"],
             level["id"],
             title="Water level",
-            location_id=1,
-            series_id=10,
-            range="7d",
+            x_label="Time",
+            y_label="Water level (ft)",
+            mappings={"x": "ts", "y": "value", "color": "identification"},
         )
-        temperature = scenes.add_figure(data, scene["id"], 3, 0, range_key="7d")
+        temperature = scenes.add_figure(data, scene["id"], 3, 0)
         scenes.update_figure(
             data,
             scene["id"],
             temperature["id"],
             title="Temperature",
-            location_id=1,
-            series_id=11,
-            range="7d",
+            x_label="Time",
+            y_label="Temperature (C)",
+            mappings={"x": "ts", "y": "value", "color": "identification"},
         )
         scenes.set_ui(
             data,

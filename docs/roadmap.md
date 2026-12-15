@@ -1,10 +1,15 @@
 # Roadmap and Acceptance Criteria
 
 The repository is currently at **Phase 4 (VM deployment) pending verification**. Phases 0–3
-and the application services are implemented and unit-tested locally, and the dashboard
-service (Phase 8) is implemented with unit tests. The Phase 1 SQL has
+and the application services are implemented and unit-tested locally; the Panel dashboard
+(Phase 9) is in place, including its v4 figure-settings redesign and grouped read API.
+Browser verification remains. The Phase 1 SQL has
 been verified against an embedded PostgreSQL 16.2; Docker/Compose verification on the
-Linux VM, the TLS certificate, and the production backfill remain.
+Linux VM, the TLS certificate, and the production backfill remain. Phase 10 is
+**implemented locally (uncommitted)** through the observation schema, loaders, queue
+integration, `/results/points`, and verification script. VM verification, production
+re-ingest/cutover, and dashboard chart wiring remain. See
+[Phase 10](#phase-10--unified-results-schema).
 
 ## Phase 0 — Documentation and skeleton (complete)
 
@@ -218,55 +223,174 @@ The design is in [dashboard-panel-design.md](dashboard-panel-design.md).
   `panel.io.fastapi.add_applications`.
 - [x] Jinja templates, HTMX, Plotly, vendored GridStack assets, and the `node --check`
   verification step are removed. The image stays Python-only.
-- [x] State version 2: shared scenes, each a collection of gridded figures. A version 1
-  `state.json` is archived as `state.v1.json` and replaced with an empty v2 document;
-  the abandoned intermediate v2 draft (`shared`/`personal`) is archived as
-  `state.v2-legacy.json`.
+- [x] State version 2: shared scenes, each a collection of gridded figures (superseded
+  by the v3 work below).
+- [x] State version 3: figures store `title`, `x_label`, `y_label`, and `mappings`
+  (`x`, `y`, `color`) instead of `location_id`, `series_id`, and `range`. A v2
+  `state.json` is archived as `state.v2.json` and replaced with a fresh empty v3
+  document (superseded by the v4 work below).
+- [x] State version 4: `mappings` gains `aggregation`, so figures store `x`, `y`,
+  `aggregation`, and `color`. `y` is a data-column selector with only `value`;
+  `aggregation` is `mean` (default), `min`, `max`, `count`, or `sum`. A v3
+  `state.json` is archived as `state.v3.json` and replaced with a fresh empty v4
+  document; v1 and v2 archives remain as `state.v1.json` and `state.v2.json`.
 - [x] Scene domain operations: create and delete scenes; per-user selected scene and
   scenes drawer collapse state.
 - [x] Left ribbon rail with full-height vertical tabs stacked left-to-right; the scenes
   drawer is leftmost and opens to the right, pushing the settings drawer and the canvas.
   It lists all shared scenes, with create and confirmed delete.
-- [x] Gridded scene canvas (12 columns, 220 px rows) with a minimum figure size of 3 x 2.
-  Clicking an empty cell creates a minimum-size figure there.
+- [x] Gridded scene canvas (fixed 12 columns and 6 rows, 110 px square cells, 1320 x 660 px)
+  with a one-cell minimum figure size and a bottom-right lock toggle. The grid has a static
+  point scale and never changes size when figures are created; a narrow window scrolls the
+  canvas horizontally. While unlocked, figures move and resize, and painting a free
+  footprint creates a figure with that span (a plain click makes a 1 x 1 figure).
+  Lock freezes moving, resizing, painting, and selection.
+  The lock is session-local and resets to unlocked on reload. The painted cells show a
+  card-shaped “Creating figure…” placeholder until the backend answers, and a targeted
+  refresh appends the new card without rebuilding the shell.
 - [x] Figure title ribbon: click selects and highlights the figure and populates the
   settings drawer; drag moves the figure. Layout persists across reloads and restarts.
-- [x] Settings drawer with a vertical tab that opens to the right and pushes the canvas:
-  title, location (including "All locations"), analyte, range (24h/7d/30d), publish, and
-  confirmed delete. Edits stay in a session-local draft, the card gets a yellow/orange
-  unpublished border, and publishing detects a conflicting server change and offers
-  overwrite or revert. Its collapse state is per session; only its tab toggles it.
-- [x] Bokeh time-series charts for every figure in the selected scene, with loading and
-  inline error states.
+- [x] Settings drawer with a vertical tab that opens to the right and pushes the canvas,
+  a session-local draft, a yellow/orange unpublished border, and overwrite/revert on a
+  conflicting publish. Its collapse state is per session; only its tab toggles it.
+- [x] Settings drawer sections: Figure settings (Title, X-label, Y-label) and Mappings
+  (X-data `ts`/`ts_utc`, Y-data `value` only, Aggregation method `mean` default/`min`/
+  `max`/`count`/`sum`, Color `none` or a grouping field). Y-data now selects only
+  the data column `value`; the former mean/min/max/count choices are the separate
+  Aggregation method setting. Location, Analyte, and Range controls are removed;
+  Publish and Delete figure remain. The window is global via
+  `DASHBOARD_DEFAULT_WINDOW_DAYS`.
+- [x] Grouped read API `GET /points` plus `ReadClient.grouped_points(...)`. It buckets
+  across series, shares the points budget across groups, and keeps
+  `GET /series/{id}/points` for compatibility. `GET /points` accepts whitelisted/validated
+  `y=value` and `aggregation=mean|min|max|count|sum`, computes the selected aggregation
+  per bucket into the `value` field, echoes `y` and `aggregation`, and retains `ts`,
+  `ts_utc`, `group`, and the existing compatibility fields. `ReadClient.grouped_points(...)`
+  forwards `y` and `aggregation`.
+- [x] Bokeh time-series charts for every figure in the selected scene, built from grouped
+  rows with the mapped x/y fields and axis labels. A color mapping draws one line per
+  group with a legend when multiple groups exist. Loading and inline error states stay.
 - [x] Panel cookie validation against the existing signed session cookie, the minimum
   Content Security Policy for Bokeh/Panel, and self-hosted Panel resources.
-- [x] Tests for state v2, scene/figure operations, and the Panel mount.
-- [x] Tests for the Panel scene-shell, grid, and settings-drawer callbacks.
-- [x] Tests for the chart builder.
+- [x] Tests for scene/figure operations and the Panel mount; scene-shell and grid
+  (layout lock and canvas painting) callbacks remain covered.
+- [x] Tests for state v4 and the v3 (plus v1/v2) archive, settings-drawer callbacks,
+  the grouped read-client call with `y`/`aggregation`, and the chart builder with
+  mappings and color groups.
+- [x] Backend-rendered PNG charts: `GET /charts/timeseries.png` reuses `/points`
+  buckets, renders the fixed `geofig-engine` `timeseries` template in the API process,
+  and returns `image/png` (or `204` for an empty window). The dashboard displays those
+  bytes with `pn.pane.Image`; the old client-side Bokeh chart builder and its tests are
+  removed.
+- [x] Per-figure renderer target: Chart settings offer `Matplotlib (PNG)` and
+  `Bokeh (interactive)`. The Bokeh target calls `POST /charts/render.bokeh`, rehydrates
+  the returned `bokeh.embed.json_item` document, and embeds it in a Panel `Bokeh` pane
+  with native pan, zoom, and hover. Switching targets previews the figure, refreshes
+  linked legends, and publishes like any other chart setting.
+- [x] State version 5: the header brand becomes a `Dashboards` / `Datasets` page
+  selector, `ui` gains `page` and `selected_dataset_id`, and shared `datasets`
+  definitions are added. A v4 document is migrated additively (scenes preserved,
+  datasets and UI defaults added); v1/v2/v3 documents are archived and reset as before.
+- [x] Datasets page: list name, operation count, reference count (always `0`; no
+  figure binding yet), confirmed delete, and add-dataset. Selecting a dataset opens
+  an operations sub-page with rename, reorder, and delete.
+- [x] Dataset operations v1: `column_filter` (field selector plus include/exclude
+  CrossSelector seeded with every unique server value in Include), `date_range` on
+  `ts`, and `value_range` on `value`. Operations are ANDed in order and save
+  immediately.
+- [x] Dataset CSV download: matching `/readings` rows as
+  `dataset-<name>-<timestamp>.csv`. A capped 10,001-row probe enables the button at
+  ≤10,000 rows and disables it with a reason above that. Export requires a `ts`
+  date range because the read API needs a bounded window; simple filters compile to
+  API params and every operation is still applied client-side.
 
 **Exit criteria**
 
 - [x] Login with a read token works; an invalid or missing session shows the sign-in path.
 - [x] Create and delete scenes; a container restart preserves the remaining scenes.
-- [x] Clicking an empty cell creates a minimum-size figure; a full scene reports instead
-  of overlapping figures.
+- [x] Painting creates a figure with the painted span; painting stops at occupied cells and
+  a conflicting span reports instead of overlapping figures.
 - [ ] Clicking a ribbon selects the figure; dragging moves it; the layout survives reload
   and restart. (Selection and layout persistence are automated; dragging needs the
   browser checklist.)
-- [x] Figures cannot be published with an invalid series or an incompatible
-  location/series pair.
-- [x] Charts render for 24h/7d/30d within `DASHBOARD_MAX_POINTS`.
+- [x] Figures cannot be published with a blank title or an unsupported mapping.
+- [x] Charts render for the global `DASHBOARD_DEFAULT_WINDOW_DAYS` window within
+  `DASHBOARD_MAX_POINTS`, with one line per color group and a legend when needed.
 - [x] Two read tokens see the same scenes.
 - [x] The dashboard container has no `POSTGRES_*` environment variables, and no database
   schema, role, or read-API write route is added.
 - [ ] No external CDN requests; the page works under the final CSP. (Asset URLs, the
   per-route CSP header, and the `unsafe-eval`/`blob:` allowances are automated; the
   in-browser load and grid interaction need the browser checklist.)
-- [x] `state.json` backup and restore tested, including the v1 archive.
-- [x] Python tests, ruff, and mypy pass.
+- [x] `state.json` backup and restore covered, including the v3 (and earlier)
+  archive.
+- [x] Python tests, ruff, and mypy checks for the v4 changes: 41 API tests and 269
+  dashboard tests pass; lint and type checks are clean.
 
-The two unchecked items are the manual browser checks in
+The remaining unchecked items are the manual browser checks in
 [dashboard.md](dashboard.md#8-verification).
+
+<a id="phase-10--unified-results-schema-planned"></a>
+
+## Phase 10 — Unified results schema
+
+> **Status: implemented locally (uncommitted); verification and cutover pending.** The
+> legacy `transducer` model, v4 dashboard mappings, and grouped `/points` API remain in
+> force until VM verification and production cutover. See
+> [ADR-029](decisions.md#adr-029-unified-observation-results-schema-with-typed-provenance)
+> and [data model](data-model.md#11-unified-results-schema-phase-10).
+
+**Deliverables**
+
+- [x] Canonical `observation` schema with `observation.result` as the single fact table:
+  `location_id`, `observed_at timestamptz`, `parameter_id`, `unit_id`, typed value columns,
+  `source_event_id`, `source_file_id`, `observation_key`, revision fields,
+  `source_record_key`, and `extra`. The table is range-partitioned by `observed_at`, and
+  the PK is `(result_id, observed_at)`.
+- [x] PostgreSQL value typing: `value_kind` in (`numeric`, `text`, `categorical`,
+  `nondetect`) with CHECK `result_value_shape` over `value_num`, `value_text`,
+  `detection_flag_id`, and `reporting_limit`.
+- [x] Composite FK `result_unit_allowed` from `(parameter_id, unit_id)` to
+  `observation.parameter_unit`.
+- [x] Provenance supertype `observation.source_event` with `source_type_id`, `source_key`,
+  `location_id`, `source_file_id`, `event_at`, `recorded_at`, notes, and `extra`; source
+  codes `direct_observation`, `instrument_continuous`, `instrument_discrete`,
+  `automated_sampler`, and `lab_order`.
+- [x] Subtype tables `source_field`, `source_instrument`, `source_sampler`, and
+  `source_lab`, with their observer, channel/deployment, sampler, and lab fields.
+- [x] Deferrable constraint triggers for subtype presence/match, result/source
+  consistency, lab sample collection typing, lab result location/time consistency, and
+  current-row uniqueness.
+- [x] Supporting tables including `source_type`, `qualifier`, `result_qualifier`,
+  `location`, `instrument`, `lab_order`, `lab_sample`, `parameter`, `unit`, and
+  `parameter_unit`.
+- [x] Lab sample collection lineage via `lab_sample.collection_source_id`.
+- [x] `db/init/06_observations.sql`, `db/migrations/0002_observations.sql`, and
+  `db/tests/verify_observations.sh`. `db/migrations/0001_ingest.sql` is untouched.
+- [x] Ingest queue integration: `ingest.job.source_type`, `file_id` →
+  `observation.source_file`, and `file_known()` covering all source types.
+- [x] Field/discrete/sampler and lab JSON loaders, multipart `source_type` validation,
+  worker dispatch by source type, and documented JSON contracts.
+- [x] Curated `observation.v_result` view and `GET /api/results/points`, with source,
+  parameter, fraction, and detection filters. `timestamptz` supersedes the naive
+  local-time convention for new data; ADR-005 stays historical.
+
+**Exit criteria**
+
+- [x] Value typing, parameter/unit compatibility, provenance rules, curated view, role
+  boundaries, and `file_known()` are covered by `db/tests/verify_observations.sh`, wired
+  into `db/tests/run_phase1.sh`.
+- [ ] All SQL applies on both fresh and existing volumes on the VM.
+- [ ] Re-ingested logger readings cover the expected logger source records before the
+  old tables are dropped.
+- [ ] Dashboard charts read `observation.v_result` through `/results/points` instead of
+  `/points`, and browser checks pass.
+
+**Remainder of Phase 10**
+
+Re-ingest production logger files and cut over from `transducer` compatibility views,
+verify the migration on the VM, define the compatibility-view/drop sequence, and wire and
+browser-verify source-aware dashboard charts.
 
 ## Global acceptance criteria (v1)
 

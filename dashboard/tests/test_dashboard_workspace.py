@@ -1,18 +1,28 @@
+import base64
 import json
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 import panel as pn
 import pytest
 
-from transducer_dashboard import scenes
+from transducer_dashboard import chart_templates, datasets, scenes, time_windows
 from transducer_dashboard.auth import Session
+from transducer_dashboard.grid import GRID_BACKGROUND
+from transducer_dashboard.notifications import ChangeBroker
 from transducer_dashboard.read_client import ReadApiError
 from transducer_dashboard.settings import DashboardSettings
-from transducer_dashboard.state import GRID_COLUMNS, GRID_ROW_HEIGHT, StateStore
+from transducer_dashboard.state import (
+    GRID_COLUMNS,
+    GRID_ROW_HEIGHT,
+    GRID_ROWS,
+    GRID_WIDTH,
+    StateStore,
+)
 from transducer_dashboard.workspace import (
     DRAWER_CSS,
     DRAWER_TITLE_CSS,
+    HEADER_HEIGHT,
     RAIL_CSS,
     RAIL_TAB_WIDTH,
     DashboardShell,
@@ -50,12 +60,49 @@ SERIES = [
 ]
 SERIES_BY_LOCATION = {1: SERIES[:2], 2: SERIES[2:]}
 POINTS = [
-    {"ts": "2026-11-10T00:00:00", "value": 1.5},
-    {"ts": "2026-11-10T01:00:00", "value": 2.5},
+    {
+        "ts": "2026-11-10T00:00:00",
+        "ts_utc": "2026-11-10T05:00:00+00:00",
+        "value": 1.5,
+        "min_value": 1.0,
+        "max_value": 2.0,
+        "n": 3,
+        "group": "LEVEL",
+    },
+    {
+        "ts": "2026-11-10T01:00:00",
+        "ts_utc": "2026-11-10T06:00:00+00:00",
+        "value": 2.5,
+        "min_value": 2.0,
+        "max_value": 3.0,
+        "n": 4,
+        "group": "TEMPERATURE",
+    },
 ]
+
+# A valid 1x1 PNG; Panel rejects a bare signature that is not decodable.
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4"
+    "nGNwa9ryHwAFCgJ87eyfTQAAAABJRU5ErkJggg=="
+)
 
 
 class FakeReadClient:
+    def __init__(
+        self,
+        catalog: dict[str, Any] | None = None,
+        *,
+        catalog_error: bool = False,
+    ) -> None:
+        self.chart_calls: list[dict[str, Any]] = []
+        self.render_calls: list[dict[str, Any]] = []
+        self.bokeh_calls: list[dict[str, Any]] = []
+        self.legend_calls: list[dict[str, Any]] = []
+        self.legend_entries_calls: list[dict[str, Any]] = []
+        self.catalog = catalog
+        self.catalog_error = catalog_error
+        self.bokeh_item: dict[str, Any] | None = None
+
     def whoami(self, token: str) -> str:
         return "alice"
 
@@ -89,12 +136,74 @@ class FakeReadClient:
     ) -> list[dict]:
         return [dict(row) for row in POINTS]
 
+    def chart_templates(self, token: str) -> dict[str, Any]:
+        if self.catalog_error:
+            raise ReadApiError(503, "template catalog is unavailable")
+        return self.catalog or chart_templates.fallback_catalog()
+
+    def chart_png(
+        self, token: str, *, params: dict[str, Any]
+    ) -> bytes | None:
+        self.chart_calls.append(dict(params))
+        return PNG
+
+    def render_chart_png(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> bytes | None:
+        self.render_calls.append(
+            {"params": dict(params), "payload": json.loads(json.dumps(payload))}
+        )
+        return PNG
+
+    def render_chart_bokeh(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        self.bokeh_calls.append(
+            {"params": dict(params), "payload": json.loads(json.dumps(payload))}
+        )
+        return self.bokeh_item
+
+    def render_legend_png(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> bytes | None:
+        self.legend_calls.append(
+            {"params": dict(params), "payload": json.loads(json.dumps(payload))}
+        )
+        return PNG
+
+    def legend_entries(
+        self,
+        token: str,
+        *,
+        params: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        self.legend_entries_calls.append(
+            {"params": dict(params), "payload": json.loads(json.dumps(payload))}
+        )
+        return {"channels": ["color", "marker"], "groups": []}
+
 
 def make_shell(
     tmp_path,
     label: str = "alice",
     token: str = "good",
     default_window_days: int = 7,
+    max_range_days: int = 430,
+    client: FakeReadClient | None = None,
+    broker=None,
 ) -> tuple[DashboardShell, StateStore]:
     store = StateStore(tmp_path)
     store.ensure()
@@ -103,13 +212,15 @@ def make_shell(
         secret_key="x" * 32,
         state_dir=tmp_path,
         default_window_days=default_window_days,
+        max_range_days=max_range_days,
         cookie_secure=False,
     )
     shell = DashboardShell(
         store,
-        FakeReadClient(),  # type: ignore[arg-type]
+        client or FakeReadClient(),  # type: ignore[arg-type]
         Session(label=label, token=token),
         settings,
+        broker,
     )
     return shell, store
 
@@ -183,8 +294,8 @@ def test_create_scene_selects_and_persists_it(tmp_path) -> None:
     assert scene is not None
     assert shell.selected_scene_id == scene["id"]
     assert shell.scene_buttons[scene["id"]].button_type == "primary"
-    assert scene["name"] in shell.header.object
-    assert "0 figures" in shell.header.object
+    assert scene["name"] in shell.header_center.object
+    assert "0 figures" in shell.header_center.object
     assert shell.grid is not None
     assert shell.figure_cards == {}
 
@@ -193,43 +304,206 @@ def test_create_scene_selects_and_persists_it(tmp_path) -> None:
     assert stored["ui"]["alice"]["selected_scene_id"] == scene["id"]
 
 
-def test_the_header_has_brand_scene_and_user(tmp_path) -> None:
+def test_the_header_has_page_selector_scene_and_user(tmp_path) -> None:
     shell, _ = make_shell(tmp_path, label="alice")
     scene = shell.create_scene(name="Demo")
     assert scene is not None
     shell.create_figure(0, 0)
 
-    text = shell.header.object
-    assert "display:grid" in text
-    assert "grid-template-columns:1fr auto 1fr" in text
-    assert "td-header-left" in text
-    assert "Transducer dashboard" in text
-    assert "td-header-center" in text
-    assert "Demo" in text
-    assert "· 1 figure</span>" in text
-    assert "td-header-right" in text
-    assert "Signed in as alice" in text
-    assert text.index("Transducer dashboard") < text.index("Demo")
-    assert text.index("Demo") < text.index("Signed in as")
+    assert shell.page_selector is not None
+    assert list(shell.page_selector.options.values()) == ["dashboards", "datasets"]
+    assert shell.page_selector.value == "dashboards"
+
+    bar = shell.header_bar
+    assert bar is not None
+    assert bar.styles["position"] == "fixed"
+    assert bar.styles["width"] == "100vw"
+    assert bar.height == HEADER_HEIGHT
+    assert bar.styles["z-index"] == "5000"
+    assert bar.styles["display"] == "grid"
+    assert bar.styles["grid-template-columns"] == "1fr auto 1fr"
+
+    left_text = str(shell.header_left)
+    assert "Transducer dashboard" not in left_text
+    assert "Transducer dashboard" not in shell.header_center.object
+    assert "Transducer dashboard" not in shell.header_right.object
+
+    assert "Demo" in shell.header_center.object
+    assert "· 1 figure</span>" in shell.header_center.object
+    assert "Signed in as alice" in shell.header_right.object
+    assert 'action="logout"' in shell.header_right.object
 
 
 def test_the_header_shows_no_scene_before_one_is_selected(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
 
-    assert "No scene selected" in shell.header.object
-    assert "figure" not in shell.header.object
+    assert "No scene selected" in shell.header_center.object
+    assert "figure" not in shell.header_center.object
+
+
+def test_the_header_is_fixed_to_the_viewport(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+
+    # The banner is pinned to the viewport at a fixed height; the pane keeps an
+    # equal-height slot in the flow so the rail and canvas start below it.
+    assert shell.view.objects[0] is shell.header
+    assert shell.header.height == HEADER_HEIGHT
+    assert shell.header.sizing_mode == "stretch_width"
+    assert shell.header_bar is not None
+    assert shell.header_bar.styles["position"] == "fixed"
+    assert shell.view.min_width == 0
+    assert shell.view.styles["width"] == "100vw"
+    assert shell.view.styles["min-width"] == "0"
+
+
+def _pane_texts(obj: Any) -> list[str]:
+    texts: list[str] = []
+    value = getattr(obj, "object", None)
+    if isinstance(value, str):
+        texts.append(value)
+    name = getattr(obj, "name", None)
+    if isinstance(name, str):
+        texts.append(name)
+    label = getattr(obj, "label", None)
+    if isinstance(label, str):
+        texts.append(label)
+    widget_value = getattr(obj, "value", None)
+    if isinstance(widget_value, str):
+        texts.append(widget_value)
+    for child in getattr(obj, "objects", []) or []:
+        texts.extend(_pane_texts(child))
+    return texts
+
+
+def test_page_selector_switches_to_datasets_and_persists(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.create_scene(name="Demo")
+
+    assert shell.selected_page == "dashboards"
+    assert shell.page_selector is not None
+
+    shell.page_selector.value = "datasets"
+
+    assert shell.selected_page == "datasets"
+    assert "Datasets" in shell.header_center.object
+    assert 'action="logout"' in shell.header_right.object
+    datasets_page = shell.view.objects[1]
+    assert any("No datasets yet" in text for text in _pane_texts(datasets_page))
+
+    stored = store.load()
+    assert stored["ui"]["alice"]["page"] == "datasets"
+
+    restored, _ = make_shell(tmp_path, label="alice")
+    assert restored.selected_page == "datasets"
+    assert restored.page_selector is not None
+    assert restored.page_selector.value == "datasets"
+    restored_page = restored.view.objects[1]
+    assert any("No datasets yet" in text for text in _pane_texts(restored_page))
+
+
+def test_the_canvas_uses_the_grid_background(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+
+    canvas = shell.view.objects[1].objects[1]
+    assert canvas.styles["background"] == GRID_BACKGROUND
 
 
 def test_the_notice_is_a_fixed_toast(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
 
     assert shell.notice.visible is False
-    assert shell.view.objects[-1] is shell.notice
+    assert shell.notice in shell.view.objects
     styles = " ".join(str(sheet) for sheet in shell.notice.stylesheets)
+    assert "position: fixed" in styles
+    assert "right: 7.5rem" in styles
+    assert "bottom: 1rem" in styles
+    assert "animation: td-notice-dismiss 3s" in styles
+
+
+def test_the_tool_dial_starts_on_figure(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+
+    assert shell.tool == "figure"
+    assert shell.locked is False
+    assert shell.tool_button.label == "Figure"
+    assert shell.tool_button.icon == "chart-line"
+    assert shell.view.objects[-1] is shell.tool_dial
+    assert shell.tool_options.visible is False
+    styles = " ".join(str(sheet) for sheet in shell.tool_dial.stylesheets)
     assert "position: fixed" in styles
     assert "right: 1rem" in styles
     assert "bottom: 1rem" in styles
-    assert "animation: td-notice-dismiss 3s" in styles
+
+
+def test_the_tool_dial_is_disabled_until_a_scene_is_selected(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+
+    assert shell.tool_button.disabled is True
+
+    shell.create_scene()
+
+    assert shell.tool_button.disabled is False
+
+
+def test_the_tool_dial_switches_between_figure_legend_and_lock(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+
+    shell.tool_button.clicks += 1
+    assert shell.tool_options.visible is True
+
+    shell.tool_buttons["legend"].clicks += 1
+
+    assert shell.tool == "legend"
+    assert shell.locked is False
+    assert shell.tool_button.label == "Legend"
+    assert shell.tool_options.visible is False
+    assert shell.grid is not None
+    assert shell.grid.tool == "legend"
+    assert shell.grid.locked is False
+
+    shell.tool_buttons["lock"].clicks += 1
+
+    assert shell.tool == "lock"
+    assert shell.locked is True
+    assert shell.tool_button.label == "Lock"
+    assert shell.tool_button.button_type == "warning"
+    assert shell.grid is not None
+    assert shell.grid.tool == "lock"
+    assert shell.grid.locked is True
+
+    shell.tool_buttons["figure"].clicks += 1
+
+    assert shell.tool == "figure"
+    assert shell.locked is False
+    assert shell.grid is not None
+    assert shell.grid.tool == "figure"
+    assert shell.grid.locked is False
+
+
+def test_the_lock_state_is_applied_to_the_grid_and_survives_refresh(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    shell.set_locked(True)
+
+    assert shell.grid is not None
+    assert shell.grid.locked is True
+
+    shell.refresh()
+
+    assert shell.grid is not None
+    assert shell.grid.locked is True
+
+
+def test_the_lock_state_is_not_written_to_the_state_file(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    before = store.path.read_text(encoding="utf-8")
+
+    shell.set_locked(True)
+
+    assert store.path.read_text(encoding="utf-8") == before
 
 
 def test_only_the_selected_scene_is_highlighted(tmp_path) -> None:
@@ -458,8 +732,8 @@ def test_scene_names_are_escaped_in_the_header(tmp_path) -> None:
     scene = shell.create_scene(name="<script>alert(1)</script>")
 
     assert scene is not None
-    assert "<script>" not in shell.header.object
-    assert "&lt;script&gt;" in shell.header.object
+    assert "<script>" not in shell.header_center.object
+    assert "&lt;script&gt;" in shell.header_center.object
     assert shell.scene_buttons[scene["id"]].label == "<script>alert(1)</script>"
 
 
@@ -519,12 +793,31 @@ def test_a_selected_scene_shows_an_empty_grid(tmp_path) -> None:
     assert shell.grid is not None
     assert shell.grid.ncols == GRID_COLUMNS
     assert shell.grid.nrows == 6
-    assert shell.grid.sizing_mode == "stretch_both"
+    assert shell.grid.sizing_mode == "fixed"
+    assert shell.grid.width == GRID_WIDTH
+    assert shell.grid.height == 6 * GRID_ROW_HEIGHT
+    assert shell.canvas_body.width == GRID_WIDTH
     assert shell.canvas_body.height == 6 * GRID_ROW_HEIGHT
     assert shell.figure_cards == {}
 
 
-def test_clicking_an_empty_cell_creates_a_minimum_size_figure(tmp_path) -> None:
+def test_the_canvas_scrolls_horizontally_instead_of_scaling(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+
+    shell.create_scene()
+
+    # The canvas fills the space beside the rail, but its fixed-width content
+    # overflows into a horizontal scrollbar on a narrower viewport.
+    canvas = shell._view.objects[1].objects[1]
+    assert canvas.sizing_mode == "stretch_both"
+    assert canvas.min_width == 0
+    assert canvas.styles["overflow-x"] == "auto"
+    assert canvas.styles["overflow-y"] == "auto"
+    assert shell.grid.width == GRID_WIDTH
+    assert shell.canvas_body.width == GRID_WIDTH
+
+
+def test_create_figure_creates_a_default_size_figure(tmp_path) -> None:
     shell, store = make_shell(tmp_path)
     scene = shell.create_scene()
     assert scene is not None
@@ -535,7 +828,7 @@ def test_clicking_an_empty_cell_creates_a_minimum_size_figure(tmp_path) -> None:
     assert figure["layout"] == {"x": 4, "y": 3, "w": 3, "h": 2}
     assert shell.selected_figure_id == figure["id"]
     assert "figure-selected" in shell.figure_cards[figure["id"]].css_classes
-    assert "· 1 figure</span>" in shell.header.object
+    assert "· 1 figure</span>" in shell.header_center.object
 
     stored = store.load()
     assert stored["scenes"][0]["figures"][0]["layout"] == {
@@ -547,18 +840,173 @@ def test_clicking_an_empty_cell_creates_a_minimum_size_figure(tmp_path) -> None:
     assert stored["ui"]["alice"]["selected_figure_id"] == figure["id"]
 
 
-def test_the_grid_cell_click_bridge_creates_a_figure(tmp_path) -> None:
+def test_painting_a_span_creates_a_figure_with_that_layout(tmp_path) -> None:
     shell, store = make_shell(tmp_path)
     shell.create_scene()
 
+    figure = shell.create_figure_span(2, 1, 5, 4)
+
+    assert figure is not None
+    assert figure["layout"] == {"x": 2, "y": 1, "w": 5, "h": 4}
+    assert shell.selected_figure_id == figure["id"]
+    assert shell.figure_cards[figure["id"]].ribbon.label == "Untitled figure"
+
+    stored = store.load()
+    assert stored["scenes"][0]["figures"][0]["layout"] == {
+        "x": 2,
+        "y": 1,
+        "w": 5,
+        "h": 4,
+    }
+    assert stored["ui"]["alice"]["selected_figure_id"] == figure["id"]
+
+
+def test_painting_a_single_cell_creates_a_one_cell_figure(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
     assert shell.grid is not None
-    shell.grid.cell_click = json.dumps({"x": 6, "y": 2, "n": 1})
+
+    shell.grid.figure_span = json.dumps({"x": 11, "y": 5, "w": 1, "h": 1, "n": 1})
 
     stored = store.load()
     figures = stored["scenes"][0]["figures"]
     assert len(figures) == 1
-    assert figures[0]["layout"] == {"x": 6, "y": 2, "w": 3, "h": 2}
+    assert figures[0]["layout"] == {"x": 11, "y": 5, "w": 1, "h": 1}
     assert shell.selected_figure_id == figures[0]["id"]
+
+
+def test_the_grid_paint_bridge_creates_the_painted_figure(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    assert shell.grid is not None
+
+    shell.grid.figure_span = json.dumps({"x": 6, "y": 2, "w": 3, "h": 3, "n": 1})
+
+    stored = store.load()
+    figures = stored["scenes"][0]["figures"]
+    assert len(figures) == 1
+    assert figures[0]["layout"] == {"x": 6, "y": 2, "w": 3, "h": 3}
+    assert shell.selected_figure_id == figures[0]["id"]
+
+
+def test_a_new_figure_is_appended_to_the_live_grid(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    first = shell.create_figure(0, 0)
+    assert first is not None
+    grid = shell.grid
+    first_card = shell.figure_cards[first["id"]]
+    assert grid is not None
+
+    second = shell.create_figure(3, 0)
+
+    assert second is not None
+    assert shell.grid is grid
+    assert shell.figure_cards[first["id"]] is first_card
+    assert second["id"] in shell.figure_cards
+    assert shell.selected_figure_id == second["id"]
+    assert "figure-selected" in shell.figure_cards[second["id"]].css_classes
+    assert "· 2 figures</span>" in shell.header_center.object
+
+
+def test_a_new_figure_loads_only_its_own_chart(tmp_path, monkeypatch) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    loaded: list[str] = []
+    monkeypatch.setattr(shell, "_refresh_figure_chart", loaded.append)
+
+    second = shell.create_figure(3, 0)
+
+    assert second is not None
+    assert loaded == [second["id"]]
+
+
+def test_creating_a_figure_never_resizes_the_grid(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    grid = shell.grid
+    rail = shell.rail
+    tray = shell.tray_card
+    assert grid is not None
+
+    second = shell.create_figure(0, 5)
+
+    assert second is not None
+    # Row 5 cannot hold the default two-row figure, so it lands in the first
+    # free slot instead of growing the grid.
+    assert second["layout"] == {"x": 3, "y": 0, "w": 3, "h": 2}
+    assert shell.grid is grid
+    assert shell.grid.nrows == GRID_ROWS
+    assert shell.grid.cell_height == GRID_ROW_HEIGHT
+    assert shell.grid.height == GRID_ROWS * GRID_ROW_HEIGHT
+    assert shell.canvas_body.height == GRID_ROWS * GRID_ROW_HEIGHT
+    assert shell.rail is rail
+    assert shell.tray_card is tray
+    assert second["id"] in shell.figure_cards
+    assert "· 2 figures</span>" in shell.header_center.object
+
+
+def test_painting_is_ignored_while_locked(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    shell.set_locked(True)
+
+    assert shell.create_figure_span(2, 1, 5, 4) is None
+    assert store.load()["scenes"][0]["figures"] == []
+
+
+def test_locking_prevents_creating_a_default_size_figure(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    shell.set_locked(True)
+
+    assert shell.create_figure(4, 3) is None
+    assert store.load()["scenes"][0]["figures"] == []
+
+
+def test_locking_prevents_selecting_a_figure(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    first = shell.create_figure(0, 0)
+    second = shell.create_figure(3, 0)
+    assert first is not None
+    assert second is not None
+    shell.select_figure(first["id"])
+
+    shell.set_locked(True)
+    shell.select_figure(second["id"])
+
+    assert shell.selected_figure_id == first["id"]
+    assert shell.figure_cards[second["id"]].ribbon.disabled is True
+
+
+def test_unlocking_restores_figure_selection(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    first = shell.create_figure(0, 0)
+    second = shell.create_figure(3, 0)
+    assert first is not None
+    assert second is not None
+    shell.select_figure(first["id"])
+    shell.set_locked(True)
+
+    shell.set_locked(False)
+    shell.select_figure(second["id"])
+
+    assert shell.selected_figure_id == second["id"]
+    assert shell.figure_cards[second["id"]].ribbon.disabled is False
+
+
+def test_painting_over_an_occupied_span_is_rejected(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    first = shell.create_figure_span(0, 0, 3, 2)
+
+    assert first is not None
+    assert shell.create_figure_span(1, 1, 3, 2) is None
+    assert len(shell.figure_cards) == 1
 
 
 def test_a_figure_falls_back_to_the_first_free_slot(tmp_path) -> None:
@@ -765,7 +1213,70 @@ def option_values(select) -> list:
     return list(select.options.values())
 
 
-def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
+def mapping_widget(shell: DashboardShell, key: str):
+    widget = shell.settings_mapping.get(key)
+    assert widget is not None
+    return widget
+
+
+def api_catalog() -> dict[str, Any]:
+    catalog = chart_templates.fallback_catalog()
+    catalog["source"] = "api"
+    catalog["columns"]["min_value"] = {
+        "key": "min_value",
+        "label": "Minimum",
+        "types": ["number"],
+    }
+    catalog["columns"]["n"] = {"key": "n", "label": "Count", "types": ["number"]}
+    bivariate = json.loads(json.dumps(catalog["templates"]["timeseries"]))
+    bivariate["key"] = "bivariate"
+    bivariate["name"] = "bivariate"
+    bivariate["summary"] = "Scatter plot of two columns."
+    bivariate["mapping"]["fields"].append(
+        {
+            "key": "size",
+            "label": "Size",
+            "required": False,
+            "default": None,
+            "binding": "column_or_value",
+            "cardinality": "one",
+            "accepted_types": ["number"],
+            "candidates": ["n"],
+            "description": "Marker size.",
+        }
+    )
+    bivariate["settings"] = {
+        "fields": [
+            {
+                "key": "line_width",
+                "label": "Line width",
+                "default": 2.0,
+                "binding": "value",
+                "options": [],
+                "required": False,
+                "description": "Width of the drawn line.",
+            },
+            {
+                "key": "markers",
+                "label": "Markers",
+                "default": False,
+                "binding": "value",
+                "options": [],
+                "required": False,
+                "description": "Draw markers.",
+            },
+        ]
+    }
+    catalog["templates"]["bivariate"] = bivariate
+    return catalog
+
+
+def test_the_settings_card_shows_the_selected_figure(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        time_windows,
+        "default_figure_dates",
+        lambda **_: ("2026-11-02", "2026-12-02"),
+    )
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
@@ -773,23 +1284,608 @@ def test_the_settings_card_shows_the_selected_figure(tmp_path) -> None:
 
     assert shell.settings_title is not None
     assert shell.settings_title.value == figure["title"]
-    assert shell.settings_location is not None
-    assert shell.settings_location.options["All locations"] == ""
-    assert shell.settings_location.options.get("MCMW-04") == "1"
-    assert shell.settings_location.value == ""
-    assert shell.settings_analyte is not None
-    assert shell.settings_analyte.value == ""
-    assert option_values(shell.settings_analyte) == ["", "10", "11", "12"]
-    assert "LEVEL · 1096043 · ch1 · [ft]" in shell.settings_analyte.options
-    assert shell.settings_range is not None
-    assert shell.settings_range.value == "7d"
+    assert shell.settings_x_label is not None
+    assert shell.settings_x_label.value == "Time"
+    assert shell.settings_y_label is not None
+    assert shell.settings_y_label.value == "Value"
+    assert shell.settings_start_date is not None
+    assert shell.settings_start_date.value == date(2026, 11, 2)
+    assert shell.settings_end_date is not None
+    assert shell.settings_end_date.value == date(2026, 12, 2)
+    assert shell.settings_template is not None
+    assert shell.settings_template.value == "timeseries"
+    assert option_values(shell.settings_template) == ["timeseries"]
+    assert shell.settings_chart_title is not None
+    assert shell.settings_chart_title.value == ""
+    assert shell.settings_chart_grid is not None
+    assert shell.settings_chart_grid.value is True
+    assert shell.settings_chart_aspect is not None
+    assert shell.settings_chart_aspect.value == "auto"
+    assert shell.settings_chart_xscale is not None
+    assert shell.settings_chart_xscale.value == "linear"
+    assert shell.settings_chart_yscale is not None
+    assert shell.settings_chart_yscale.value == "linear"
+    assert shell.settings_template_settings == {}
+    assert mapping_widget(shell, "x").value == "ts"
+    assert option_values(mapping_widget(shell, "x")) == ["ts", "ts_utc"]
+    assert mapping_widget(shell, "y").value == "value"
+    assert option_values(mapping_widget(shell, "y")) == ["value"]
+    assert shell.settings_aggregation is not None
+    assert shell.settings_aggregation.value == "mean"
+    assert option_values(shell.settings_aggregation) == [
+        "mean",
+        "min",
+        "max",
+        "count",
+        "sum",
+    ]
+    assert mapping_widget(shell, "color").value == "identification"
+    assert option_values(mapping_widget(shell, "color")) == [
+        "",
+        "location",
+        "series",
+        "serial",
+        "identification",
+        "unit",
+        "data_kind",
+        "channel",
+    ]
     assert shell.settings_publish is not None
     assert shell.settings_publish.label == "Published"
     assert shell.settings_publish.disabled is True
     assert shell.has_unpublished_changes(figure["id"]) is False
     assert shell.settings_delete is not None
     assert shell.settings_message is not None
-    assert "Choose a location and analyte" in shell.settings_message.object
+    headings = [
+        getattr(obj, "object", "") for obj in shell.settings_body.objects
+    ]
+    joined = "\n".join(headings)
+    assert "Figure settings" in headings[0]
+    assert joined.index("Figure settings") < joined.index("Chart settings")
+    assert joined.index("Chart settings") < joined.index("Template settings")
+    assert joined.index("Template settings") < joined.index("Mappings")
+    assert any(
+        "declares no additional settings" in heading for heading in headings
+    )
+
+
+def test_template_fields_come_from_the_api_catalog(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+
+    assert shell.settings_template is not None
+    assert option_values(shell.settings_template) == ["timeseries", "bivariate"]
+    assert list(shell.settings_mapping) == ["x", "y", "color"]
+
+    shell.settings_template.value = "bivariate"
+
+    assert list(shell.settings_mapping) == ["x", "y", "color", "size"]
+    assert list(option_values(mapping_widget(shell, "size"))) == [
+        "",
+        "n",
+        "value",
+        "min_value",
+    ]
+
+
+def test_settings_warns_when_the_catalog_is_unavailable(tmp_path) -> None:
+    client = FakeReadClient(catalog_error=True)
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+
+    text = "\n".join(
+        getattr(obj, "object", "") for obj in shell.settings_body.objects
+    )
+    assert "Chart template catalog unavailable" in text
+    assert "read API error 503: template catalog is unavailable" in text
+
+
+def test_a_new_figure_starts_with_the_past_month(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        time_windows,
+        "default_figure_dates",
+        lambda **_: ("2026-11-02", "2026-12-02"),
+    )
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    stored = scenes.find_figure(
+        scenes.find_scene(store.load(), shell.selected_scene_id), figure["id"]
+    )
+    assert stored is not None
+    assert stored["start_date"] == "2026-11-02"
+    assert stored["end_date"] == "2026-12-02"
+
+
+def test_generic_chart_request_uses_template_mapping(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+
+    assert client.chart_calls == []
+    assert len(client.render_calls) == 1
+    request = client.render_calls[-1]
+    assert request["params"]["aggregation"] == "mean"
+    assert request["params"]["tz"] == "local"
+    assert request["payload"] == {
+        "template": "timeseries",
+        "mapping": {"x": "ts", "y": "value", "color": "identification"},
+        "settings": {
+            "title": "Untitled figure",
+            "x_label": "Time",
+            "y_label": "Value",
+            "grid": True,
+            "aspect": "auto",
+            "xscale": "linear",
+            "yscale": "linear",
+        },
+        "template_settings": {},
+        "renderer": "matplotlib",
+    }
+
+
+def test_chart_settings_preview_and_publish(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, store = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_chart_title.value = "  Head  "
+    shell.settings_chart_grid.value = False
+    shell.settings_chart_aspect.value = "16:9"
+    shell.settings_chart_xscale.value = "log"
+    shell.settings_chart_yscale.value = "log"
+
+    expected = {
+        "title": "Head",
+        "grid": False,
+        "aspect": "16:9",
+        "xscale": "log",
+        "yscale": "log",
+        "renderer": "matplotlib",
+    }
+    assert shell._drafts[figure["id"]]["chart_settings"] == expected
+    payload = client.render_calls[-1]["payload"]
+    assert payload["settings"] == {
+        "title": "Head",
+        "x_label": "Time",
+        "y_label": "Value",
+        "grid": False,
+        "aspect": "16:9",
+        "xscale": "log",
+        "yscale": "log",
+    }
+
+    shell.settings_publish.clicks += 1
+
+    stored = store.load()["scenes"][0]["figures"][0]
+    assert stored["chart_settings"] == expected
+    assert shell.has_unpublished_changes(figure["id"]) is False
+
+
+def bokeh_document_item() -> dict[str, Any]:
+    from bokeh.embed import json_item
+    from bokeh.plotting import figure as bokeh_figure
+
+    return json_item(bokeh_figure(title="Renderer test"))
+
+
+def bokeh_document_item_with_legend(
+    *,
+    columns: tuple[str, ...] = ("series_id",),
+    labels: tuple[str, ...] = ("alpha", "beta"),
+) -> dict[str, Any]:
+    from bokeh.embed import json_item
+    from bokeh.models import Legend, LegendItem
+    from bokeh.plotting import figure as bokeh_figure
+
+    plot = bokeh_figure(title="Renderer test")
+    renderers = [
+        plot.scatter([0, 1], [0, 1], fill_color="#1f77b4", size=10)
+        for _label in labels
+    ]
+    for column in columns:
+        plot.add_layout(
+            Legend(
+                items=[
+                    LegendItem(label=label, renderers=[renderer])
+                    for label, renderer in zip(labels, renderers, strict=True)
+                ],
+                title=column,
+                click_policy="mute",
+            ),
+            "right",
+        )
+    return json_item(plot)
+
+
+def test_the_settings_card_offers_a_renderer_selector(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    assert shell.create_figure(0, 0) is not None
+
+    widget = shell.settings_chart_renderer
+
+    assert isinstance(widget, pn.widgets.Select)
+    assert widget.value == "matplotlib"
+    assert set(widget.options.values()) == {"matplotlib", "bokeh"}
+
+
+def test_changing_the_renderer_requests_a_bokeh_document(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import transducer_dashboard.workspace as workspace_module
+
+    client = FakeReadClient(api_catalog())
+    item = bokeh_document_item()
+    client.bokeh_item = item
+    panes: list[Any] = []
+
+    def fake_view(payload, *, mapping=None):
+        panes.append(payload)
+        return SimpleNamespace(pane=pn.pane.Markdown("bokeh"))
+
+    monkeypatch.setattr(workspace_module, "bokeh_chart_view", fake_view)
+    shell, store = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_chart_renderer.value = "bokeh"
+
+    assert shell._drafts[figure["id"]]["chart_settings"]["renderer"] == "bokeh"
+    assert client.bokeh_calls
+    assert client.bokeh_calls[-1]["payload"]["renderer"] == "bokeh"
+    assert panes == [item]
+    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Markdown)
+
+    shell.settings_publish.clicks += 1
+
+    stored = store.load()["scenes"][0]["figures"][0]
+    assert stored["chart_settings"]["renderer"] == "bokeh"
+
+
+def test_changing_the_renderer_refreshes_linked_legends(tmp_path) -> None:
+    from bokeh.models import GlyphRenderer
+
+    client = FakeReadClient(api_catalog())
+    client.bokeh_item = bokeh_document_item_with_legend()
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+    before = len(client.legend_calls)
+
+    shell.settings_chart_renderer.value = "bokeh"
+
+    # The linked legend shares the chart's Bokeh document, so no PNG legend is
+    # requested for a Bokeh figure.
+    assert len(client.legend_calls) == before
+    chart = shell.figure_cards[figure["id"]].chart
+    legend_chart = shell.legend_cards[legend["id"]].chart
+    assert isinstance(chart, pn.pane.Bokeh)
+    assert isinstance(legend_chart, pn.pane.Bokeh)
+    assert list(chart.object.legend) == []
+
+    host = legend_chart.object
+    chart_renderers = list(chart.object.select({"type": GlyphRenderer}))
+    assert [entry.title for entry in host.legend] == ["series_id"]
+    assert host.legend[0].click_policy == "mute"
+    for entry in host.legend[0].items:
+        assert entry.renderers[-1] in chart_renderers
+        assert entry.renderers[0] not in chart_renderers
+
+
+def test_bokeh_legend_entries_stay_clickable_in_the_session_document() -> None:
+    from bokeh.document import Document
+    from bokeh.models import GlyphRenderer
+
+    from transducer_dashboard.workspace import (
+        bokeh_chart_view,
+        linked_legend_figure,
+    )
+
+    view = bokeh_chart_view(
+        bokeh_document_item_with_legend(),
+        mapping={"color": "series_id"},
+    )
+    host = linked_legend_figure(view, hidden_channels=["color"])
+    assert host is None
+
+    host = linked_legend_figure(view)
+    assert host is not None
+    document = Document()
+    root = pn.Column(view.pane, pn.pane.Bokeh(host)).get_root(doc=document)
+    document.add_root(root)
+    chart_renderers = [
+        model
+        for model in view.root.references()
+        if isinstance(model, GlyphRenderer)
+    ]
+    assert chart_renderers
+    assert all(renderer.document is document for renderer in chart_renderers)
+    entry = host.legend[0].items[0]
+    assert entry.renderers[-1].document is document
+
+
+def test_a_bokeh_figure_without_legend_entries_shows_an_empty_legend(
+    tmp_path,
+) -> None:
+    client = FakeReadClient(api_catalog())
+    client.bokeh_item = bokeh_document_item()
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+
+    shell.settings_chart_renderer.value = "bokeh"
+
+    card = shell.legend_cards[legend["id"]]
+    assert isinstance(card.chart, pn.pane.HTML)
+    assert "No legend entries" in card.chart.object
+
+
+def test_a_bokeh_legend_waits_for_the_chart_document(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    client.bokeh_item = bokeh_document_item_with_legend()
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+    shell.settings_chart_renderer.value = "bokeh"
+    before = len(client.legend_calls)
+    shell._bokeh_views.clear()
+
+    chart = shell._render_legend(legend)
+
+    assert isinstance(chart, pn.pane.HTML)
+    assert "Loading legend" in chart.object
+    assert len(client.legend_calls) == before
+
+
+def test_a_bokeh_legend_without_chart_data_shows_an_empty_legend(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+    before = len(client.legend_calls)
+
+    shell.settings_chart_renderer.value = "bokeh"
+
+    card = shell.legend_cards[legend["id"]]
+    assert isinstance(card.chart, pn.pane.HTML)
+    assert "No legend entries" in card.chart.object
+    assert len(client.legend_calls) == before
+
+
+def test_a_bokeh_chart_without_an_api_document_falls_back_to_png(tmp_path, monkeypatch) -> None:
+    client = FakeReadClient(api_catalog())
+    monkeypatch.delattr(type(client), "render_chart_bokeh", raising=False)
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_chart_renderer.value = "bokeh"
+
+    assert client.render_calls[-1]["payload"]["renderer"] == "bokeh"
+    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Image)
+
+
+def test_bokeh_chart_pane_embeds_the_document() -> None:
+    from transducer_dashboard.workspace import bokeh_chart_pane
+
+    pane = bokeh_chart_pane(bokeh_document_item())
+
+    assert isinstance(pane, pn.pane.Bokeh)
+    assert pane.sizing_mode == "stretch_both"
+    assert pane.object is not None
+
+
+def test_bokeh_chart_pane_rejects_a_malformed_document() -> None:
+    from transducer_dashboard.workspace import bokeh_chart_pane
+
+    with pytest.raises(ValueError, match="not a Bokeh document"):
+        bokeh_chart_pane({"doc": {}})
+    with pytest.raises(ValueError, match="not a Bokeh document"):
+        bokeh_chart_pane(None)
+
+
+def test_bokeh_chart_view_detaches_the_native_legends() -> None:
+    from transducer_dashboard.workspace import bokeh_chart_view
+
+    view = bokeh_chart_view(bokeh_document_item_with_legend())
+
+    assert isinstance(view.pane, pn.pane.Bokeh)
+    assert view.legends
+    assert all(not plot.legend for plot in view.plots)
+    assert all(legend.title == "series_id" for legend in view.legends)
+
+
+def test_linked_legend_figure_pairs_swatch_dummies_with_chart_renderers() -> None:
+    from bokeh.models import GlyphRenderer
+
+    from transducer_dashboard.workspace import (
+        bokeh_chart_view,
+        linked_legend_figure,
+    )
+
+    view = bokeh_chart_view(bokeh_document_item_with_legend())
+    host = linked_legend_figure(view)
+    assert host is not None
+    chart_renderers = list(view.root.select({"type": GlyphRenderer}))
+    assert chart_renderers
+    entry = host.legend[0].items[0]
+    assert len(entry.renderers) == 2
+    assert entry.renderers[0] not in chart_renderers
+    assert entry.renderers[1] in chart_renderers
+    assert host.legend[0].click_policy == "mute"
+
+
+def test_linked_legend_figure_filters_hidden_channels_by_mapping() -> None:
+    from transducer_dashboard.workspace import (
+        bokeh_chart_view,
+        linked_legend_figure,
+    )
+
+    view = bokeh_chart_view(
+        bokeh_document_item_with_legend(columns=("series_id", "location")),
+        mapping={"color": "series_id", "marker": "location"},
+    )
+
+    host = linked_legend_figure(view, hidden_channels=["color"])
+    assert host is not None
+    assert [legend.title for legend in host.legend] == ["location"]
+    assert linked_legend_figure(view, hidden_channels=["color", "marker"]) is None
+
+
+def test_reverting_chart_settings_to_the_default_clears_the_draft(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_chart_grid.value = False
+    assert shell.has_unpublished_changes(figure["id"]) is True
+
+    shell.settings_chart_grid.value = True
+
+    assert shell.has_unpublished_changes(figure["id"]) is False
+    assert shell.settings_publish.label == "Published"
+
+
+def test_chart_title_falls_back_to_the_card_title(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+
+    assert client.render_calls[-1]["payload"]["settings"]["title"] == (
+        "Untitled figure"
+    )
+
+
+def test_template_settings_follow_the_selected_template(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, store = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_template.value = "bivariate"
+
+    assert list(shell.settings_template_settings) == ["line_width", "markers"]
+    width = shell.settings_template_settings["line_width"]
+    markers = shell.settings_template_settings["markers"]
+    assert width.value == 2.0
+    assert markers.value is False
+
+    width.value = 3.5
+
+    assert shell._drafts[figure["id"]]["template_settings"] == {
+        "bivariate": {"line_width": 3.5}
+    }
+    assert client.render_calls[-1]["payload"]["template_settings"] == {
+        "line_width": 3.5
+    }
+
+    shell.settings_publish.clicks += 1
+
+    stored = store.load()["scenes"][0]["figures"][0]
+    assert stored["template_settings"] == {"bivariate": {"line_width": 3.5}}
+
+    shell.settings_template.value = "timeseries"
+    assert shell.settings_template_settings == {}
+    assert client.render_calls[-1]["payload"]["template_settings"] == {}
+    shell.settings_template.value = "bivariate"
+    assert shell.settings_template_settings["line_width"].value == 3.5
+    assert client.render_calls[-1]["payload"]["template_settings"] == {
+        "line_width": 3.5
+    }
+
+    markers = shell.settings_template_settings["markers"]
+    markers.value = True
+    assert shell._drafts[figure["id"]]["template_settings"] == {
+        "bivariate": {"line_width": 3.5, "markers": True}
+    }
+    markers.value = False
+    assert figure["id"] not in shell._drafts
+    assert shell.has_unpublished_changes(figure["id"]) is False
+
+
+def test_a_chart_settings_conflict_opens_the_modal(tmp_path) -> None:
+    shell_a, _ = make_shell(tmp_path, label="alice")
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+
+    shell_a.settings_chart_grid.value = False
+
+    shell_b, _ = make_shell(tmp_path, label="bob")
+    shell_b.select_figure(figure["id"])
+    shell_b.settings_chart_title.value = "From Bob"
+    shell_b.settings_publish.clicks += 1
+
+    shell_a.settings_publish.clicks += 1
+
+    assert shell_a.conflict_modal.open is True
+    assert "Chart settings" in shell_a.conflict_message.object
+
+
+def test_changing_template_preserves_compatible_mapping_values(tmp_path) -> None:
+    client = FakeReadClient(api_catalog())
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_template.value = "bivariate"
+
+    # The mapping still fits the new template, so only the template is a draft.
+    assert shell._drafts[figure["id"]] == {"template": "bivariate"}
+    assert client.render_calls[-1]["payload"]["template"] == "bivariate"
+
+
+def test_publishing_the_template_persists_it(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_template.value = "bivariate"
+    shell.settings_publish.clicks += 1
+
+    stored = store.load()["scenes"][0]["figures"][0]
+    assert stored["template"] == "bivariate"
+    assert stored["mappings"] == {
+        "x": "ts",
+        "y": "value",
+        "color": "identification",
+    }
+    assert shell.has_unpublished_changes(figure["id"]) is False
 
 
 def test_editing_a_figure_keeps_the_change_local_until_published(tmp_path) -> None:
@@ -817,16 +1913,19 @@ def test_publishing_updates_the_figure_and_the_ribbon(tmp_path) -> None:
     assert figure is not None
 
     shell.settings_title.value = "Well level"
-    shell.settings_location.value = "1"
-    shell.settings_analyte.value = "10"
-    shell.settings_range.value = "24h"
+    shell.settings_x_label.value = "Local time"
+    shell.settings_y_label.value = "Head (ft)"
+    mapping_widget(shell, "x").value = "ts_utc"
+    shell.settings_aggregation.value = "max"
+    mapping_widget(shell, "color").value = ""
     shell.settings_publish.clicks += 1
 
     stored = store.load()["scenes"][0]["figures"][0]
     assert stored["title"] == "Well level"
-    assert stored["location_id"] == 1
-    assert stored["series_id"] == 10
-    assert stored["range"] == "24h"
+    assert stored["x_label"] == "Local time"
+    assert stored["y_label"] == "Head (ft)"
+    assert stored["aggregation"] == "max"
+    assert stored["mappings"] == {"x": "ts_utc", "y": "value"}
     assert shell.figure_cards[figure["id"]].ribbon.label == "Well level"
     assert shell.has_unpublished_changes(figure["id"]) is False
     assert shell.settings_publish.label == "Published"
@@ -877,8 +1976,7 @@ def test_publishing_writes_only_the_changed_fields(tmp_path, monkeypatch) -> Non
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
     shell.create_figure(0, 0)
-    shell.settings_location.value = "1"
-    shell.settings_analyte.value = "10"
+    shell.settings_title.value = "Initial"
     shell.settings_publish.clicks += 1
 
     calls: list[dict] = []
@@ -895,15 +1993,12 @@ def test_publishing_writes_only_the_changed_fields(tmp_path, monkeypatch) -> Non
     assert calls == [{"title": "Renamed"}]
 
 
-def test_publishing_a_new_location_writes_the_analyte_pair(
+def test_publishing_a_mapping_change_writes_the_whole_mapping(
     tmp_path, monkeypatch
 ) -> None:
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
     shell.create_figure(0, 0)
-    shell.settings_location.value = "1"
-    shell.settings_analyte.value = "10"
-    shell.settings_publish.clicks += 1
 
     calls: list[dict] = []
     original = scenes.update_figure
@@ -913,29 +2008,43 @@ def test_publishing_a_new_location_writes_the_analyte_pair(
         return original(data, scene_id, figure_id, **kwargs)
 
     monkeypatch.setattr(scenes, "update_figure", spy)
-    shell.settings_location.value = "2"
-    shell.settings_analyte.value = "12"
+    mapping_widget(shell, "color").value = "unit"
     shell.settings_publish.clicks += 1
 
-    assert calls == [{"location_id": 2, "series_id": 12}]
+    assert calls == [{"mappings": {"x": "ts", "y": "value", "color": "unit"}}]
 
 
-def test_publishing_requires_an_analyte(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "color",
+    ["location", "series", "serial", "unit", "data_kind", "channel"],
+)
+def test_color_options_can_be_published_and_charted(tmp_path, color: str) -> None:
     shell, store = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    shell.settings_title.value = "Named but empty"
+    mapping_widget(shell, "color").value = color
     shell.settings_publish.clicks += 1
 
-    assert shell.settings_message.visible is True
-    assert "Choose an analyte" in shell.settings_message.object
     stored = store.load()["scenes"][0]["figures"][0]
-    assert stored["title"] == figure["title"]
-    assert stored["series_id"] is None
+    assert stored["mappings"]["color"] == color
+    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Image)
+
+
+def test_publishing_rejects_a_blank_label(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.settings_x_label.value = "   "
+    shell.settings_publish.clicks += 1
+
+    assert "X-label must not be blank" in shell.settings_message.object
+    stored = store.load()["scenes"][0]["figures"][0]
+    assert stored["x_label"] == figure["x_label"]
     assert shell.has_unpublished_changes(figure["id"]) is True
-    assert shell.settings_publish.label == "Publish"
 
 
 def test_publishing_rejects_a_blank_title(tmp_path) -> None:
@@ -945,7 +2054,6 @@ def test_publishing_rejects_a_blank_title(tmp_path) -> None:
     assert figure is not None
 
     shell.settings_title.value = "   "
-    shell.settings_analyte.value = "10"
     shell.settings_publish.clicks += 1
 
     assert "Title must not be blank" in shell.settings_message.object
@@ -954,40 +2062,19 @@ def test_publishing_rejects_a_blank_title(tmp_path) -> None:
     assert shell.has_unpublished_changes(figure["id"]) is True
 
 
-def test_publishing_rejects_an_analyte_without_readings_at_the_location(
-    tmp_path, monkeypatch
-) -> None:
+def test_changing_aggregation_refreshes_the_chart(tmp_path) -> None:
     shell, store = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    shell.settings_location.value = "1"
-    shell.settings_analyte.value = "10"
-    monkeypatch.setattr(
-        shell.client, "series_at_location", lambda *args, **kwargs: []
-    )
-    shell.settings_publish.clicks += 1
+    shell.settings_aggregation.value = "sum"
 
-    assert "no readings at this location" in shell.settings_message.object
+    chart = shell.figure_cards[figure["id"]].chart
+    assert isinstance(chart, pn.pane.Image)
+    assert shell._drafts[figure["id"]]["aggregation"] == "sum"
     stored = store.load()["scenes"][0]["figures"][0]
-    assert stored["series_id"] is None
-    assert shell.has_unpublished_changes(figure["id"]) is True
-
-
-def test_changing_the_location_refreshes_the_analyte_options(tmp_path) -> None:
-    shell, _ = make_shell(tmp_path)
-    shell.create_scene()
-    shell.create_figure(0, 0)
-
-    shell.settings_location.value = "1"
-    assert option_values(shell.settings_analyte) == ["", "10", "11"]
-    shell.settings_analyte.value = "10"
-
-    shell.settings_location.value = "2"
-
-    assert option_values(shell.settings_analyte) == ["", "12"]
-    assert shell.settings_analyte.value == ""
+    assert stored["aggregation"] == "mean"
 
 
 def test_deleting_a_figure_requires_confirmation(tmp_path) -> None:
@@ -1018,62 +2105,49 @@ def test_deleting_a_figure_requires_confirmation(tmp_path) -> None:
     assert "Select a figure" in shell.settings_body.objects[0].object
 
 
-def test_a_failed_location_load_is_reported_in_the_settings_card(
-    tmp_path, monkeypatch
-) -> None:
-    shell, _ = make_shell(tmp_path)
-    shell.create_scene()
-
-    def fail(token: str):
-        raise ReadApiError(502, "read API is unreachable")
-
-    monkeypatch.setattr(shell.client, "locations", fail)
-    shell.create_figure(0, 0)
-
-    assert shell.settings_location is not None
-    assert shell.settings_location.options == {"All locations": ""}
-    assert shell.settings_message.visible is True
-    assert "Could not load locations" in shell.settings_message.object
-
-
-def test_a_draft_selection_renders_a_bokeh_chart(tmp_path) -> None:
+def test_a_draft_selection_renders_an_image_chart(tmp_path) -> None:
     shell, store = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    shell.settings_analyte.value = "10"
+    mapping_widget(shell, "color").value = "series"
 
-    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Bokeh)
-    assert store.load()["scenes"][0]["figures"][0]["series_id"] is None
+    assert isinstance(shell.figure_cards[figure["id"]].chart, pn.pane.Image)
+    assert store.load()["scenes"][0]["figures"][0]["mappings"]["color"] == (
+        "identification"
+    )
 
 
 @pytest.mark.parametrize(
-    ("range_key", "hours"), [("24h", 24), ("7d", 24 * 7), ("30d", 24 * 30)]
+    ("days", "hours"), [(1, 24), (7, 24 * 7), (30, 24 * 30)]
 )
 def test_a_chart_requests_the_configured_window_and_point_cap(
-    tmp_path, monkeypatch, range_key: str, hours: int
+    tmp_path, days: int, hours: int
 ) -> None:
-    shell, _ = make_shell(tmp_path)
+    shell, _ = make_shell(tmp_path, default_window_days=days)
     shell.create_scene()
     shell.create_figure(0, 0)
-    calls: list[dict] = []
+    # New figures default to the past month; clear the dates to exercise the
+    # fallback window used by figures created before the default existed.
+    assert shell.settings_start_date is not None
+    assert shell.settings_end_date is not None
+    shell.settings_start_date.value = None
+    shell.settings_end_date.value = None
 
-    def points(token: str, series_id: int, **kwargs) -> list[dict]:
-        calls.append({"series_id": series_id, **kwargs})
-        return [dict(row) for row in POINTS]
+    shell.load_charts(shell.selected_scene_id)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(shell.client, "points", points)
-    shell.settings_analyte.value = "10"
-    shell.settings_location.value = "1"
-    shell.settings_range.value = range_key
-
+    calls = shell.client.chart_calls
     assert calls
     last = calls[-1]
-    assert last["series_id"] == 10
     assert last["points"] == 2000
     assert last["tz"] == "local"
-    assert last["location_id"] == 1
+    assert last["x"] == "ts"
+    assert last["group_by"] == "identification"
+    assert last["y"] == "value"
+    assert last["aggregation"] == "mean"
+    assert last["x_label"] == "Time"
+    assert last["y_label"] == "Value"
     span = datetime.fromisoformat(last["end"]) - datetime.fromisoformat(
         last["start"]
     )
@@ -1086,12 +2160,69 @@ def test_a_figure_without_data_shows_an_inline_message(tmp_path, monkeypatch) ->
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
-    monkeypatch.setattr(shell.client, "points", lambda *args, **kwargs: [])
-    shell.settings_analyte.value = "10"
+    monkeypatch.setattr(shell.client, "chart_png", lambda *args, **kwargs: None)
+    shell.settings_aggregation.value = "count"
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.HTML)
-    assert "No data available for this range" in chart.object
+    assert "No data in range" in chart.object
+    assert "<svg" in chart.object
+    assert "Untitled figure" in chart.object
+
+
+def test_figure_date_range_is_sent_to_the_chart_api(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    assert shell.settings_start_date is not None
+    assert shell.settings_end_date is not None
+
+    shell.settings_start_date.value = date(2026, 8, 1)
+    shell.settings_end_date.value = date(2026, 8, 13)
+
+    params = shell.client.chart_calls[-1]
+    assert params["start"] == "2026-08-01T00:00:00"
+    assert params["end"] == "2026-08-13T23:59:59.999999"
+
+
+def test_publishing_figure_dates_persists_them(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    assert shell.settings_start_date is not None
+    assert shell.settings_end_date is not None
+
+    shell.settings_start_date.value = date(2026, 8, 1)
+    shell.settings_end_date.value = date(2026, 8, 13)
+    shell.settings_publish.clicks += 1  # type: ignore[union-attr]
+
+    stored = scenes.find_figure(
+        scenes.find_scene(store.load(), shell.selected_scene_id), figure["id"]
+    )
+    assert stored is not None
+    assert stored["start_date"] == "2026-08-01"
+    assert stored["end_date"] == "2026-08-13"
+    assert shell.has_unpublished_changes(figure["id"]) is False
+
+
+def test_an_overlong_figure_range_does_not_call_the_api(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, max_range_days=30)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    assert shell.settings_start_date is not None
+    assert shell.settings_end_date is not None
+    calls_before = len(shell.client.chart_calls)
+
+    shell.settings_start_date.value = date(2026, 8, 1)
+    shell.settings_end_date.value = date(2026, 9, 15)
+
+    chart = shell.figure_cards[figure["id"]].chart
+    assert isinstance(chart, pn.pane.HTML)
+    assert "30-day limit" in chart.object
+    assert len(shell.client.chart_calls) == calls_before
 
 
 def test_a_failed_chart_load_does_not_break_the_scene(tmp_path, monkeypatch) -> None:
@@ -1103,8 +2234,8 @@ def test_a_failed_chart_load_does_not_break_the_scene(tmp_path, monkeypatch) -> 
     def fail(*args, **kwargs):
         raise ReadApiError(502, "read API is unreachable")
 
-    monkeypatch.setattr(shell.client, "points", fail)
-    shell.settings_analyte.value = "10"
+    monkeypatch.setattr(shell.client, "chart_png", fail)
+    shell.settings_aggregation.value = "count"
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.HTML)
@@ -1122,56 +2253,47 @@ def test_opening_a_scene_loads_a_chart_for_every_figure(tmp_path) -> None:
     assert second is not None
 
     shell.select_figure(first["id"])
-    shell.settings_analyte.value = "10"
+    shell.settings_title.value = "First"
     shell.settings_publish.clicks += 1
     shell.select_figure(second["id"])
-    shell.settings_analyte.value = "11"
+    shell.settings_title.value = "Second"
     shell.settings_publish.clicks += 1
 
     shell.refresh()
 
-    assert isinstance(shell.figure_cards[first["id"]].chart, pn.pane.Bokeh)
-    assert isinstance(shell.figure_cards[second["id"]].chart, pn.pane.Bokeh)
+    assert isinstance(shell.figure_cards[first["id"]].chart, pn.pane.Image)
+    assert isinstance(shell.figure_cards[second["id"]].chart, pn.pane.Image)
 
 
-def test_an_unconfigured_figure_shows_the_choose_prompt(tmp_path) -> None:
+def test_a_new_figure_renders_a_chart_with_the_default_mappings(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
 
     chart = shell.figure_cards[figure["id"]].chart
-    assert isinstance(chart, pn.pane.HTML)
-    assert "Choose a location and analyte" in chart.object
-
-
-@pytest.mark.parametrize(
-    ("days", "expected"), [(1, "24h"), (7, "7d"), (30, "30d")]
-)
-def test_new_figures_use_the_configured_default_range(
-    tmp_path, days: int, expected: str
-) -> None:
-    shell, _ = make_shell(tmp_path, default_window_days=days)
-    shell.create_scene()
-
-    figure = shell.create_figure(0, 0)
-
-    assert figure is not None
-    assert figure["range"] == expected
+    assert isinstance(chart, pn.pane.Image)
+    assert figure["template"] == "timeseries"
+    assert figure["aggregation"] == "mean"
+    assert figure["mappings"] == {
+        "x": "ts",
+        "y": "value",
+        "color": "identification",
+    }
 
 
 def configure_and_publish(
     shell: DashboardShell,
     *,
     title: str = "Figure",
-    location: str = "1",
-    analyte: str = "10",
-    range_key: str = "7d",
+    x_label: str = "Time",
+    y_label: str = "Value",
+    color: str = "identification",
 ) -> None:
     shell.settings_title.value = title
-    shell.settings_location.value = location
-    shell.settings_analyte.value = analyte
-    shell.settings_range.value = range_key
+    shell.settings_x_label.value = x_label
+    shell.settings_y_label.value = y_label
+    mapping_widget(shell, "color").value = color
     shell.settings_publish.clicks += 1
 
 
@@ -1208,9 +2330,11 @@ def test_selecting_a_figure_does_not_create_a_draft(tmp_path) -> None:
     # Rebuilding the settings form must not look like an edit: Panel pushes the
     # fresh widgets to the browser, and a Select whose value is not among its
     # options is reset to None during that sync.
-    _sync_widget_to_model(shell.settings_location)
-    _sync_widget_to_model(shell.settings_analyte)
-    _sync_widget_to_model(shell.settings_range)
+    _sync_widget_to_model(mapping_widget(shell, "x"))
+    _sync_widget_to_model(mapping_widget(shell, "y"))
+    _sync_widget_to_model(mapping_widget(shell, "color"))
+    _sync_widget_to_model(shell.settings_aggregation)
+    _sync_widget_to_model(shell.settings_template)
 
     assert shell.has_unpublished_changes(first["id"]) is False
     assert shell.has_unpublished_changes(second["id"]) is False
@@ -1353,14 +2477,14 @@ def test_a_non_overlapping_server_change_does_not_conflict(tmp_path) -> None:
 
     shell_b, _ = make_shell(tmp_path, label="bob")
     shell_b.select_figure(figure["id"])
-    shell_b.settings_range.value = "24h"
+    shell_b.settings_y_label.value = "Other axis"
     shell_b.settings_publish.clicks += 1
 
     shell_a.settings_publish.clicks += 1
 
     stored = store.load()["scenes"][0]["figures"][0]
     assert stored["title"] == "From Alice"
-    assert stored["range"] == "24h"
+    assert stored["y_label"] == "Other axis"
     assert shell_a.conflict_modal.open is False
     assert shell_a.has_unpublished_changes(figure["id"]) is False
 
@@ -1383,3 +2507,726 @@ def test_publishing_a_remotely_deleted_figure_reports_it(tmp_path) -> None:
     assert shell.notice.visible is True
     assert "deleted" in shell.notice.object.lower()
     assert shell.has_unpublished_changes(figure["id"]) is False
+
+
+def test_creating_a_legend_with_the_legend_tool_links_the_figure(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+
+    assert legend is not None
+    assert shell.grid is not None
+    assert shell.grid.tool == "legend"
+    assert legend["figure_id"] == figure["id"]
+    assert legend["layout"] == {"x": 0, "y": 2, "w": 3, "h": 2}
+    assert shell.selected_legend_id == legend["id"]
+    assert shell.selected_figure_id is None
+    assert legend["id"] in shell.legend_cards
+    card = shell.legend_cards[legend["id"]]
+    assert isinstance(card.chart, pn.pane.Image)
+    assert card.ribbon.label == "Legend"
+
+    stored = store.load()["scenes"][0]["legends"]
+    assert [item["id"] for item in stored] == [legend["id"]]
+    assert shell.client.legend_calls[-1]["payload"]["hidden_channels"] == []
+
+
+def test_creating_a_legend_without_a_figure_reports_it(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.set_tool("legend")
+
+    legend = shell.create_legend_span(0, 0, 3, 2)
+
+    assert legend is None
+    assert shell.notice.visible is True
+    assert "add a figure" in shell.notice.object
+    assert store.load()["scenes"][0]["legends"] == []
+
+
+def test_the_legend_drawer_offers_the_linked_figures_channels(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    assert "Legend settings" in shell.settings_card.header.object
+    assert set(shell.settings_legend_channels) == {"color", "marker"}
+    assert shell.settings_legend_channels["color"].value is True
+    assert shell.settings_legend_channels["marker"].value is True
+    assert shell.settings_legend_figure.value == legend["figure_id"]
+
+
+def test_the_legend_drawer_falls_back_when_channel_discovery_fails(
+    tmp_path, monkeypatch
+) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    def fail(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise ReadApiError(503, "legend inspection is unavailable")
+
+    shell._legend_channel_support.clear()
+    monkeypatch.setattr(shell.client, "legend_entries", fail)
+    shell.select_legend(legend["id"])
+
+    assert set(shell.settings_legend_channels) == {"color", "marker", "style"}
+
+
+def test_the_legend_drawer_falls_back_without_a_discovery_client(
+    tmp_path, monkeypatch
+) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    shell._legend_channel_support.clear()
+    monkeypatch.delattr(type(shell.client), "legend_entries", raising=False)
+    shell.select_legend(legend["id"])
+
+    assert set(shell.settings_legend_channels) == {"color", "marker", "style"}
+
+
+def test_legend_channel_toggles_hide_entries_and_rerender(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+    calls_before = len(shell.client.legend_calls)
+
+    shell.settings_legend_channels["marker"].value = False
+
+    stored = store.load()["scenes"][0]["legends"][0]
+    assert stored["hidden_channels"] == ["marker"]
+    assert len(shell.client.legend_calls) == calls_before + 1
+    assert shell.client.legend_calls[-1]["payload"]["hidden_channels"] == [
+        "marker"
+    ]
+    card = shell.legend_cards[legend["id"]]
+    assert isinstance(card.chart, pn.pane.Image)
+
+    shell.settings_legend_channels["marker"].value = True
+
+    assert store.load()["scenes"][0]["legends"][0]["hidden_channels"] == []
+
+
+def test_editing_a_legend_title_saves_immediately(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    shell.settings_legend_title.value = "  Sites  "
+
+    stored = store.load()["scenes"][0]["legends"][0]
+    assert stored["title"] == "Sites"
+    assert shell.legend_cards[legend["id"]].ribbon.label == "Sites"
+
+
+def test_linking_a_legend_to_another_figure_saves_and_rerenders(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    first = shell.create_figure(0, 0)
+    second = shell.create_figure(3, 0)
+    assert first is not None
+    assert second is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(6, 0, 3, 2)
+    assert legend is not None
+    assert legend["figure_id"] == first["id"]
+    calls_before = len(shell.client.legend_calls)
+
+    shell.settings_legend_figure.value = second["id"]
+
+    stored = store.load()["scenes"][0]["legends"][0]
+    assert stored["figure_id"] == second["id"]
+    assert len(shell.client.legend_calls) == calls_before + 1
+    assert shell.settings_legend_figure.value == second["id"]
+
+
+def test_deleting_a_legend_requires_confirmation(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    shell.settings_legend_delete.clicks += 1
+
+    assert shell.settings_legend_delete is None
+    assert shell.settings_legend_confirm_delete is not None
+    assert len(store.load()["scenes"][0]["legends"]) == 1
+
+    shell.settings_legend_confirm_delete.clicks += 1
+
+    assert store.load()["scenes"][0]["legends"] == []
+    assert shell.selected_legend_id is None
+    assert legend["id"] not in shell.legend_cards
+
+
+def test_deleting_a_linked_figure_removes_its_legend_panes(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell.select_figure(figure["id"])
+    shell.settings_delete.clicks += 1
+    shell.settings_confirm_delete.clicks += 1
+
+    scene = store.load()["scenes"][0]
+    assert scene["figures"] == []
+    assert scene["legends"] == []
+    assert shell.legend_cards == {}
+    assert shell.selected_legend_id is None
+
+
+def test_legend_layout_changes_are_persisted(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    figure_card = str(id(shell.figure_cards[figure["id"]]))
+    legend_card = str(id(shell.legend_cards[legend["id"]]))
+
+    shell.apply_grid_state(
+        [
+            {"id": figure_card, "x0": 0, "y0": 0, "x1": 3, "y1": 2},
+            {"id": legend_card, "x0": 6, "y0": 0, "x1": 9, "y1": 2},
+        ]
+    )
+
+    scene = store.load()["scenes"][0]
+    assert scene["figures"][0]["layout"] == {"x": 0, "y": 0, "w": 3, "h": 2}
+    assert scene["legends"][0]["layout"] == {"x": 6, "y": 0, "w": 3, "h": 2}
+
+
+def test_selecting_a_legend_switches_the_drawer_and_clears_the_figure(
+    tmp_path,
+) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+
+    shell.legend_cards[legend["id"]].ribbon.clicks += 1
+
+    assert shell.selected_legend_id == legend["id"]
+    assert shell.selected_figure_id is None
+    assert "Legend settings" in shell.settings_card.header.object
+
+
+def test_locking_disables_figure_and_legend_ribbons(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell.set_tool("lock")
+
+    assert shell.figure_cards[figure["id"]].ribbon.disabled is True
+    assert shell.legend_cards[legend["id"]].ribbon.disabled is True
+
+    shell.set_tool("figure")
+
+    assert shell.figure_cards[figure["id"]].ribbon.disabled is False
+    assert shell.legend_cards[legend["id"]].ribbon.disabled is False
+
+
+def test_publishing_a_figure_refreshes_its_legend_panes(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell.select_figure(figure["id"])
+    calls_before = len(shell.client.legend_calls)
+
+    shell.settings_y_label.value = "Head (ft)"
+    shell.settings_publish.clicks += 1
+
+    assert len(shell.client.legend_calls) > calls_before
+    assert isinstance(shell.legend_cards[legend["id"]].chart, pn.pane.Image)
+
+def test_a_remote_create_appends_only_the_new_card(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    shell_a.create_scene()
+    first = shell_a.create_figure(0, 0)
+    assert first is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    existing = shell_b.figure_cards[first["id"]]
+
+    second = shell_a.create_figure(3, 0)
+
+    assert second is not None
+    assert second["id"] in shell_b.figure_cards
+    assert shell_b.figure_cards[first["id"]] is existing
+    assert "2 figures" in shell_b.header_center.object
+
+
+def test_a_remote_legend_create_appends_the_legend_card(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    shell_a.create_scene()
+    shell_a.create_figure(0, 0)
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+
+    assert legend is not None
+    assert legend["id"] in shell_b.legend_cards
+    assert "1 legend" in shell_b.header_center.object
+
+
+def test_a_remote_figure_delete_removes_its_cards_and_selection(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=FakeReadClient(api_catalog())
+    )
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    shell_b.select_figure(figure["id"])
+
+    shell_a.select_figure(figure["id"])
+    shell_a.delete_selected_figure()
+
+    assert figure["id"] not in shell_b.figure_cards
+    assert legend["id"] not in shell_b.legend_cards
+    assert shell_b.selected_figure_id is None
+    assert shell_b.selected_legend_id is None
+    assert "0 figures" in shell_b.header_center.object
+
+
+def test_a_remote_legend_delete_removes_only_that_card(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=FakeReadClient(api_catalog())
+    )
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    shell_b.select_legend(legend["id"])
+
+    shell_a.select_legend(legend["id"])
+    shell_a.delete_selected_legend()
+
+    assert legend["id"] not in shell_b.legend_cards
+    assert figure["id"] in shell_b.figure_cards
+    assert shell_b.selected_legend_id is None
+
+
+def test_a_remote_publish_rerenders_only_the_figure_card(tmp_path) -> None:
+    broker = ChangeBroker()
+    client_a = FakeReadClient(api_catalog())
+    client_b = FakeReadClient(api_catalog())
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=client_a
+    )
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+    configure_and_publish(shell_a, title="Original")
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker, client=client_b)
+    before = len(client_b.render_calls)
+
+    shell_a.settings_title.value = "Changed remotely"
+    shell_a.settings_publish.clicks += 1
+
+    assert shell_b.figure_cards[figure["id"]].ribbon.label == "Changed remotely"
+    assert len(client_b.render_calls) == before + 1
+
+
+def test_a_remote_renderer_publish_refreshes_the_figure_and_legend(tmp_path) -> None:
+    broker = ChangeBroker()
+    item = bokeh_document_item_with_legend()
+    client_a = FakeReadClient(api_catalog())
+    client_b = FakeReadClient(api_catalog())
+    client_a.bokeh_item = item
+    client_b.bokeh_item = item
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=client_a
+    )
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+    shell_a.select_figure(figure["id"])
+
+    shell_b, _ = make_shell(
+        tmp_path, label="bob", broker=broker, client=client_b
+    )
+    before_bokeh = len(client_b.bokeh_calls)
+    before_legend = len(client_b.legend_calls)
+
+    shell_a.settings_chart_renderer.value = "bokeh"
+    shell_a.settings_publish.clicks += 1
+
+    assert len(client_b.bokeh_calls) == before_bokeh + 1
+    assert client_b.bokeh_calls[-1]["payload"]["renderer"] == "bokeh"
+    # A Bokeh legend is rebuilt from the chart document, not fetched as a PNG.
+    assert len(client_b.legend_calls) == before_legend
+    assert isinstance(shell_b.legend_cards[legend["id"]].chart, pn.pane.Bokeh)
+
+
+def test_a_remote_publish_preserves_a_local_draft_and_still_conflicts(
+    tmp_path,
+) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+    configure_and_publish(shell_a, title="Original")
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    shell_b.select_figure(figure["id"])
+    shell_b.settings_title.value = "From Bob"
+
+    shell_a.settings_title.value = "From Alice"
+    shell_a.settings_publish.clicks += 1
+
+    assert shell_b.has_unpublished_changes(figure["id"]) is True
+    assert shell_b.figure_cards[figure["id"]].ribbon.label == "From Bob"
+    assert shell_b._draft_baselines[figure["id"]][0] == "Original"
+
+    shell_b.settings_publish.clicks += 1
+
+    assert shell_b.conflict_modal is not None
+    assert shell_b.conflict_modal.open is True
+
+
+def test_a_remote_legend_title_edit_does_not_rerender_its_chart(tmp_path) -> None:
+    broker = ChangeBroker()
+    client_a = FakeReadClient(api_catalog())
+    client_b = FakeReadClient(api_catalog())
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=client_a
+    )
+    shell_a.create_scene()
+    shell_a.create_figure(0, 0)
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker, client=client_b)
+    before = len(client_b.legend_calls)
+
+    shell_a.settings_legend_title.value = "Sites"
+
+    assert shell_b.legend_cards[legend["id"]].ribbon.label == "Sites"
+    assert len(client_b.legend_calls) == before
+
+
+def test_a_remote_legend_channel_edit_rerenders_its_chart(tmp_path) -> None:
+    broker = ChangeBroker()
+    client_a = FakeReadClient(api_catalog())
+    client_b = FakeReadClient(api_catalog())
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=client_a
+    )
+    shell_a.create_scene()
+    shell_a.create_figure(0, 0)
+    shell_a.set_tool("legend")
+    legend = shell_a.create_legend_span(3, 0, 3, 2)
+    assert legend is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker, client=client_b)
+    before = len(client_b.legend_calls)
+
+    shell_a.settings_legend_channels["marker"].value = False
+
+    assert len(client_b.legend_calls) == before + 1
+    assert shell_b.legend_cards[legend["id"]].chart is not None
+
+
+def test_a_remote_layout_move_moves_the_card_without_rendering(tmp_path) -> None:
+    broker = ChangeBroker()
+    client_a = FakeReadClient(api_catalog())
+    client_b = FakeReadClient(api_catalog())
+    shell_a, _ = make_shell(
+        tmp_path, label="alice", broker=broker, client=client_a
+    )
+    shell_a.create_scene()
+    figure = shell_a.create_figure(0, 0)
+    assert figure is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker, client=client_b)
+    before = len(client_b.render_calls)
+
+    shell_a.apply_grid_state(
+        grid_items(shell_a, {figure["id"]: {"x": 6, "y": 0, "w": 3, "h": 2}})
+    )
+
+    assert shell_b.grid is not None
+    assert (0, 6, 2, 9) in shell_b.grid.objects
+    assert shell_b.grid.remote_layout
+    assert len(client_b.render_calls) == before
+
+
+def test_a_remote_scene_delete_falls_back_to_a_remaining_scene(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    first = shell_a.create_scene(name="First")
+    assert first is not None
+    second = shell_a.create_scene(name="Second")
+    assert second is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    shell_b.select_scene(second["id"])
+
+    shell_a.select_scene(second["id"])
+    shell_a.confirm_delete_scene()
+
+    assert shell_b.selected_scene_id == first["id"]
+    assert "First" in shell_b.header_center.object
+    assert "Second" not in shell_b.header_center.object
+
+def test_a_remote_scene_delete_elsewhere_drops_its_tray_tab(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    first = shell_a.create_scene(name="First")
+    assert first is not None
+    second = shell_a.create_scene(name="Second")
+    assert second is not None
+
+    shell_b, _ = make_shell(tmp_path, label="bob", broker=broker)
+    shell_b.select_scene(first["id"])
+    assert second["id"] in shell_b.scene_buttons
+
+    shell_a.select_scene(second["id"])
+    shell_a.confirm_delete_scene()
+
+    assert second["id"] not in shell_b.scene_buttons
+    assert first["id"] in shell_b.scene_buttons
+    assert shell_b.selected_scene_id == first["id"]
+
+
+def test_a_remote_change_in_another_scene_leaves_the_view_alone(tmp_path) -> None:
+    broker = ChangeBroker()
+    shell_a, _ = make_shell(tmp_path, label="alice", broker=broker)
+    first = shell_a.create_scene(name="First")
+    assert first is not None
+
+    shell_b, _ = make_shell(
+        tmp_path, label="bob", broker=broker, client=FakeReadClient(api_catalog())
+    )
+    shell_b.select_scene(first["id"])
+    before = len(shell_b.client.render_calls)
+
+    second = shell_a.create_scene(name="Second")
+    assert second is not None
+    shell_a.create_figure(0, 0)
+
+    assert shell_b.selected_scene_id == first["id"]
+    assert len(shell_b.client.render_calls) == before
+    # Scene create is not broadcast, so the tray only changes on the next
+    # explicit refresh; the canvas stays on the selected scene.
+    assert "First" in shell_b.header_center.object
+
+def test_datasets_page_lists_adds_opens_and_deletes_datasets(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+
+    shell.page_selector.value = "datasets"
+    assert shell.selected_page == "datasets"
+
+    created = shell.create_dataset("Subset A")
+    assert created is not None
+    assert shell.selected_dataset_id == created["id"]
+    assert shell.selected_page == "datasets"
+
+    # Detail/sub-page (ticket 004).
+    detail = shell.view.objects[1]
+    detail_text = "\n".join(_pane_texts(detail))
+    assert "Subset A" in detail_text
+    assert "Back to datasets" in detail_text
+    assert "Add operation" in detail_text
+
+    shell._back_to_datasets()
+    assert shell.selected_dataset_id is None
+    page = shell.view.objects[1]
+    page_text = "\n".join(_pane_texts(page))
+    assert "Subset A" in page_text
+    assert "0" in page_text  # operations / refs shown
+
+    # delete requires confirmation
+    shell._request_delete_dataset(created["id"])
+    confirm_page = shell.view.objects[1]
+    confirm_text = "\n".join(_pane_texts(confirm_page))
+    assert "Confirm" in confirm_text
+
+    shell._confirm_delete_dataset(created["id"])
+    after = shell.view.objects[1]
+    after_text = "\n".join(_pane_texts(after))
+    assert "No datasets yet" in after_text
+    assert store.load()["datasets"] == []
+
+
+def test_dataset_operations_subpage_adds_updates_and_reorders(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice", client=FakeReadClient())
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Ops")
+    assert ds is not None
+    did = ds["id"]
+    shell.client.readings = lambda token, **params: {"data": [], "pagination": {"count": 0}}  # type: ignore[attr-defined]
+
+    # Add operations through shell actions (UI wiring uses these).
+    shell._add_dataset_operation(did, "column_filter")
+    shell._add_dataset_operation(did, "date_range")
+    shell._add_dataset_operation(did, "value_range")
+    state = store.load()
+    dataset = next(d for d in state["datasets"] if d["id"] == did)
+    assert [op["type"] for op in dataset["operations"]] == [
+        "column_filter",
+        "date_range",
+        "value_range",
+    ]
+
+    # Update operations (immediate-save behavior).
+    col_id = dataset["operations"][0]["id"]
+    date_id = dataset["operations"][1]["id"]
+    val_id = dataset["operations"][2]["id"]
+    shell._update_dataset_operation(
+        did, col_id, field="serial_number", include=["A"], exclude=["B"]
+    )
+    shell._update_dataset_operation(
+        did, date_id, start="2026-01-01T00:00:00", end="2026-01-02T00:00:00"
+    )
+    shell._update_dataset_operation(did, val_id, min=1.5, max=3.5)
+
+    # Reorder and delete.
+    shell._move_dataset_operation(did, val_id, 0)
+    shell._delete_dataset_operation(did, date_id)
+
+    state = store.load()
+    dataset = next(d for d in state["datasets"] if d["id"] == did)
+    assert [op["type"] for op in dataset["operations"]] == ["value_range", "column_filter"]
+    assert dataset["operations"][0]["min"] == 1.5
+    assert dataset["operations"][0]["max"] == 3.5
+    assert dataset["operations"][1]["field"] == "serial_number"
+    assert dataset["operations"][1]["include"] == ["A"]
+    assert dataset["operations"][1]["exclude"] == ["B"]
+
+    # Rename persists.
+    shell._rename_dataset(did, "Ops renamed")
+    state = store.load()
+    dataset = next(d for d in state["datasets"] if d["id"] == did)
+    assert dataset["name"] == "Ops renamed"
+
+
+def test_dataset_download_exports_matching_rows_and_enforces_limit(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Export")
+    assert ds is not None
+    did = ds["id"]
+
+    # Date range compiles to /readings params; column filter applied client-side.
+    def set_ops(data):
+        ds = datasets.get_dataset(data, did)
+        ds["operations"] = [
+            datasets.make_date_range("ts", start="2026-01-01T00:00:00", end="2026-01-31T00:00:00"),
+            datasets.make_column_filter("serial_number", include=["SN1"], exclude=[]),
+        ]
+        return ds
+
+    store.mutate(set_ops)
+    shell._state = store.load()
+
+    rows = [
+        {"ts": "2026-01-02T00:00:00", "serial_number": "SN1", "value": 1.0, "location": "A"},
+        {"ts": "2026-01-03T00:00:00", "serial_number": "SN2", "value": 2.0, "location": "B"},
+        {"ts": "2026-01-04T00:00:00", "serial_number": "SN1", "value": 3.0, "location": "A"},
+    ]
+    calls = []
+
+    def fake_readings(token, **params):
+        calls.append(dict(params))
+        return {
+            "data": rows,
+            "pagination": {
+                "count": len(rows),
+                "offset": params.get("offset", 0),
+                "limit": params.get("limit", 1000),
+            },
+        }
+
+    shell.client.readings = fake_readings  # type: ignore[attr-defined]
+
+    eligible, count, reason = shell._dataset_export_status(datasets.get_dataset(shell._state, did))
+    assert eligible is True
+    assert count == 2
+    assert reason == ""
+    assert calls[0]["start"] == "2026-01-01T00:00:00"
+    assert calls[0]["end"] == "2026-01-31T00:00:00"
+
+    buf = shell._dataset_csv(did)
+    text = buf.getvalue()
+    assert "serial_number" in text.splitlines()[0]
+    assert "SN1" in text
+    assert "SN2" not in text
+
+    # Over-limit probe disables export.
+    many_rows = [
+        {"ts": "2026-01-02T00:00:00", "serial_number": "SN1", "value": float(i)}
+        for i in range(10002)
+    ]
+    shell.client.readings = lambda token, **params: {  # type: ignore[attr-defined]
+        "data": many_rows,
+        "pagination": {"count": len(many_rows)},
+    }
+    eligible2, count2, reason2 = shell._dataset_export_status(
+        datasets.get_dataset(shell._state, did)
+    )
+    assert eligible2 is False
+    assert count2 > 10000
+    assert "too large" in reason2.lower()

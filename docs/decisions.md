@@ -89,7 +89,9 @@ and metadata disagree, metadata wins and the discrepancy is recorded.
 
 ## ADR-005: Store timestamps as naive local time
 
-**Status:** Accepted
+**Status:** Accepted (historical — remains accurate for the implemented `transducer`
+model; superseded for new data by
+[ADR-029](#adr-029-unified-observation-results-schema-with-typed-provenance))
 
 **Context:** `.xle` files contain no timezone offset. Storing `timestamptz` would require
 inventing an offset and could silently shift data across DST boundaries.
@@ -104,6 +106,13 @@ clock. Record the interpretation zone in `location.timezone` (default `SITE_TIME
 - The API must apply `AT TIME ZONE` for UTC output.
 - The DST fall-back hour is ambiguous; documented rather than corrected.
 - Consumers must specify or understand the zone for cross-site comparisons.
+
+**Supersession for new data (Phase 10, implemented locally):** The `observation` schema
+stores new `observation.result.observed_at` values as `timestamptz`
+([ADR-029](#adr-029-unified-observation-results-schema-with-typed-provenance)). That
+supersedes this convention for new data only. It does not change the implemented
+`transducer.reading.ts` column, the API's `?tz=local|utc` behavior, or any existing rows.
+This ADR is retained as the historical decision for the legacy model.
 
 ---
 
@@ -576,7 +585,13 @@ The service adds only read-only endpoints to the API: `/whoami`, `/series/{id}`,
 
 ## ADR-027: Select dashboard figures by location, not logger
 
-**Status:** Accepted
+**Status:** Superseded by the v4 figure-mappings design
+([dashboard.md](dashboard.md), [dashboard-panel-design.md](dashboard-panel-design.md))
+
+The decision below is retained as history. The newer v4 mappings replace the
+location/analyte selectors with generic x, y, aggregation, and color mappings and
+read grouped rows from `GET /points`, so a figure can split one chart into one line
+per location, serial, analyte, unit, or channel without a per-figure series binding.
 
 **Context:** Figures were reached by picking a logger serial ("Source") and then one of
 its series. In this dataset loggers move between wells — one serial appears at `MCMW-04`,
@@ -613,7 +628,7 @@ several locations into one chart.
 
 ## ADR-028: Use HoloViz Panel for the dashboard frontend
 
-**Status:** Accepted (implementation in progress)
+**Status:** Accepted; v4 mappings implemented locally, browser verification pending
 
 **Context:** The dashboard v1 UI is FastAPI + Jinja2 + HTMX + Plotly. It renders a
 single selected figure at a time and keeps figures in a flat folder list. A scenes
@@ -633,13 +648,20 @@ inside the existing FastAPI service.
   environment is upgraded from 1.4.4.
 - FastAPI keeps `/login`, `/logout`, `/health`, the security headers, the read client,
   and the JSON state store. Panel owns the dashboard UI.
-- State moves to version 2: a list of **shared** scenes, each with gridded figures.
-  There is no personal/shared split and no editor allowlist in the MVP; any valid read
-  token may create/delete scenes and edit figures.
-- A version 1 state file is archived as `state.v1.json` and replaced with an empty
-  version 2 document. Personal figures are not published into shared scenes.
-- The grid is fixed at 12 columns and 220 px rows. Figures have a minimum size of
-  3 x 2 cells.
+- State moves to version 4: a list of **shared** scenes, each with gridded figures.
+  Figures store axis labels and `x`/`y`/`aggregation`/`color` mappings instead of a
+  location/series pair and range. `y` selects only the `value` data column, while
+  `aggregation` (`mean` default, `min`, `max`, `count`, `sum`) is the separate reducer
+  written into the API's `value` field. There is no personal/shared split and no
+  editor allowlist in the MVP; any valid read token may create/delete scenes and
+  edit figures.
+- A version 3 state file is archived as `state.v3.json` and replaced with an empty
+  version 4 document; version 1 and version 2 files remain archived as `state.v1.json`
+  and `state.v2.json`. No saved figure settings are published into shared scenes.
+- The grid is fixed at 12 columns, 6 rows, 110 px square cells, and a
+  1320 x 660 px canvas. It never grows when figures are created and does not
+  scale with the browser: a narrow viewport scrolls the canvas horizontally.
+  Figures have a minimum size of one cell, so a painted footprint can be 1 x 1.
 - Only time-series figures are implemented. Charts use Bokeh directly through
   `pn.pane.Bokeh`.
 - The Jinja templates, HTMX, Plotly, and vendored GridStack assets are removed. No Node
@@ -673,5 +695,196 @@ The detailed component, state, interaction, and test design is in
 - No database schema, role, or read-API write route changes.
 
 This ADR supersedes the UI stack and the personal/shared figure scoping in ADR-026. It
-retains ADR-026's JSON state and authentication boundaries and ADR-027's location-based
-figure selection.
+retains ADR-026's JSON state and authentication boundaries. ADR-027's location-based
+figure selection was later superseded by the v4 mappings noted above.
+
+---
+
+## ADR-029: Unified observation results schema with typed provenance
+
+**Status:** Accepted; implemented locally (uncommitted) — VM verification, production
+cutover, and dashboard chart wiring pending
+
+**Context:** The implemented model is logger-centric: `transducer.series` identifies a
+serial/channel/unit/data-kind combination and `transducer.reading` holds narrow
+timestamped values attributed to an `import_file`. That shape fits `.xle` exports but
+cannot represent other measurement sources without grafting new columns onto `reading`
+or `series`: manual field observations, instrument/deployment metadata, automated
+samplers with bottles, and lab orders/samples with their own collection lineage. Values
+are also uniformly numeric, and parameter/unit compatibility, detection limits, and
+result qualifiers have no first-class representation. Timestamps follow the naive-local
+time convention of ADR-005.
+
+**Decision:** Add a canonical `observation` schema. The schema, typed loaders, ingest
+queue integration, and `/results/points` endpoint are implemented locally; the legacy
+`transducer` model and v4 dashboard still serve current data until cutover.
+
+- `observation.result` is the single fact table: `result_id`, `location_id`,
+  `observed_at timestamptz`, `parameter_id`, `unit_id`, typed value columns,
+  `detection_flag_id`, `reporting_limit`, `source_event_id`, `source_file_id`,
+  `observation_key`, `replicate_no`, `revision_no`, `is_current`, `supersedes_result_id`,
+  `source_record_key`, `extra jsonb`, and `created_at`. It is range-partitioned by
+  `observed_at`; the PK is `(result_id, observed_at)`.
+- Value typing is enforced by CHECK `result_value_shape`. `value_kind` is one of
+  `numeric`, `text`, `categorical`, or `nondetect`; `numeric` uses `value_num` only,
+  `text`/`categorical` use `value_text` only, and `nondetect` carries a detection flag and
+  reporting limit with no numeric or text value.
+- Parameter/unit compatibility is enforced by composite FK `result_unit_allowed` to
+  `observation.parameter_unit`.
+- Provenance uses `observation.source_event` as a supertype with `source_type_id`,
+  `source_key`, `location_id`, `source_file_id`, `event_at`, `recorded_at`, notes, and
+  `extra`. Source type codes are `direct_observation`, `instrument_continuous`,
+  `instrument_discrete`, `automated_sampler`, and `lab_order`.
+- Subtype tables hold source-specific detail: `source_field` (observer/person, optional
+  instrument, method), `source_instrument` (instrument/channel/deployment, with
+  `acquisition_mode`), `source_sampler` (instrument/deployment/program/bottle), and
+  `source_lab` (lab order/sample/laboratory, analysis and report times).
+- Deferrable constraint triggers enforce subtype presence and match, result/source
+  consistency, lab sample collection typing, lab location/time consistency, and one
+  current row per `(observation_key, replicate_no)`.
+- Lab samples are traceable via `lab_sample.collection_source_id` → `source_event`.
+  Field staff use `direct_observation`/`source_field`; automated samplers use
+  `automated_sampler`/`source_sampler`; several samples can share one field-visit event.
+- Supporting tables include `source_type`, `location`, `instrument`, `instrument_channel`,
+  `instrument_deployment`, `lab_order`, `lab_sample`, `laboratory`, `person`, `parameter`,
+  `unit`, `parameter_unit`, `method`, `fraction_type`, `detection_flag`, `quality_flag`,
+  `qualifier`, `result_qualifier`, and `source_file`.
+- The existing `transducer` tables remain authoritative until logger files are
+  re-ingested into `observation.result`; no row-by-row migration is planned. Compatibility
+  views and the drop sequence are still open cutover work.
+- `db/init/06_observations.sql` (fresh volumes) and `db/migrations/0002_observations.sql`
+  (existing volumes) exist locally. `db/migrations/0001_ingest.sql` must not be edited
+  because checksums track applied migrations.
+- `ingest.job.source_type` records the source code, `file_id` references
+  `observation.source_file`, and `file_known()` covers all three hash sources. The curated
+  `observation.v_result` view and `GET /api/results/points` exist; the dashboard UI still
+  calls `/points`.
+- New-schema timestamps are `timestamptz` and the loader rejects ambiguous/nonexistent
+  local times. ADR-005 remains historical for `transducer.reading.ts`.
+
+**Consequences:**
+
+- Results from very different sources share one fact shape, so a single curated view can
+  serve the API and dashboard without source-specific endpoints.
+- PostgreSQL rejects invalid value combinations, parameter/unit pairs, and
+  source/subtype mismatches instead of relying only on the loader.
+- Lab samples keep explicit collection lineage, including multiple samples from one field
+  visit.
+- Deferrable triggers add constraint-check work at commit time and need careful ordering
+  in loaders.
+- Re-ingestion avoids a fragile row-by-row migration but requires a cutover window in
+  which compatibility views mask the old tables.
+- Existing timestamps keep their naive-local meaning; only new `timestamptz` data uses
+  the new convention, so consumers must handle both during cutover.
+
+**Gaps / deferred work (pending):**
+
+- Apply and verify the SQL on both fresh and existing volumes on the VM.
+- Re-ingest existing logger files into `observation.result`; compatibility-view
+  definitions and the sequence for dropping old tables remain open.
+- Wire dashboard charts to `/results/points` and complete source-aware browser checks.
+- Confirm role boundaries and production backfill on the VM.
+- See [data model](data-model.md#11-unified-results-schema-phase-10),
+  [roadmap](roadmap.md#phase-10--unified-results-schema), and
+  [ADR-005](#adr-005-store-timestamps-as-naive-local-time) for the historical timestamp
+  decision.
+
+
+---
+
+## ADR-030: Push dashboard card changes over the existing Panel WebSocket
+
+**Status:** Accepted; implemented
+
+**Context:** Each dashboard browser session is a Panel/Bokeh document with its own
+server-side `DashboardShell`. The shared scene state is versioned JSON on a volume,
+and a mutation by one session is invisible to the others until they reload. Reload is
+slow and loses in-progress drafts. The documented deployment runs one uvicorn worker,
+so every live session is reachable in the same process. Adding a second channel (SSE,
+polling, or Redis) would duplicate the socket each session already holds and add
+infrastructure for a single-process problem.
+
+**Decision:** Add a process-wide `ChangeBroker` and push typed card events through
+each session's Bokeh `Document`.
+
+- `CardChanged(scene_id, kind, item_id, fields)` covers figure and legend create
+  (`created`), delete (`deleted`), figure publish (`content`), and legend field edits.
+  A figure delete also covers the linked legends the store cascades away.
+- `LayoutChanged(scene_id, layouts)` carries the complete GridStack snapshot after a
+  drag or resize. GridStack reflow can move cards the user did not touch, so the whole
+  snapshot is authoritative.
+- `SceneDeleted(scene_id)` lets a session viewing the deleted scene fall back and lets
+  every session drop the stale tray tab.
+- The broker keeps weak references to shells and their documents, suppresses the
+  origin session, coalesces pending events per item, and schedules one
+  `Document.add_next_tick_callback` flush per session. A session destroyed callback
+  unregisters it. Shells built without a document receive synchronously, which keeps
+  direct construction and tests unchanged.
+- On flush the shell reloads state once, syncs card membership by diff, applies only
+  the relevant chart renders, and patches the live grid through a new
+  `remote_layout` param. Local drafts and their baselines survive a remote publish, so
+  the existing conflict modal still governs overlapping writes. Layout patches are
+  ignored while a local gesture is active, preserving last-write-wins.
+- Scene create and rename, and per-user selection, still follow the existing reload
+  path because they do not change a card.
+
+**Consequences:**
+
+- Two sessions see each other's card changes without polling or a new endpoint, and
+  only the affected card re-renders.
+- The design depends on the one-worker constraint; multiple workers would need an
+  external fan-out such as Redis pub/sub.
+- Chart rendering still runs synchronously in the receiving session's document
+  callback, matching the existing render path; a burst of publishes costs one render
+  per changed figure after coalescing.
+- In-flight local drafts are never overwritten, but a remote change to fields a draft
+  also edits still resolves through the publish-conflict modal, not a silent merge.
+
+---
+
+## ADR-031: Offer a per-figure matplotlib or Bokeh renderer target
+
+**Status:** Accepted; implemented locally
+
+**Context:** Charts were server-rendered to PNG by `geofig-engine`'s matplotlib
+backend and embedded as images. `geofig-engine` 0.9.0 adds an optional Bokeh
+backend with native tools, hover, and per-figure legends. The interactive target
+should be selectable per figure without giving the dashboard a geofig dependency,
+adding a second service, or changing the existing PNG and legacy chart paths.
+
+**Decision:** Store a `renderer` target in each figure's `chart_settings` and
+transport Bokeh documents as JSON over the existing read API.
+
+- `renderer` is `matplotlib` (default) or `bokeh`; it is validated by the v4
+  state schema and by a shared API helper.
+- `POST /charts/render.png` remains matplotlib-only for compatibility. The new
+  `POST /charts/render.bokeh` accepts the same window, filters, template,
+  mapping, and settings body and returns `bokeh.embed.json_item` JSON. Both
+  endpoints share the 60-second LRU cache, but their keys include the renderer
+  so the representations never collide. Empty windows are `204`.
+- Bokeh figures request `sizing_mode="stretch_both"` so they follow the grid
+  card. The dashboard rebuilds the payload with `Document.from_json`, removes
+  the temporary root so Panel can adopt it, and embeds the model in
+  `pn.pane.Bokeh`. No iframe, HTML bundle, or CDN dependency is introduced.
+- Legend panes remain matplotlib-based because the Bokeh backend has native
+  per-figure legends rather than a separate legend artifact. The `renderer`
+  field is still part of the legend request and cache key, so changing a
+  figure's target refreshes every linked legend card.
+- Unsupported Bokeh geometry (non-cartesian coords, linked child axes,
+  unsupported geoms) returns a `400` and leaves the matplotlib target available.
+  A missing Bokeh backend returns `503`; other renderer failures stay generic
+  `500`s.
+- The API pins `geofig-engine[full]==0.9.0`, whose `[full]` extra installs the
+  Bokeh runtime used by both services.
+
+**Consequences:**
+
+- One figure can be static and another interactive in the same scene, and the
+  target survives reloads and is shared between sessions like other settings.
+- The dashboard still has no geofig import; only Bokeh document models cross the
+  boundary. Bokeh versions must stay compatible between the API and dashboard
+  containers because a serialized document is rehydrated in the browser.
+- The Bokeh renderer costs a larger response body (roughly an order of
+  magnitude more than a PNG) and is cached the same way.
+- Matplotlib remains the default, so existing figures and the fixed
+  `/charts/timeseries.png` route behave unchanged.

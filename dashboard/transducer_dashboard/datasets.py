@@ -1,0 +1,276 @@
+"""Shared dataset operations over the dashboard state document.
+
+Datasets are named subset definitions over the transducer data-block. They are
+stored in dashboard state (not materialized rows) and mutated in place; the
+caller persists through :class:`transducer_dashboard.state.StateStore`.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from .state import OPERATION_TYPES, StateError, validate_state
+
+DEFAULT_DATASET_PREFIX = "Dataset"
+
+
+class DatasetError(RuntimeError):
+    pass
+
+
+class DatasetNotFound(DatasetError):
+    pass
+
+
+class OperationNotFound(DatasetError):
+    pass
+
+
+def _now() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def new_id(prefix: str = "ds") -> str:
+    return f"{prefix}_{uuid.uuid4().hex}"
+
+
+def next_dataset_name(state: dict[str, Any]) -> str:
+    names = {dataset.get("name") for dataset in state.get("datasets", [])}
+    index = 1
+    while f"{DEFAULT_DATASET_PREFIX} {index}" in names:
+        index += 1
+    return f"{DEFAULT_DATASET_PREFIX} {index}"
+
+
+def list_datasets(state: dict[str, Any]) -> list[dict[str, Any]]:
+    return list(state.get("datasets", []))
+
+
+def find_dataset(state: dict[str, Any], dataset_id: str) -> dict[str, Any] | None:
+    for dataset in state.get("datasets", []):
+        if dataset.get("id") == dataset_id:
+            return dataset
+    return None
+
+
+def get_dataset(state: dict[str, Any], dataset_id: str) -> dict[str, Any]:
+    dataset = find_dataset(state, dataset_id)
+    if dataset is None:
+        raise DatasetNotFound("dataset not found")
+    return dataset
+
+
+def create_dataset(state: dict[str, Any], name: str | None = None) -> dict[str, Any]:
+    if name is None:
+        cleaned = next_dataset_name(state)
+    else:
+        if not isinstance(name, str) or not name.strip():
+            raise DatasetError("dataset name must not be blank")
+        cleaned = name.strip()
+
+    now = _now()
+    dataset = {
+        "id": new_id("ds"),
+        "name": cleaned,
+        "operations": [],
+        "created_at": now,
+        "updated_at": now,
+    }
+    state.setdefault("datasets", []).append(dataset)
+    return dataset
+
+
+def rename_dataset(state: dict[str, Any], dataset_id: str, name: str) -> dict[str, Any]:
+    dataset = get_dataset(state, dataset_id)
+    if not isinstance(name, str) or not name.strip():
+        raise DatasetError("dataset name must not be blank")
+    dataset["name"] = name.strip()
+    dataset["updated_at"] = _now()
+    return dataset
+
+
+def delete_dataset(state: dict[str, Any], dataset_id: str) -> None:
+    datasets = state.setdefault("datasets", [])
+    for index, dataset in enumerate(datasets):
+        if dataset.get("id") == dataset_id:
+            del datasets[index]
+            break
+    else:
+        raise DatasetNotFound("dataset not found")
+
+    for ui in state.setdefault("ui", {}).values():
+        if isinstance(ui, dict) and ui.get("selected_dataset_id") == dataset_id:
+            ui["selected_dataset_id"] = None
+
+
+def find_operation(dataset: dict[str, Any], operation_id: str) -> dict[str, Any] | None:
+    for operation in dataset.get("operations", []):
+        if operation.get("id") == operation_id:
+            return operation
+    return None
+
+
+def get_operation(dataset: dict[str, Any], operation_id: str) -> dict[str, Any]:
+    operation = find_operation(dataset, operation_id)
+    if operation is None:
+        raise OperationNotFound("operation not found")
+    return operation
+
+
+def _normalize_field(field: Any) -> str:
+    if not isinstance(field, str) or not field.strip():
+        raise DatasetError("operation field must not be blank")
+    return field.strip()
+
+
+def make_column_filter(
+    field: str,
+    *,
+    include: list[Any] | None = None,
+    exclude: list[Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": new_id("op"),
+        "type": "column_filter",
+        "field": _normalize_field(field),
+        "include": [] if include is None else list(include),
+        "exclude": [] if exclude is None else list(exclude),
+    }
+
+
+def make_date_range(field: str, *, start: Any, end: Any) -> dict[str, Any]:
+    return {
+        "id": new_id("op"),
+        "type": "date_range",
+        "field": _normalize_field(field),
+        "start": start,
+        "end": end,
+    }
+
+
+def make_value_range(field: str, *, minimum: Any, maximum: Any) -> dict[str, Any]:
+    return {
+        "id": new_id("op"),
+        "type": "value_range",
+        "field": _normalize_field(field),
+        "min": minimum,
+        "max": maximum,
+    }
+
+
+def _validate_dataset_state(dataset: dict[str, Any]) -> None:
+    try:
+        validate_state(
+            {
+                "version": 5,
+                "scenes": [],
+                "ui": {},
+                "datasets": [dataset],
+            }
+        )
+    except StateError as exc:
+        raise DatasetError(str(exc)) from exc
+
+
+def add_operation(
+    state: dict[str, Any], dataset_id: str, operation: dict[str, Any]
+) -> dict[str, Any]:
+    dataset = get_dataset(state, dataset_id)
+    if not isinstance(operation, dict):
+        raise DatasetError("operation must be an object")
+    candidate = dict(operation)
+    if not candidate.get("id"):
+        candidate["id"] = new_id("op")
+    op_type = candidate.get("type")
+    if op_type not in OPERATION_TYPES:
+        allowed = ", ".join(OPERATION_TYPES)
+        raise DatasetError(f"operation type must be one of {allowed}")
+
+    operations = dataset.setdefault("operations", [])
+    operations.append(candidate)
+    dataset["updated_at"] = _now()
+    try:
+        _validate_dataset_state(dataset)
+    except DatasetError:
+        operations.pop()
+        raise
+    return candidate
+
+
+def update_operation(
+    state: dict[str, Any],
+    dataset_id: str,
+    operation_id: str,
+    **changes: Any,
+) -> dict[str, Any]:
+    dataset = get_dataset(state, dataset_id)
+    operation = get_operation(dataset, operation_id)
+    before = dict(operation)
+
+    allowed = {"field", "include", "exclude", "start", "end", "min", "max"}
+    unknown = set(changes) - allowed
+    if unknown:
+        raise DatasetError(f"unknown operation fields: {', '.join(sorted(unknown))}")
+    if "field" in changes:
+        changes["field"] = _normalize_field(changes["field"])
+
+    operation.update(changes)
+    operation["id"] = before["id"]
+    operation["type"] = before["type"]
+    dataset["updated_at"] = _now()
+    try:
+        _validate_dataset_state(dataset)
+    except DatasetError:
+        operation.clear()
+        operation.update(before)
+        raise
+    return operation
+
+
+def delete_operation(state: dict[str, Any], dataset_id: str, operation_id: str) -> None:
+    dataset = get_dataset(state, dataset_id)
+    operations = dataset.setdefault("operations", [])
+    for index, operation in enumerate(operations):
+        if operation.get("id") == operation_id:
+            del operations[index]
+            dataset["updated_at"] = _now()
+            return
+    raise OperationNotFound("operation not found")
+
+
+def reorder_operation(
+    state: dict[str, Any], dataset_id: str, operation_id: str, new_index: int
+) -> dict[str, Any]:
+    dataset = get_dataset(state, dataset_id)
+    operations = dataset.setdefault("operations", [])
+    if isinstance(new_index, bool) or not isinstance(new_index, int):
+        raise DatasetError("new_index must be an integer")
+
+    old_index = None
+    for index, operation in enumerate(operations):
+        if operation.get("id") == operation_id:
+            old_index = index
+            break
+    if old_index is None:
+        raise OperationNotFound("operation not found")
+    if new_index < 0 or new_index >= len(operations):
+        raise DatasetError("new_index out of range")
+
+    operation = operations.pop(old_index)
+    operations.insert(new_index, operation)
+    dataset["updated_at"] = _now()
+    return operation
+
+
+def count_operations(dataset: dict[str, Any]) -> int:
+    operations = dataset.get("operations", [])
+    return len(operations) if isinstance(operations, list) else 0
+
+
+def count_references(state: dict[str, Any], dataset_id: str) -> int:
+    # No figure-to-dataset binding exists yet; references are intentionally 0.
+    _ = state
+    _ = dataset_id
+    return 0

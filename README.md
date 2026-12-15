@@ -11,6 +11,16 @@ TLS-protected upload gateway, a read-only API, and a dashboard for internal anal
 > running the acceptance checks, and exercising the backup/alert/certificate runbook.
 > See [docs/roadmap.md](docs/roadmap.md).
 
+> **Roadmap note:** Phase 10 adds a unified `observation` results schema — typed
+> values, generic provenance, and lab/sampler collection lineage — plus JSON field
+> and lab loaders and a `GET /api/results/points` endpoint. It is **implemented
+> locally (uncommitted)**. Still pending: verification on the VM, production
+> re-ingest and legacy-table cutover, and wiring dashboard charts to the new
+> endpoint (they still call `/points`). Logger loads temporarily dual-write the
+> legacy `transducer` tables, so the existing v4 dashboard and grouped logger
+> points API over `transducer.reading` remain in force meanwhile. See
+> [Phase 10](docs/roadmap.md#phase-10--unified-results-schema).
+
 ## Why this exists
 
 Transducer exports currently arrive as individual Solinst `.xle` XML files (one file per
@@ -22,7 +32,8 @@ This project provides a single, deduplicated, queryable store on the internal ne
 
 In scope:
 
-- Accept **uncompensated** `.xle` exports uploaded manually from the Windows workstation.
+- Accept **uncompensated** `.xle` exports and typed observation `.json` files (field,
+  discrete, automated-sampler, and lab results) uploaded manually from Windows.
 - Parse, validate, deduplicate, and load on the same VM as PostgreSQL.
 - Preserve native sample intervals (4-hour long-term monitoring, 2 Hz aquifer tests).
 - Record per-file provenance and validation status.
@@ -48,7 +59,7 @@ Caddy joins a second, non-internal `edge` network (no other service does) becaus
 will not publish host ports for a container attached only to internal networks.
 
 ```
- OneDrive export folder (Windows)
+ OneDrive export folder (Windows): .xle and observation .json
             |
             |  transducer-ingest upload (HTTPS + bearer token)
             v
@@ -64,10 +75,10 @@ will not publish host ports for a container attached only to internal networks.
  +----+-----+     +------+------+     +--------------------------+
       |  enqueue         | read
       v                  v
- +-------------------------------+
- | PostgreSQL 16 (internal only) |
- | transducer + ingest schemas   |
- +-------------------------------+
+ +--------------------------------------------+
+ | PostgreSQL 16 (internal only)              |
+ | observation + transducer (legacy) + ingest |
+ +--------------------------------------------+
       ^
       | claim / load (single worker)
  +----+-------------------+
@@ -85,12 +96,12 @@ dashboard signs in with a read API token and never receives a database credentia
 | Path | Purpose | Status |
 |---|---|---|
 | `docs/` | Architecture, data model, ingestion, dashboard, network/security, decisions, roadmap | Written |
-| `db/init/` | Ordered SQL that creates roles, schemas, views, grants, and the ingest queue on first start | Implemented |
-| `db/migrations/` | Versioned SQL applied to existing databases by the migrate runner | Implemented |
-| `db/tests/` | Phase 1 acceptance checks | Implemented |
-| `ingest/` | `.xle` parser/loader plus the upload API, queue worker, uploader CLI, and migration runner | Implemented |
-| `api/` | Read-only FastAPI service | Implemented |
-| `dashboard/` | Dashboard service: read-token auth, JSON scene state; Panel/Bokeh rework in progress | Partial |
+| `db/init/` | Ordered SQL that creates roles, schemas, views, grants, and the ingest queue on first start, including `06_observations.sql` | Implemented (locally) |
+| `db/migrations/` | Versioned SQL applied to existing databases by the migrate runner, including `0002_observations.sql` | Implemented (locally) |
+| `db/tests/` | Phase 1 and observation acceptance checks (`verify_phase1.sh`, `verify_observations.sh`) | Implemented (locally) |
+| `ingest/` | `.xle` parser/loader plus observation typed-result loaders, upload API, queue worker, uploader CLI, and migration runner | Implemented |
+| `api/` | Read-only FastAPI service, including `GET /api/results/points` and optional server-rendered PNG or Bokeh charts | Implemented |
+| `dashboard/` | Dashboard service: read-token auth, JSON scene state, Panel figures showing API-rendered PNG or Bokeh charts with v4 mappings and a per-figure renderer target | Implemented (browser verification pending) |
 | `caddy/` | TLS reverse proxy configuration and image | Implemented |
 | `certs/` | Local TLS certificate instructions (certificates not committed) | Instructions |
 | `scripts/` | Manual upload, migration, backup, restore, and healthcheck helpers | Implemented |
@@ -110,6 +121,10 @@ cp .env.example .env
 docker compose up -d --build
 db/tests/run_phase1.sh
 ```
+
+`db/tests/run_phase1.sh` runs both `verify_phase1.sh` and
+`db/tests/verify_observations.sh`. The latter checks the observation schema,
+typed values, provenance triggers, curated view, and role boundaries.
 
 Then, from the Windows upload host:
 
@@ -142,7 +157,9 @@ It is intentionally **not** committed (see `.gitignore`). It contains 147 `.xle`
 101 uncompensated and 46 compensated. Compensated files are identified by the
 `<CompensationInfo>`/`<Compensation_info>` metadata block in the file body; filenames are
 only a consistency check. The sibling `.zip` is the same content zipped and is also
-ignored.
+ignored. The uploader also accepts observation `.json` files (field, discrete,
+automated-sampler, and lab results); their JSON contracts are in
+[docs/ingestion.md](docs/ingestion.md).
 
 ## Configuration
 
@@ -160,7 +177,8 @@ Copy `.env.example` to `.env`. The main groups are:
 - **Dashboard:** `DASHBOARD_SECRET_KEY` signs the session cookie. Scenes are shared
   between all read tokens. The dashboard has no database credentials.
 - **Limits:** `MAX_UPLOAD_BYTES`, `READ_MAX_ROWS`, `READ_MAX_WINDOW_DAYS`,
-  `DASHBOARD_MAX_POINTS`, worker retry/heartbeat settings, and spool retention.
+  `DASHBOARD_MAX_RANGE_DAYS`, `DASHBOARD_MAX_POINTS`, worker retry/heartbeat
+  settings, and spool retention.
 
 The database passwords are only read on first initialization. Changing them in `.env`
 later does not rotate them; use `ALTER ROLE ... PASSWORD` or rerun the `migrate` service
