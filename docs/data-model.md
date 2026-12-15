@@ -542,3 +542,51 @@ New-schema timestamps are `timestamptz`, superseding the old naive-local-time co
 for new data. The loader rejects ambiguous or nonexistent local times explicitly instead
 of relying on PostgreSQL's conversion rules. ADR-005 remains the historical record for
 `transducer.reading.ts` and the API's local/UTC conversion; it is not retroactively changed.
+
+## 12. Planned demand-controlled cache model (tickets 015-019)
+
+**Ticket 016 (implemented):** `ingest.dataset_demand` stores DB-backed dataset demand declarations (target source/capability, refresh_interval_hours >=1, aggregation method/window, canonical filter_definition JSON, policy metadata, audit fields). Scheduler/materialization/GC tables below remain planned.
+
+**Status:** planned. This section defines the target model for dataset-driven API ingestion;
+tables/migrations are not implemented yet.
+
+### 12.1 Design intent
+
+- `observation.*` remains the canonical typed result schema/semantics.
+- The "main project DB" used by active dashboard/API reads becomes a demand-controlled cache of
+  materialized data (windowed/aggregated where configured).
+- Datasets declare demand (which API endpoint/capability, refresh cadence, aggregation/window).
+- Scheduler pulls only active demand. Data with no active dataset reference becomes stale, stops
+  refreshing, and is eligible for retirement/GC under policy.
+
+### 12.2 Control-plane entities (planned)
+
+- `catalog.datasource_endpoint` (or extension of `ingest.datasource_config`): stable endpoint id,
+  API name/protocol, connector/capability descriptors, credential schema/refs, schema mapping
+  metadata, tags, replayability/side-effect flags.
+- `catalog.dataset` (DB-backed): owner, name, enabled flag, target endpoint/capability refs,
+  refresh frequency (1-hour increments), aggregation method, aggregation window size, downstream
+  canonical-schema filter definition, retention/freshness policy.
+- `catalog.dataset_demand`: normalized demand rows compiled from datasets (series/source key,
+  window policy, aggregation policy, next refresh due, active refs).
+- `ingest.datasource_run` / `catalog.dataset_refresh_run`: planned/actual run audit, rows fetched,
+  rows materialized, errors, duration, no secrets.
+
+### 12.3 Cache/materialization entities (planned)
+
+- `cache.series_registry`: canonical series identity (location/parameter/unit/source/aggregation).
+- `cache.series_window` (or chunk): materialized window metadata, demand refcount/lease,
+  `last_accessed_at`, `last_refreshed_at`, `stale_after`, `retire_after`, `rebuildable`.
+- `cache.observation_*` materialized rows: canonical-schema-compatible rows (or view-compatible
+  projection) carrying aggregation/window provenance.
+
+### 12.4 Invariants (planned)
+
+- No plaintext secrets in control-plane tables; only credential refs/ids and encrypted blobs.
+- Dataset demand declarations are validated against datasource capability/mapping metadata.
+- Refresh frequency is an integer number of hours (`>= 1`).
+- Aggregation method/window are explicit and validated per capability/target type.
+- Unreferenced cache rows are never refreshed by scheduler; they may be GC'd only by retention
+  policy.
+- Dataset filter operations are applied downstream of materialized canonical data (query layer),
+  not as ad-hoc source API semantic changes.

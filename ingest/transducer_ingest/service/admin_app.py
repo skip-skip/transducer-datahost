@@ -38,6 +38,24 @@ class TestConnectionIn(BaseModel):
     secrets: dict[str, str] = Field(default_factory=dict)
 
 
+class DatasetDemandIn(BaseModel):
+    dataset_id: str
+    name: str
+    enabled: bool = True
+    owner: str | None = None
+    description: str | None = None
+    tags: dict[str, Any] = Field(default_factory=dict)
+    target_source_id: str
+    target_capability_id: str
+    refresh_interval_hours: int
+    aggregation_method: str
+    aggregation_window: dict[str, Any]
+    filter_definition: list[dict[str, Any]] = Field(default_factory=list)
+    freshness_policy: dict[str, Any] = Field(default_factory=dict)
+    retention_policy: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
 def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
     settings = settings or AdminApiSettings.from_env()
     registry = TokenRegistry(settings.tokens)
@@ -368,5 +386,85 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
     @app.exception_handler(HTTPException)
     async def http_exc(_request, exc: HTTPException):
         return JSONResponse(status_code=exc.status_code, content={"error": {"message": exc.detail}})
+
+    @app.get("/admin/v1/dataset-demands")
+    def list_dataset_demands(_identity=Depends(require_admin), conn=Depends(get_conn)):
+        from ..datasources.dataset_demand_store import DbDatasetDemandStore
+
+        store = DbDatasetDemandStore(conn)
+        items = [r.to_api_dict() for r in store.list()]
+        return {"items": items, "count": len(items)}
+
+    @app.post("/admin/v1/dataset-demands", status_code=201)
+    def create_dataset_demand(
+        body: DatasetDemandIn, _identity=Depends(require_admin), conn=Depends(get_conn)
+    ):
+        from ..datasources.config_store import DbConfigStore
+        from ..datasources.dataset_demand_store import DbDatasetDemandStore, validate_dataset_demand_payload
+        from ..datasources.errors import ConfigError
+
+        cfg_store = DbConfigStore(conn)
+        store = DbDatasetDemandStore(conn)
+        try:
+            rec = validate_dataset_demand_payload(body.model_dump(), config_store=cfg_store)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            with conn.transaction():
+                saved = store.upsert(rec, actor=_identity.label)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return saved.to_api_dict()
+
+    @app.get("/admin/v1/dataset-demands/{dataset_id}")
+    def get_dataset_demand(
+        dataset_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)
+    ):
+        from ..datasources.dataset_demand_store import DbDatasetDemandStore
+
+        store = DbDatasetDemandStore(conn)
+        rec = store.get(dataset_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="dataset demand not found")
+        return rec.to_api_dict()
+
+    @app.put("/admin/v1/dataset-demands/{dataset_id}")
+    def put_dataset_demand(
+        dataset_id: str,
+        body: DatasetDemandIn,
+        _identity=Depends(require_admin),
+        conn=Depends(get_conn),
+    ):
+        if body.dataset_id != dataset_id:
+            raise HTTPException(status_code=400, detail="dataset_id in path and body must match")
+        from ..datasources.config_store import DbConfigStore
+        from ..datasources.dataset_demand_store import DbDatasetDemandStore, validate_dataset_demand_payload
+        from ..datasources.errors import ConfigError
+
+        cfg_store = DbConfigStore(conn)
+        store = DbDatasetDemandStore(conn)
+        try:
+            rec = validate_dataset_demand_payload(body.model_dump(), config_store=cfg_store)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            with conn.transaction():
+                saved = store.upsert(rec, actor=_identity.label)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return saved.to_api_dict()
+
+    @app.delete("/admin/v1/dataset-demands/{dataset_id}")
+    def delete_dataset_demand(
+        dataset_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)
+    ):
+        from ..datasources.dataset_demand_store import DbDatasetDemandStore
+
+        store = DbDatasetDemandStore(conn)
+        with conn.transaction():
+            deleted = store.delete(dataset_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="dataset demand not found")
+        return {"deleted": True, "dataset_id": dataset_id}
 
     return app

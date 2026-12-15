@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import pytest
+
+from transducer_ingest.datasources.dataset_demand_store import (
+    validate_dataset_demand_payload,
+    validate_filter_definition,
+)
+from transducer_ingest.datasources.errors import ConfigError
+
+
+class FakeConfigStore:
+    def __init__(self, rec):
+        self.rec = rec
+
+    def get(self, config_id):
+        if self.rec and self.rec.config_id == config_id:
+            return self.rec
+        return None
+
+
+class FakeCfg:
+    def __init__(self, config_id="mace-example", enabled=True):
+        self.config_id = config_id
+        self.enabled = enabled
+        self.name = "MACE"
+        self.metadata = {}
+
+    def to_source_dict(self):
+        return {
+            "version": 2,
+            "source": {"id": self.config_id, "name": self.name, "api_name": "mace_webcomm", "enabled": self.enabled},
+            "endpoint": {
+                "api_name": "mace_webcomm",
+                "protocol": "https",
+                "connector": {"type": "http_pull", "engine": "python_httpx", "base_url": "https://x"},
+                "auth": {"type": "basic", "username": "env:U", "password": "env:P"},
+                "credential_schema": {"type": "basic", "required_fields": ["username", "password"]},
+                "capabilities": [
+                    {"id": "download_window", "kind": "pull_window", "method": "GET", "path": "/download", "side_effects": False, "replayable": True, "enabled": True}
+                ],
+                "request": {"params": {}},
+                "response": {"format": "csv"},
+                "provenance": {"source_type": "instrument_continuous", "location_code": "SC-2560", "default_timezone": "America/New_York"},
+            },
+            "transform": {
+                "type": "mace_webcomm_csv",
+                "input_schema": "mace_webcomm_csv_v1",
+                "input": {},
+                "identity": {"source_event_key": "a", "source_record_key": "b", "observation_key": "c"},
+                "target": {"kind": "observation_result"},
+                "mappings": [
+                    {"target": "observed_at", "source": {"column": "DateTime"}, "required": True},
+                    {"target": "location_code", "const": "SC-2560", "required": True},
+                    {"target": "parameter", "const": "LEVEL", "required": True},
+                    {"target": "unit", "const": "m", "required": True},
+                    {"target": "value", "source": {"column": "Level"}, "required": True},
+                ],
+            },
+        }
+
+
+def _payload(**overrides):
+    base = {
+        "dataset_id": "ds-level-hourly",
+        "name": "SC-2560 Level hourly",
+        "enabled": True,
+        "target_source_id": "mace-example",
+        "target_capability_id": "download_window",
+        "refresh_interval_hours": 1,
+        "aggregation_method": "mean",
+        "aggregation_window": {"size": 1, "unit": "hour"},
+        "filter_definition": [
+            {"field": "location_code", "op": "eq", "value": "SC-2560"},
+            {"field": "parameter", "op": "eq", "value": "LEVEL"},
+        ],
+    }
+    base.update(overrides)
+    return base
+
+
+def test_validate_dataset_demand_payload_ok():
+    rec = validate_dataset_demand_payload(_payload(), config_store=FakeConfigStore(FakeCfg()))
+    assert rec.dataset_id == "ds-level-hourly"
+    assert rec.refresh_interval_hours == 1
+    assert rec.aggregation_window["unit"] == "hour"
+    assert rec.filter_definition[0]["field"] == "location_code"
+
+
+def test_validate_rejects_non_hour_increment():
+    with pytest.raises(ConfigError) as exc:
+        validate_dataset_demand_payload(_payload(refresh_interval_hours=0))
+    assert "refresh_interval_hours" in str(exc.value)
+
+
+def test_validate_rejects_bad_aggregation_method():
+    with pytest.raises(ConfigError) as exc:
+        validate_dataset_demand_payload(_payload(aggregation_method="median"))
+    assert "aggregation_method" in str(exc.value)
+
+
+def test_validate_rejects_bad_window_unit():
+    with pytest.raises(ConfigError) as exc:
+        validate_dataset_demand_payload(_payload(aggregation_window={"size": 5, "unit": "week"}))
+    assert "aggregation_window.unit" in str(exc.value)
+
+
+def test_validate_rejects_noncanonical_filter_field():
+    with pytest.raises(ConfigError) as exc:
+        validate_filter_definition([{"field": "serial", "op": "eq", "value": "x"}])
+    assert "canonical" in str(exc.value)
+
+
+def test_validate_rejects_missing_target_capability():
+    with pytest.raises(ConfigError) as exc:
+        validate_dataset_demand_payload(_payload(target_capability_id="nope"), config_store=FakeConfigStore(FakeCfg()))
+    assert "target_capability_id" in str(exc.value)
+
+
+def test_validate_rejects_disabled_source():
+    with pytest.raises(ConfigError) as exc:
+        validate_dataset_demand_payload(_payload(), config_store=FakeConfigStore(FakeCfg(enabled=False)))
+    assert "disabled" in str(exc.value)

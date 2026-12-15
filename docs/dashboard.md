@@ -109,6 +109,13 @@ unaffected. Do not add `cdn.jsdelivr.net` to `connect-src`.
 State is one JSON file on the `dashboard_state` volume. It is deliberately not
 in PostgreSQL.
 
+> **Planned (tickets 015-019):** Datasets will evolve from UI-only subset definitions into
+> DB-backed demand declarations that drive external API pull planning/materialization.
+> Planned dataset fields include target API endpoint/capability, refresh frequency (1-hour
+> increments), aggregation method, aggregation window size, and downstream filter definitions
+> evaluated against canonical DB schema. Dataset filtering remains downstream of main DB/cache
+> materialization; scheduler pulls are planned from dataset demand declarations only.
+
 ```json
 {
   "version": 5,
@@ -707,6 +714,8 @@ Manual browser checklist:
 
 ## 9. Boundaries
 
+Current (implemented):
+
 - No changes to `transducer.logger`, `location`, `series`, `reading`,
   `import_file`, or `ingest.job`.
 - No dashboard state in PostgreSQL.
@@ -714,3 +723,9 @@ Manual browser checklist:
 - No new user/password system; read API keys remain the credential.
 - No personal scenes or editor allowlist in the MVP; scenes are shared.
 - One uvicorn worker; concurrent layout edits are last-write-wins.
+
+Planned/in-progress update (tickets 015-019):
+
+- Ticket 016 (implemented): dataset demand definitions now have a durable DB-backed control-plane table (`ingest.dataset_demand`) and admin API CRUD (`/admin/v1/dataset-demands`) for scheduler/planner use. This is the authoritative demand source.
+- Dashboard scenes/UI preferences remain file-backed for now; legacy JSON `state.datasets` remains UI-only/compat until ticket 019 wires UI to DB-backed demand.
+- Dataset-driven API pull planning/scheduling is backend/control-plane behavior; dashboard remains a management/visibility surface, not a secret-bearing API caller.
