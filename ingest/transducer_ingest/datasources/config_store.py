@@ -27,14 +27,22 @@ class DatasourceConfigRecord:
     updated_by: str | None = None
 
     def to_source_dict(self) -> dict[str, Any]:
+        meta = dict(self.metadata or {})
+        source_meta = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+        source: dict[str, Any] = {
+            "id": self.config_id,
+            "name": self.name,
+            "enabled": self.enabled,
+        }
+        # Preserve v2/catalog metadata when present.
+        for k in ("api_name", "owner", "description", "tags", "metadata"):
+            if k in source_meta:
+                source[k] = source_meta[k]
+            elif k in meta and k != "source":
+                source[k] = meta[k]
         return {
-            "version": 1,
-            "source": {
-                "id": self.config_id,
-                "name": self.name,
-                "enabled": self.enabled,
-                **(self.metadata or {}),
-            },
+            "version": int(self.version or 1),
+            "source": source,
             "endpoint": self.endpoint_config,
             "transform": self.transform_config,
         }

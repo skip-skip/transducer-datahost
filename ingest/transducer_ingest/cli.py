@@ -237,6 +237,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     source_load.add_argument("--json", action="store_true", help="Emit JSON")
 
+    scheduler = subparsers.add_parser(
+        "scheduler",
+        help="Plan/execute datasource pulls from active dataset demand definitions",
+    )
+    scheduler.add_argument("--once", action="store_true", help="Run one scheduler tick and exit")
+    scheduler.add_argument("--dry-run", action="store_true", help="Plan due jobs without executing pulls")
+    scheduler.add_argument("--limit", type=int, default=None, help="Max jobs to execute this tick")
+    scheduler.add_argument("--json", action="store_true", help="Emit JSON")
+
     return parser
 
 
@@ -260,6 +269,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "source":
         return _run_source(args)
+
+    if args.command == "scheduler":
+        return _run_scheduler(args)
 
     return _run_ingest(args)
 
@@ -419,6 +431,36 @@ def _render_summary(summary, console, *, show_all: bool, since) -> None:
             f"{EXPECTED['unique_samples']:,} unique samples, "
             f"{EXPECTED['compensated_files']:,} compensated files"
         )
+
+
+def _run_scheduler(args) -> int:
+    from .datasources.scheduler import run_demand_scheduler_once
+    from .db import connect
+
+    if not args.once:
+        print("scheduler currently supports --once (daemon loop is a follow-up)", file=sys.stderr)
+        return 2
+    try:
+        conn = connect()
+    except Exception as exc:
+        print(f"database connection failed: {exc}", file=sys.stderr)
+        return 2
+    try:
+        result = run_demand_scheduler_once(conn, dry_run=args.dry_run, limit=args.limit).to_dict()
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"planned={len(result['planned'])} executed={len(result['executed'])} skipped={len(result['skipped'])} dry_run={args.dry_run}"
+        )
+        for item in result["executed"]:
+            print(f"- {item.get('status')} dataset={item.get('dataset_id')} source={item.get('source_id')} window={item.get('window')}")
+        for item in result["skipped"]:
+            if item.get("reason") not in {"not_due"}:
+                print(f"- skip {item.get('reason')} dataset={item.get('dataset_id')} source={item.get('source_id')}")
+    return 0
 
 
 def _run_source(args) -> int:
