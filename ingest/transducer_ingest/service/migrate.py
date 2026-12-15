@@ -46,6 +46,12 @@ ROLES = (
         "READ_PASSWORD",
         "pg_catalog, observation, transducer",
     ),
+    (
+        "transducer_dashboard",
+        "DASHBOARD_DB_USER",
+        "DASHBOARD_DB_PASSWORD",
+        "pg_catalog, dashboard_auth",
+    ),
 )
 
 

@@ -1,20 +1,86 @@
-"""Signed read-token session shared by FastAPI and the Panel application."""
+"""Dashboard local auth: password hashing, sessions, CSRF, and DB user store."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import os
+import secrets
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 COOKIE_NAME = "transducer_dashboard"
 COOKIE_SALT = "transducer-dashboard-session"
+CSRF_COOKIE_NAME = "transducer_dashboard_csrf"
+CSRF_FORM_FIELD = "csrf_token"
+
+
+def normalize_email(email: str) -> str:
+    return (email or "").strip().lower()
+
+
+def hash_password(password: str) -> str:
+    """Hash password with Argon2id. Never store plaintext."""
+    try:
+        from argon2 import PasswordHasher
+
+        return PasswordHasher().hash(password)
+    except Exception:
+        # Fallback for constrained test/dev envs without argon2-cffi installed.
+        # Format is explicit so verification can reject unknown schemes.
+        salt = os.urandom(16)
+        dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+        return "scrypt$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(dk).decode()
+
+
+def verify_password(password_hash: str, password: str) -> bool:
+    if not password_hash:
+        return False
+    if password_hash.startswith("$argon2"):
+        try:
+            from argon2 import PasswordHasher
+            from argon2.exceptions import VerificationError, VerifyMismatchError
+
+            try:
+                return PasswordHasher().verify(password_hash, password)
+            except (VerificationError, VerifyMismatchError):
+                return False
+        except Exception:
+            return False
+    if password_hash.startswith("scrypt$"):
+        try:
+            _, salt_b64, dk_b64 = password_hash.split("$", 2)
+            salt = base64.b64decode(salt_b64.encode())
+            expected = base64.b64decode(dk_b64.encode())
+            actual = hashlib.scrypt(
+                password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32
+            )
+            return hmac.compare_digest(actual, expected)
+        except Exception:
+            return False
+    return False
 
 
 @dataclass(frozen=True)
 class Session:
-    label: str
-    token: str
+    user_id: int
+    email: str
+    role: str
+    session_version: int
+
+    @property
+    def label(self) -> str:
+        # Back-compat for UI/state code keyed by label.
+        return f"user:{self.user_id}"
+
+    @property
+    def is_owner(self) -> bool:
+        return self.role == "owner"
 
 
 class SessionCodec:
@@ -24,8 +90,15 @@ class SessionCodec:
         self._serializer = URLSafeTimedSerializer(secret_key, salt=COOKIE_SALT)
         self._max_age = max_age
 
-    def dump(self, label: str, token: str) -> str:
-        return self._serializer.dumps({"label": label, "token": token})
+    def dump(self, *, user_id: int, email: str, role: str, session_version: int) -> str:
+        return self._serializer.dumps(
+            {
+                "uid": int(user_id),
+                "email": email,
+                "role": role,
+                "sv": int(session_version),
+            }
+        )
 
     def load(self, raw: str | None) -> Session | None:
         if not raw:
@@ -36,13 +109,220 @@ class SessionCodec:
             return None
         if not isinstance(payload, dict):
             return None
-        label = payload.get("label")
-        token = payload.get("token")
-        if not isinstance(label, str) or not label:
+        # Back-compat: old token sessions are ignored (force re-login).
+        uid = payload.get("uid")
+        email = payload.get("email")
+        role = payload.get("role")
+        sv = payload.get("sv", 1)
+        if not isinstance(uid, int) or uid <= 0:
             return None
-        if not isinstance(token, str) or not token:
+        if not isinstance(email, str) or not email:
             return None
-        return Session(label=label, token=token)
+        if role not in {"owner", "editor"}:
+            return None
+        if not isinstance(sv, int) or sv < 1:
+            return None
+        return Session(user_id=uid, email=email, role=role, session_version=sv)
 
     def from_cookies(self, cookies: Mapping[str, str]) -> Session | None:
         return self.load(cookies.get(COOKIE_NAME))
+
+
+def new_csrf_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def csrf_tokens_match(cookie_token: str | None, form_token: str | None) -> bool:
+    if not cookie_token or not form_token:
+        return False
+    return hmac.compare_digest(cookie_token, form_token)
+
+
+class LoginRateLimiter:
+    """Simple in-memory login limiter (best-effort; per-process)."""
+
+    def __init__(self, *, max_attempts: int, window_seconds: int) -> None:
+        self.max_attempts = max(1, max_attempts)
+        self.window_seconds = max(1, window_seconds)
+        self._events: dict[str, list[float]] = {}
+
+    def _prune(self, key: str, now: float) -> list[float]:
+        events = [t for t in self._events.get(key, []) if now - t < self.window_seconds]
+        self._events[key] = events
+        return events
+
+    def check(self, key: str) -> bool:
+        now = time.monotonic()
+        return len(self._prune(key, now)) < self.max_attempts
+
+    def record_failure(self, key: str) -> None:
+        now = time.monotonic()
+        events = self._prune(key, now)
+        events.append(now)
+        self._events[key] = events
+
+    def clear(self, key: str) -> None:
+        self._events.pop(key, None)
+
+
+class DashboardAuthStore:
+    """DB-backed dashboard users. Uses psycopg lazily."""
+
+    def __init__(self, dsn: str):
+        self.dsn = dsn
+
+    def _connect(self):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        return psycopg.connect(self.dsn, row_factory=dict_row)
+
+    def count_users(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS n FROM dashboard_auth.user_account").fetchone()
+        return int(row["n"] if row else 0)
+
+    def count_owners(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n
+                  FROM dashboard_auth.user_account
+                 WHERE role='owner' AND is_active=true
+                """
+            ).fetchone()
+        return int(row["n"] if row else 0)
+
+    def get_by_email(self, email: str) -> dict[str, Any] | None:
+        norm = normalize_email(email)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT user_id, email, email_normalized, password_hash, role, is_active,
+                       must_change_password, session_version, created_at, updated_at, last_login_at
+                  FROM dashboard_auth.user_account
+                 WHERE email_normalized = %s
+                """,
+                (norm,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_by_id(self, user_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT user_id, email, email_normalized, password_hash, role, is_active,
+                       must_change_password, session_version, created_at, updated_at, last_login_at
+                  FROM dashboard_auth.user_account
+                 WHERE user_id = %s
+                """,
+                (int(user_id),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def create_user(
+        self,
+        *,
+        email: str,
+        password: str,
+        role: str,
+        created_by: str | None = None,
+        must_change_password: bool = False,
+    ) -> dict[str, Any]:
+        norm = normalize_email(email)
+        if not norm or "@" not in norm:
+            raise ValueError("A valid email address is required")
+        if role not in {"owner", "editor"}:
+            raise ValueError("Role must be owner or editor")
+        if not password or len(password) < 12:
+            raise ValueError("Password must be at least 12 characters")
+        pw_hash = hash_password(password)
+        with self._connect() as conn, conn.transaction():
+            row = conn.execute(
+                """
+                INSERT INTO dashboard_auth.user_account
+                    (email, email_normalized, password_hash, role, is_active,
+                     must_change_password, created_by)
+                VALUES (%s, %s, %s, %s, true, %s, %s)
+                RETURNING user_id, email, email_normalized, role, is_active, must_change_password,
+                          session_version, created_at, updated_at, last_login_at
+                """,
+                (email.strip(), norm, pw_hash, role, must_change_password, created_by),
+            ).fetchone()
+        return dict(row)  # type: ignore[arg-type]
+
+    def authenticate(self, email: str, password: str) -> dict[str, Any] | None:
+        user = self.get_by_email(email)
+        if user is None or not user.get("is_active"):
+            # dummy verify to reduce timing leak on unknown user
+            verify_password("scrypt$AA==$AA==", password or "")
+            return None
+        if not verify_password(str(user.get("password_hash") or ""), password or ""):
+            return None
+        with self._connect() as conn, conn.transaction():
+            conn.execute(
+                """
+                UPDATE dashboard_auth.user_account
+                   SET last_login_at = now(), updated_at = now()
+                 WHERE user_id=%s
+                """,
+                (user["user_id"],),
+            )
+            row = conn.execute(
+                """
+                SELECT user_id, email, email_normalized, role, is_active,
+                       must_change_password, session_version
+                  FROM dashboard_auth.user_account WHERE user_id=%s
+                """,
+                (user["user_id"],),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT user_id, email, role, is_active, must_change_password,
+                       created_at, updated_at, last_login_at
+                  FROM dashboard_auth.user_account
+                 ORDER BY role DESC, email_normalized
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_role(self, user_id: int, role: str) -> None:
+        if role not in {"owner", "editor"}:
+            raise ValueError("Role must be owner or editor")
+        with self._connect() as conn, conn.transaction():
+            conn.execute(
+                """
+                UPDATE dashboard_auth.user_account
+                   SET role=%s, updated_at=now(), session_version=session_version+1
+                 WHERE user_id=%s
+                """,
+                (role, int(user_id)),
+            )
+
+    def set_active(self, user_id: int, active: bool) -> None:
+        with self._connect() as conn, conn.transaction():
+            conn.execute(
+                """
+                UPDATE dashboard_auth.user_account
+                   SET is_active=%s, updated_at=now(), session_version=session_version+1
+                 WHERE user_id=%s
+                """,
+                (bool(active), int(user_id)),
+            )
+
+
+def bootstrap_owner_if_needed(store: DashboardAuthStore, *, email: str, password: str) -> bool:
+    """Create owner only when there are no users. Do not overwrite existing accounts."""
+    if store.count_users() > 0:
+        return False
+    if not email or not password:
+        raise RuntimeError(
+            "No dashboard users exist. Set DASHBOARD_OWNER_EMAIL and DASHBOARD_OWNER_PASSWORD "
+            "(or DASHBOARD_OWNER_PASSWORD_FILE) to bootstrap the initial owner account."
+        )
+    store.create_user(email=email, password=password, role="owner", created_by="bootstrap")
+    return True

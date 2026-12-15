@@ -38,6 +38,7 @@ services:
       UPLOAD_PASSWORD: ${UPLOAD_PASSWORD:?set UPLOAD_PASSWORD in .env}
       INGEST_PASSWORD: ${INGEST_PASSWORD:?set INGEST_PASSWORD in .env}
       READ_PASSWORD: ${READ_PASSWORD:?set READ_PASSWORD in .env}
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:?set DASHBOARD_DB_PASSWORD in .env}
       # No trust entries: host and local connections both use SCRAM.
       POSTGRES_HOST_AUTH_METHOD: scram-sha-256
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
@@ -83,6 +84,8 @@ services:
       INGEST_PASSWORD: ${INGEST_PASSWORD:?set INGEST_PASSWORD in .env}
       READ_USER: ${READ_USER:-transducer_read}
       READ_PASSWORD: ${READ_PASSWORD:?set READ_PASSWORD in .env}
+      DASHBOARD_DB_USER: ${DASHBOARD_DB_USER:-transducer_dashboard}
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:?set DASHBOARD_DB_PASSWORD in .env}
       MIGRATIONS_DIR: /app/db/migrations
     command: ["python", "-m", "transducer_ingest.service.migrate"]
     networks:
@@ -225,10 +228,11 @@ services:
     depends_on:
       read-api:
         condition: service_healthy
-    # Deliberately no POSTGRES_* variables: the dashboard has no database
-    # credentials. It talks to the read API and owns a JSON state volume.
+      postgres:
+        condition: service_healthy
     environment:
       READ_API_URL: http://read-api:8080
+      DASHBOARD_READ_API_TOKEN: ${DASHBOARD_READ_API_TOKEN:-${READ_API_TOKEN:-}}
       DASHBOARD_SECRET_KEY: ${DASHBOARD_SECRET_KEY:?set DASHBOARD_SECRET_KEY in .env}
       DASHBOARD_STATE_DIR: /var/lib/transducer-dashboard
       DASHBOARD_SESSION_MAX_AGE: ${DASHBOARD_SESSION_MAX_AGE:-28800}
@@ -236,6 +240,14 @@ services:
       DASHBOARD_MAX_POINTS: ${DASHBOARD_MAX_POINTS:-2000}
       DASHBOARD_MAX_RANGE_DAYS: ${DASHBOARD_MAX_RANGE_DAYS:-430}
       DASHBOARD_COOKIE_SECURE: ${DASHBOARD_COOKIE_SECURE:-true}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-transducer}
+      DASHBOARD_DB_USER: ${DASHBOARD_DB_USER:-transducer_dashboard}
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:?set DASHBOARD_DB_PASSWORD in .env}
+      DASHBOARD_OWNER_EMAIL: ${DASHBOARD_OWNER_EMAIL:-}
+      DASHBOARD_OWNER_PASSWORD: ${DASHBOARD_OWNER_PASSWORD:-}
+      DASHBOARD_OWNER_PASSWORD_FILE: ${DASHBOARD_OWNER_PASSWORD_FILE:-}
       SITE_TIMEZONE: ${SITE_TIMEZONE:-America/New_York}
     volumes:
       - dashboard_state:/var/lib/transducer-dashboard

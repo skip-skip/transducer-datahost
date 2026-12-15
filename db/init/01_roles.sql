@@ -16,6 +16,7 @@
 \getenv upload_password UPLOAD_PASSWORD
 \getenv ingest_password INGEST_PASSWORD
 \getenv read_password READ_PASSWORD
+\getenv dashboard_password DASHBOARD_DB_PASSWORD
 
 -- Treat an unset environment variable as empty so the check below produces a
 -- clear error rather than an undefined-variable syntax error.
@@ -31,18 +32,23 @@
 \else
   \set read_password ''
 \endif
+\if :{?dashboard_password}
+\else
+  \set dashboard_password ''
+\endif
 
 SELECT (
     :'upload_password' = ''
     OR :'ingest_password' = ''
     OR :'read_password' = ''
+    OR :'dashboard_password' = ''
 ) AS missing_password \gset
 
 \if :missing_password
   DO $$
   BEGIN
       RAISE EXCEPTION
-          'UPLOAD_PASSWORD, INGEST_PASSWORD, and READ_PASSWORD must all be set and non-empty before database initialization';
+          'UPLOAD_PASSWORD, INGEST_PASSWORD, READ_PASSWORD, and DASHBOARD_DB_PASSWORD must all be set and non-empty before database initialization';
   END
   $$;
 \endif
@@ -61,6 +67,9 @@ BEGIN
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'transducer_read') THEN
         CREATE ROLE transducer_read;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'transducer_dashboard') THEN
+        CREATE ROLE transducer_dashboard;
     END IF;
 END
 $$;
@@ -92,11 +101,21 @@ ALTER ROLE transducer_read
          NOBYPASSRLS
          PASSWORD :'read_password';
 
+ALTER ROLE transducer_dashboard
+    WITH LOGIN
+         NOSUPERUSER
+         NOCREATEDB
+         NOCREATEROLE
+         NOREPLICATION
+         NOBYPASSRLS
+         PASSWORD :'dashboard_password';
+
 -- Resolve unqualified names in the application schemas, never in public.
 -- The upload role only sees the ingest queue; the worker sees the legacy and
 -- observation domain tables plus the queue; readers see both curated schemas.
 ALTER ROLE transducer_upload SET search_path = pg_catalog, ingest;
 ALTER ROLE transducer_ingest SET search_path = pg_catalog, observation, transducer, ingest;
 ALTER ROLE transducer_read SET search_path = pg_catalog, observation, transducer;
+ALTER ROLE transducer_dashboard SET search_path = pg_catalog, dashboard_auth;
 
 COMMIT;

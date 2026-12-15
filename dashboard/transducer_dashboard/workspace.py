@@ -769,7 +769,7 @@ class DashboardShell:
             self._catalog_error = "the read API client has no template endpoint"
             return
         try:
-            payload = fetch(self.session.token)
+            payload = fetch(self.settings.read_api_token)
             self._catalog = chart_templates.parse_catalog(payload)
             self._catalog_error = None
         except ReadApiError as exc:
@@ -1914,7 +1914,7 @@ class DashboardShell:
         )
 
     def _render_header(self) -> pn.Row:
-        label = html.escape(self.session.label)
+        label = html.escape(getattr(self.session, "email", self.session.label))
         scene = (
             scenes.find_scene(self._state, self._selected_scene_id)
             if self._selected_scene_id is not None
@@ -1971,6 +1971,7 @@ class DashboardShell:
             f'<span class="td-muted" style="{MUTED_STYLE}">'
             f"Signed in as {label}</span>"
             '<form method="post" action="logout" style="margin:0">'
+            f'<input type="hidden" name="csrf_token" value="{html.escape(pn.state.cookies.get("transducer_dashboard_csrf",""))}">' 
             '<button type="submit">Sign out</button></form>'
             "</div>",
             sizing_mode="stretch_width",
@@ -2590,7 +2591,7 @@ class DashboardShell:
                 limit = 1000
                 while offset < DATASET_PROBE_ROWS:
                     payload = readings(
-                        self.session.token,
+                        self.settings.read_api_token,
                         start=start.isoformat(),
                         end=end.isoformat(),
                         limit=min(limit, DATASET_PROBE_ROWS - offset),
@@ -2887,7 +2888,7 @@ class DashboardShell:
             raise ReadApiError(501, "read client does not support readings export")
 
         while True:
-            payload = readings(self.session.token, offset=offset, limit=limit, **params)
+            payload = readings(self.settings.read_api_token, offset=offset, limit=limit, **params)
             rows = payload.get("data", []) if isinstance(payload, dict) else []
             if not isinstance(rows, list) or not rows:
                 break
@@ -3348,12 +3349,12 @@ class DashboardShell:
             ):
                 _template, payload = template_payload
                 document = render_bokeh(
-                    self.session.token, params=params, payload=payload
+                    self.settings.read_api_token, params=params, payload=payload
                 )
             elif render_template is not None and template_payload is not None:
                 _template, payload = template_payload
                 image = render_template(
-                    self.session.token, params=params, payload=payload
+                    self.settings.read_api_token, params=params, payload=payload
                 )
             else:
                 legacy_params = dict(params)
@@ -3365,7 +3366,7 @@ class DashboardShell:
                 if color is not None:
                     legacy_params["group_by"] = color
                 image = self.client.chart_png(
-                    self.session.token, params=legacy_params
+                    self.settings.read_api_token, params=legacy_params
                 )
         except ReadApiError as exc:
             return chart_placeholder(
@@ -3417,7 +3418,7 @@ class DashboardShell:
         params, _start, _end = query
         _template, payload = template_payload
         try:
-            data = inspect(self.session.token, params=params, payload=payload)
+            data = inspect(self.settings.read_api_token, params=params, payload=payload)
         except ReadApiError:
             return LEGEND_CHANNELS
         available = data.get("channels") if isinstance(data, dict) else None
@@ -3479,7 +3480,7 @@ class DashboardShell:
         )
         try:
             image = render_legend(
-                self.session.token, params=params, payload=payload
+                self.settings.read_api_token, params=params, payload=payload
             )
         except ReadApiError as exc:
             return chart_placeholder(

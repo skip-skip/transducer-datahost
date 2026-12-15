@@ -1,11 +1,8 @@
 """FastAPI service hosting the Panel dashboard over the read-only transducer API.
 
-The service holds no database credentials. It authenticates the browser with a
-read API token, forwards that token on every read API call, and persists only
-its own layout state as a JSON file on a Docker volume.
-
-FastAPI owns login, logout, health, and the security headers. The dashboard UI is
-a HoloViz Panel application mounted at the root of the same process.
+The service authenticates dashboard users with local email/password accounts.
+After login it uses a server-side service token to call the read-only API.
+Dashboard UI state is stored as JSON on a Docker volume.
 """
 
 from __future__ import annotations
@@ -17,10 +14,21 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from panel.io.fastapi import add_applications
 
-from .auth import COOKIE_NAME, Session, SessionCodec
+from .auth import (
+    COOKIE_NAME,
+    CSRF_COOKIE_NAME,
+    CSRF_FORM_FIELD,
+    DashboardAuthStore,
+    LoginRateLimiter,
+    Session,
+    SessionCodec,
+    bootstrap_owner_if_needed,
+    csrf_tokens_match,
+    new_csrf_token,
+)
 from .notifications import ChangeBroker
 from .panel_app import create_panel_app
-from .read_client import ReadApiError, ReadClient
+from .read_client import ReadClient
 from .settings import DashboardSettings, SettingsError
 from .state import StateStore
 
@@ -37,38 +45,21 @@ _CSP_TEMPLATE = (
     "form-action 'self'; "
     "object-src 'none'"
 )
-
 CSP_STRICT = _CSP_TEMPLATE.format(script_src="'self' 'unsafe-inline'")
-
-# Panel's GridStack layout is a ReactiveHTML component: Panel compiles its
-# scripts with ``new Function``, which CSP only permits under 'unsafe-eval'.
-# The bundled es-module-shims executes the Panel runtime's ES modules from blob
-# URLs, which needs ``blob:`` in script-src. ADR-028 records the sign-off and
-# mitigations.
-CSP_PANEL = _CSP_TEMPLATE.format(
-    script_src="'self' 'unsafe-inline' 'unsafe-eval' blob:"
-)
+CSP_PANEL = _CSP_TEMPLATE.format(script_src="'self' 'unsafe-inline' 'unsafe-eval' blob:")
 
 
 def _csp_for(request: Request) -> str:
-    """Return the policy for the response to ``request``.
-
-    The Panel document and its static assets get the relaxed policy; every
-    other route keeps the strict one, so a route added later cannot inherit
-    ``'unsafe-eval'`` by accident.
-    """
     path = request.scope.get("path", "/")
     root_path = request.scope.get("root_path", "")
     if root_path and path.startswith(root_path):
-        # uvicorn prepends --root-path to scope["path"] even though the proxy
-        # already stripped the prefix, so compare against the route path.
         path = path[len(root_path) :] or "/"
     if path == "/" or path.startswith("/static/"):
         return CSP_PANEL
     return CSP_STRICT
 
 
-def _login_page(error: str | None) -> str:
+def _login_page(error: str | None, *, csrf_token: str) -> str:
     alert = ""
     if error:
         alert = f'<p class="error" role="alert">{html.escape(error)}</p>'
@@ -77,13 +68,13 @@ def _login_page(error: str | None) -> str:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Sign in · Transducer dashboard</title>
+  <title>Sign in - Transducer dashboard</title>
   <style>
     body {{ margin: 0; font-family: system-ui, sans-serif; background: #f5f6f8; color: #1d2433; }}
     main {{ max-width: 26rem; margin: 12vh auto; padding: 2rem; background: #fff;
             border: 1px solid #d8dde6; border-radius: 0.5rem; }}
     h1 {{ margin-top: 0; font-size: 1.4rem; }}
-    label {{ display: block; margin-bottom: 0.4rem; font-weight: 600; }}
+    label {{ display: block; margin: 0.8rem 0 0.4rem; font-weight: 600; }}
     input {{ box-sizing: border-box; width: 100%; padding: 0.6rem; font: inherit;
              border: 1px solid #9aa4b5; border-radius: 0.3rem; }}
     button {{ margin-top: 1rem; padding: 0.6rem 1.2rem; font: inherit; cursor: pointer; }}
@@ -93,11 +84,14 @@ def _login_page(error: str | None) -> str:
 <body>
   <main>
     <h1>Transducer dashboard</h1>
-    <p>Sign in with a read API token.</p>
+    <p>Sign in with your dashboard account.</p>
     {alert}
     <form method="post" action="login">
-      <label for="token">Read API token</label>
-      <input id="token" name="token" type="password" autocomplete="off" required autofocus>
+      <input type="hidden" name="{CSRF_FORM_FIELD}" value="{html.escape(csrf_token)}">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="username" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
       <button type="submit">Sign in</button>
     </form>
   </main>
@@ -113,15 +107,21 @@ def _dashboard_url(request: Request) -> str:
 def create_app(
     settings: DashboardSettings | None = None,
     read_client: ReadClient | None = None,
+    auth_store: DashboardAuthStore | None = None,
 ) -> FastAPI:
     settings = settings or DashboardSettings.from_env()
-    client = read_client or ReadClient(
-        settings.read_api_url, timeout=settings.request_timeout
-    )
+    client = read_client or ReadClient(settings.read_api_url, timeout=settings.request_timeout)
     store = StateStore(settings.state_dir)
     store.ensure()
 
+    auth = auth_store or DashboardAuthStore(settings.db_dsn())
+    bootstrap_owner_if_needed(auth, email=settings.owner_email, password=settings.owner_password)
+
     codec = SessionCodec(settings.secret_key, settings.session_max_age)
+    limiter = LoginRateLimiter(
+        max_attempts=settings.login_rate_limit_max_attempts,
+        window_seconds=settings.login_rate_limit_window_seconds,
+    )
     change_broker = ChangeBroker()
 
     app = FastAPI(
@@ -132,12 +132,8 @@ def create_app(
         openapi_url=None,
     )
 
-    # Panel is mounted before the security middleware so that the middleware
-    # wraps both FastAPI and Panel responses. FastAPI routes declared below take
-    # precedence over the Panel application for paths such as /login and
-    # /health.
     add_applications(
-        {"/": create_panel_app(settings, codec, store, client, change_broker)},
+        {"/": create_panel_app(settings, codec, store, client, change_broker, auth)},
         app=app,
         title="Transducer dashboard",
         location=False,
@@ -147,7 +143,36 @@ def create_app(
         return request.scope.get("root_path") or "/"
 
     def read_session(request: Request) -> Session | None:
-        return codec.from_cookies(request.cookies)
+        sess = codec.from_cookies(request.cookies)
+        if sess is None:
+            return None
+        # Validate against DB so deactivation/role/session_version changes take effect.
+        user = auth.get_by_id(sess.user_id)
+        if user is None or not user.get("is_active"):
+            return None
+        if int(user.get("session_version") or 0) != sess.session_version:
+            return None
+        if str(user.get("role")) not in {"owner", "editor"}:
+            return None
+        return Session(
+            user_id=int(user["user_id"]),
+            email=str(user["email"]),
+            role=str(user["role"]),
+            session_version=int(user["session_version"]),
+        )
+
+    def ensure_csrf_cookie(request: Request, response: Response, token: str | None = None) -> str:
+        token = token or request.cookies.get(CSRF_COOKIE_NAME) or new_csrf_token()
+        response.set_cookie(
+            CSRF_COOKIE_NAME,
+            token,
+            max_age=settings.session_max_age,
+            httponly=False,
+            secure=settings.cookie_secure,
+            samesite="lax",
+            path=cookie_path(request),
+        )
+        return token
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Response:
@@ -158,46 +183,94 @@ def create_app(
         response.headers.setdefault("Content-Security-Policy", _csp_for(request))
         return response
 
-    # -- authentication ----------------------------------------------------
-
     @app.get("/login", name="login_page", response_class=HTMLResponse)
     def login_page(request: Request) -> Response:
         if read_session(request) is not None:
             return RedirectResponse(_dashboard_url(request), status_code=303)
-        return HTMLResponse(_login_page(None))
+        csrf = request.cookies.get(CSRF_COOKIE_NAME) or new_csrf_token()
+        resp = HTMLResponse(_login_page(None, csrf_token=csrf))
+        ensure_csrf_cookie(request, resp, csrf)
+        return resp
 
     @app.post("/login", name="login")
-    def login(request: Request, token: str = Form("")) -> Response:
-        token = token.strip()
-        if not token:
-            return HTMLResponse(
-                _login_page("Enter a read API token."), status_code=400
+    def login(
+        request: Request,
+        email: str = Form(""),
+        password: str = Form(""),
+        csrf_token: str = Form("", alias=CSRF_FORM_FIELD),
+    ) -> Response:
+        cookie_csrf = request.cookies.get(CSRF_COOKIE_NAME)
+        if not csrf_tokens_match(cookie_csrf, csrf_token):
+            csrf = cookie_csrf or new_csrf_token()
+            resp = HTMLResponse(
+                _login_page("Invalid sign-in request. Please try again.", csrf_token=csrf),
+                status_code=400,
             )
-        try:
-            label = client.whoami(token)
-        except ReadApiError as exc:
-            status = 401 if exc.status_code == 401 else 502
-            return HTMLResponse(_login_page(exc.detail), status_code=status)
+            ensure_csrf_cookie(request, resp, csrf)
+            return resp
 
+        email_norm = (email or "").strip().lower()
+        ip = request.client.host if request.client else "unknown"
+        key = f"{ip}|{email_norm}"
+        if not limiter.check(key) or not limiter.check(ip):
+            csrf = cookie_csrf or new_csrf_token()
+            resp = HTMLResponse(
+                _login_page(
+                    "Too many sign-in attempts. Please wait and try again.", csrf_token=csrf
+                ),
+                status_code=429,
+            )
+            ensure_csrf_cookie(request, resp, csrf)
+            return resp
+
+        user = auth.authenticate(email_norm, password)
+        if user is None:
+            limiter.record_failure(key)
+            limiter.record_failure(ip)
+            csrf = cookie_csrf or new_csrf_token()
+            resp = HTMLResponse(
+                _login_page("Invalid email or password.", csrf_token=csrf), status_code=401
+            )
+            ensure_csrf_cookie(request, resp, csrf)
+            return resp
+
+        limiter.clear(key)
         response = RedirectResponse(_dashboard_url(request), status_code=303)
         response.set_cookie(
             COOKIE_NAME,
-            codec.dump(label, token),
+            codec.dump(
+                user_id=int(user["user_id"]),
+                email=str(user["email"]),
+                role=str(user["role"]),
+                session_version=int(user["session_version"]),
+            ),
             max_age=settings.session_max_age,
             httponly=True,
             secure=settings.cookie_secure,
-            samesite="strict",
+            samesite="lax",
+            path=cookie_path(request),
+        )
+        # rotate csrf token on login
+        response.set_cookie(
+            CSRF_COOKIE_NAME,
+            new_csrf_token(),
+            max_age=settings.session_max_age,
+            httponly=False,
+            secure=settings.cookie_secure,
+            samesite="lax",
             path=cookie_path(request),
         )
         return response
 
     @app.post("/logout", name="logout")
-    def logout(request: Request) -> Response:
+    def logout(request: Request, csrf_token: str = Form("", alias=CSRF_FORM_FIELD)) -> Response:
+        cookie_csrf = request.cookies.get(CSRF_COOKIE_NAME)
         response = RedirectResponse(request.url_for("login_page"), status_code=303)
         response.delete_cookie(COOKIE_NAME, path=cookie_path(request))
+        response.delete_cookie(CSRF_COOKIE_NAME, path=cookie_path(request))
+        # If CSRF is bad, still log out locally but do not error noisily.
+        _ = csrf_tokens_match(cookie_csrf, csrf_token)
         return response
-
-    # -- health ------------------------------------------------------------
 
     @app.get("/health", name="health")
     def health() -> dict[str, str]:
@@ -207,6 +280,7 @@ def create_app(
     app.state.read_client = client
     app.state.store = store
     app.state.session_codec = codec
+    app.state.auth_store = auth
     app.state.change_broker = change_broker
     return app
 

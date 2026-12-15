@@ -4,6 +4,8 @@ from transducer_dashboard.settings import DashboardSettings, SettingsError
 
 ENV_VARS = (
     "READ_API_URL",
+    "READ_API_TOKEN",
+    "DASHBOARD_READ_API_TOKEN",
     "DASHBOARD_SECRET_KEY",
     "DASHBOARD_STATE_DIR",
     "DASHBOARD_SESSION_MAX_AGE",
@@ -13,6 +15,15 @@ ENV_VARS = (
     "SITE_TIMEZONE",
     "DASHBOARD_COOKIE_SECURE",
     "DASHBOARD_REQUEST_TIMEOUT",
+    "DASHBOARD_DB_PASSWORD",
+    "DASHBOARD_DB_PASSWORD_FILE",
+    "DASHBOARD_OWNER_EMAIL",
+    "DASHBOARD_OWNER_PASSWORD",
+    "DASHBOARD_OWNER_PASSWORD_FILE",
+    "POSTGRES_HOST",
+    "POSTGRES_PORT",
+    "POSTGRES_DB",
+    "DASHBOARD_DB_USER",
 )
 
 
@@ -24,6 +35,8 @@ def clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_secret_is_required(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     clear_env(monkeypatch)
     monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
 
     with pytest.raises(SettingsError, match="DASHBOARD_SECRET_KEY"):
         DashboardSettings.from_env()
@@ -32,6 +45,8 @@ def test_secret_is_required(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 def test_secret_must_be_long_enough(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     clear_env(monkeypatch)
     monkeypatch.setenv("DASHBOARD_SECRET_KEY", "short")
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
     monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
 
     with pytest.raises(SettingsError, match="at least"):
@@ -41,6 +56,8 @@ def test_secret_must_be_long_enough(monkeypatch: pytest.MonkeyPatch, tmp_path) -
 def test_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     clear_env(monkeypatch)
     monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
     monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
 
     settings = DashboardSettings.from_env()
@@ -58,6 +75,8 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 def test_parses_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     clear_env(monkeypatch)
     monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
     monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("READ_API_URL", "http://read-api:9000/")
     monkeypatch.setenv("DASHBOARD_SESSION_MAX_AGE", "60")
@@ -78,11 +97,11 @@ def test_parses_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     assert settings.request_timeout == 5.0
 
 
-def test_max_range_days_must_be_positive(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
+def test_max_range_days_must_be_positive(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     clear_env(monkeypatch)
     monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
     monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("DASHBOARD_MAX_RANGE_DAYS", "0")
 
