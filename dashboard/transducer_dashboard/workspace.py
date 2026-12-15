@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import csv
 import html
+import logging
 import io
 import json
 from collections.abc import Mapping, Sequence
@@ -60,6 +61,7 @@ from .state import (
     LEGEND_CHANNELS,
     PAGE_DASHBOARDS,
     PAGE_DATASETS,
+    PAGE_USERS,
     PAGES,
     StateError,
     StateStore,
@@ -130,9 +132,7 @@ HEADER_CENTER_STYLE = (
     "justify-self:center;min-width:0;max-width:60vw;text-align:center;"
     "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"
 )
-HEADER_RIGHT_STYLE = (
-    "justify-self:end;display:flex;align-items:center;gap:0.75rem;"
-)
+HEADER_RIGHT_STYLE = "justify-self:end;display:flex;align-items:center;gap:0.75rem;"
 MUTED_STYLE = "color:#5b6472;"
 
 AGGREGATION_OPTIONS = {
@@ -156,7 +156,12 @@ PAGE_OPTIONS = {
     "Dashboards": PAGE_DASHBOARDS,
     "Datasets": PAGE_DATASETS,
 }
-PAGE_LABELS = {value: label for label, value in PAGE_OPTIONS.items()}
+PAGE_OPTIONS_OWNER = {
+    "Dashboards": PAGE_DASHBOARDS,
+    "Datasets": PAGE_DATASETS,
+    "Users": PAGE_USERS,
+}
+PAGE_LABELS = {value: label for label, value in PAGE_OPTIONS_OWNER.items()}
 
 
 # The legend host figure uses a fixed range that chart coordinates rarely land
@@ -182,9 +187,7 @@ class BokehChartView:
     pane: pn.pane.Bokeh
 
 
-def bokeh_chart_view(
-    item: Any, *, mapping: Mapping[str, str] | None = None
-) -> BokehChartView:
+def bokeh_chart_view(item: Any, *, mapping: Mapping[str, str] | None = None) -> BokehChartView:
     """Parse an API ``json_item`` payload and detach its native legends.
 
     The API serializes the model together with a temporary document. Panel
@@ -223,9 +226,7 @@ def bokeh_chart_view(
         plots=plots,
         legends=tuple(legends),
         mapping={
-            str(channel): str(column)
-            for channel, column in (mapping or {}).items()
-            if column
+            str(channel): str(column) for channel, column in (mapping or {}).items() if column
         },
         pane=pn.pane.Bokeh(root, sizing_mode="stretch_both"),
     )
@@ -254,14 +255,10 @@ def linked_legend_figure(
     from bokeh.plotting import figure
 
     hidden_columns = {
-        view.mapping[channel]
-        for channel in hidden_channels
-        if view.mapping.get(channel)
+        view.mapping[channel] for channel in hidden_channels if view.mapping.get(channel)
     }
     selected = [
-        legend
-        for legend in view.legends
-        if not (legend.title and legend.title in hidden_columns)
+        legend for legend in view.legends if not (legend.title and legend.title in hidden_columns)
     ]
     if not selected:
         return None
@@ -269,12 +266,8 @@ def linked_legend_figure(
     host = figure(
         toolbar_location=None,
         title=None,
-        x_range=Range1d(
-            start=LEGEND_HOST_RANGE[0], end=LEGEND_HOST_RANGE[1]
-        ),
-        y_range=Range1d(
-            start=LEGEND_HOST_RANGE[0], end=LEGEND_HOST_RANGE[1]
-        ),
+        x_range=Range1d(start=LEGEND_HOST_RANGE[0], end=LEGEND_HOST_RANGE[1]),
+        y_range=Range1d(start=LEGEND_HOST_RANGE[0], end=LEGEND_HOST_RANGE[1]),
         min_border=0,
         sizing_mode="stretch_both",
         outline_line_alpha=0.0,
@@ -349,6 +342,8 @@ def _legend_swatch_renderer(renderer: Any) -> Any:
         data_source=ColumnDataSource(data=columns),
         name=f"legend-swatch-{renderer.id}",
     )
+
+
 # The notice is an HTML pane too, so it carries its own stylesheet. Fixing it to
 # the viewport keeps transient messages out of the shell's layout.
 NOTICE_CSS = """
@@ -539,12 +534,14 @@ class DashboardShell:
         session: Session,
         settings: DashboardSettings,
         broker: ChangeBroker | None = None,
+        auth_store: Any | None = None,
     ) -> None:
         self.store = store
         self.client = client
         self.session = session
         self.settings = settings
         self._broker = broker
+        self.auth_store = auth_store
         self._document = pn.state.curdoc
 
         self._state: dict[str, Any] = {}
@@ -563,9 +560,7 @@ class DashboardShell:
         self._dataset_delete_confirm_id: str | None = None
         # Channels the read API says the linked figure actually produces. Keyed
         # by figure and settings so a mapping change asks the API again.
-        self._legend_channel_support: dict[
-            tuple[str, tuple[Any, ...]], tuple[str, ...]
-        ] = {}
+        self._legend_channel_support: dict[tuple[str, tuple[Any, ...]], tuple[str, ...]] = {}
         # Parsed Bokeh charts keyed by figure ID. Linked legend panes reuse the
         # chart's renderers so their click policy mutates the chart glyphs. A
         # ``None`` value records a Bokeh chart that rendered without a document
@@ -872,9 +867,7 @@ class DashboardShell:
     def _on_create_scene(self, event: Any = None) -> None:
         self.create_scene()
 
-    def create_scene(
-        self, event: Any = None, *, name: str | None = None
-    ) -> dict[str, Any] | None:
+    def create_scene(self, event: Any = None, *, name: str | None = None) -> dict[str, Any] | None:
         label = self.session.label
 
         def operation(data: dict[str, Any]) -> dict[str, Any]:
@@ -1030,9 +1023,7 @@ class DashboardShell:
         return "30d"
 
     def _default_figure_dates(self) -> tuple[str, str]:
-        return time_windows.default_figure_dates(
-            site_timezone=self.settings.site_timezone
-        )
+        return time_windows.default_figure_dates(site_timezone=self.settings.site_timezone)
 
     def create_figure(self, x: int, y: int) -> dict[str, Any] | None:
         scene_id = self._selected_scene_id
@@ -1067,16 +1058,12 @@ class DashboardShell:
         self._refresh_after_create("figure", figure)
         return figure
 
-    def create_figure_span(
-        self, x: int, y: int, width: int, height: int
-    ) -> dict[str, Any] | None:
+    def create_figure_span(self, x: int, y: int, width: int, height: int) -> dict[str, Any] | None:
         """Create a figure with the exact span painted on the canvas."""
 
         return self.create_span("figure", x, y, width, height)
 
-    def create_legend_span(
-        self, x: int, y: int, width: int, height: int
-    ) -> dict[str, Any] | None:
+    def create_legend_span(self, x: int, y: int, width: int, height: int) -> dict[str, Any] | None:
         """Create a legend pane with the exact span painted on the canvas."""
 
         return self.create_span("legend", x, y, width, height)
@@ -1092,9 +1079,7 @@ class DashboardShell:
             return self._create_legend_span(x, y, width, height)
         return None
 
-    def _create_figure_span(
-        self, x: int, y: int, width: int, height: int
-    ) -> dict[str, Any] | None:
+    def _create_figure_span(self, x: int, y: int, width: int, height: int) -> dict[str, Any] | None:
         scene_id = self._selected_scene_id
         if scene_id is None or self._locked:
             return None
@@ -1129,9 +1114,7 @@ class DashboardShell:
         self._refresh_after_create("figure", figure)
         return figure
 
-    def _create_legend_span(
-        self, x: int, y: int, width: int, height: int
-    ) -> dict[str, Any] | None:
+    def _create_legend_span(self, x: int, y: int, width: int, height: int) -> dict[str, Any] | None:
         scene_id = self._selected_scene_id
         if scene_id is None or self._locked:
             return None
@@ -1156,9 +1139,7 @@ class DashboardShell:
         self._refresh_after_create("legend", legend)
         return legend
 
-    def _refresh_after_create(
-        self, kind: str, item: dict[str, Any]
-    ) -> None:
+    def _refresh_after_create(self, kind: str, item: dict[str, Any]) -> None:
         """Show a new figure or legend without rebuilding the whole shell."""
 
         if self._selected_scene_id is not None:
@@ -1277,14 +1258,9 @@ class DashboardShell:
         scene = scenes.find_scene(self._state, scene_id)
         if scene is None or not layouts:
             return
-        current = {
-            figure["id"]: dict(figure["layout"]) for figure in scene["figures"]
-        }
+        current = {figure["id"]: dict(figure["layout"]) for figure in scene["figures"]}
         current.update(
-            {
-                legend["id"]: dict(legend["layout"])
-                for legend in scene.get("legends", [])
-            }
+            {legend["id"]: dict(legend["layout"]) for legend in scene.get("legends", [])}
         )
         if layouts == current:
             return
@@ -1329,10 +1305,7 @@ class DashboardShell:
     @staticmethod
     def _settings_signature(figure: dict[str, Any]) -> tuple[Any, ...]:
         mappings = tuple(
-            sorted(
-                (str(key), value)
-                for key, value in figure.get("mappings", {}).items()
-            )
+            sorted((str(key), value) for key, value in figure.get("mappings", {}).items())
         )
         chart_settings = json.dumps(
             normalize_chart_settings(figure.get("chart_settings")),
@@ -1460,8 +1433,7 @@ class DashboardShell:
         if button is None:
             return
         unpublished = (
-            self._selected_figure_id is not None
-            and self._selected_figure_id in self._drafts
+            self._selected_figure_id is not None and self._selected_figure_id in self._drafts
         )
         if unpublished:
             button.label = "Publish"
@@ -1505,10 +1477,7 @@ class DashboardShell:
             if figure_id not in existing:
                 self._drafts.pop(figure_id, None)
                 self._draft_baselines.pop(figure_id, None)
-        if (
-            self._pending_publish is not None
-            and self._pending_publish[1] not in existing
-        ):
+        if self._pending_publish is not None and self._pending_publish[1] not in existing:
             self._pending_publish = None
             if self.conflict_modal is not None:
                 self.conflict_modal.open = False
@@ -1522,9 +1491,7 @@ class DashboardShell:
             self._fill_settings()
         if self.settings_card is not None:
             self.settings_card.header = drawer_title(
-                "Legend settings"
-                if self._selected_legend_id is not None
-                else "Figure settings"
+                "Legend settings" if self._selected_legend_id is not None else "Figure settings"
             )
 
     # -- canvas tool dial --------------------------------------------------
@@ -1548,6 +1515,7 @@ class DashboardShell:
                 margin=0,
                 sizing_mode="stretch_width",
             )
+
             def on_tool_click(event: Any, selected: str = tool) -> None:
                 self._on_tool_select(selected)
 
@@ -1624,8 +1592,7 @@ class DashboardShell:
         # shown again before the pane's value would otherwise be unchanged.
         self._notice_seq += 1
         self.notice.object = (
-            f'<p class="{css}" data-seq="{self._notice_seq}">'
-            f"{html.escape(message)}</p>"
+            f'<p class="{css}" data-seq="{self._notice_seq}">{html.escape(message)}</p>'
         )
         self.notice.visible = True
 
@@ -1675,11 +1642,7 @@ class DashboardShell:
 
         self._prune_drafts()
 
-        deleted_scenes = {
-            event.scene_id
-            for event in events
-            if isinstance(event, SceneDeleted)
-        }
+        deleted_scenes = {event.scene_id for event in events if isinstance(event, SceneDeleted)}
         if self._selected_scene_id in deleted_scenes:
             self._remote_scene_deleted(self._selected_scene_id)
             return
@@ -1695,17 +1658,11 @@ class DashboardShell:
             self._remote_scene_deleted(self._selected_scene_id)
             return
 
-        relevant = [
-            event
-            for event in events
-            if event.scene_id == self._selected_scene_id
-        ]
+        relevant = [event for event in events if event.scene_id == self._selected_scene_id]
         if not relevant:
             return
 
-        added_figures, added_legends, removed, selection_changed = (
-            self._sync_scene_cards(scene)
-        )
+        added_figures, added_legends, removed, selection_changed = self._sync_scene_cards(scene)
 
         figure_content: set[str] = set()
         legend_changes: dict[str, set[str]] = {}
@@ -1719,13 +1676,8 @@ class DashboardShell:
                         and event.item_id not in added_figures
                     ):
                         figure_content.add(event.item_id)
-                elif (
-                    event.item_id in self._legend_cards
-                    and event.item_id not in added_legends
-                ):
-                    legend_changes.setdefault(event.item_id, set()).update(
-                        event.fields
-                    )
+                elif event.item_id in self._legend_cards and event.item_id not in added_legends:
+                    legend_changes.setdefault(event.item_id, set()).update(event.fields)
             elif isinstance(event, LayoutChanged):
                 layout_entries.extend(event.layouts)
 
@@ -1766,25 +1718,17 @@ class DashboardShell:
             self._notify("This scene was deleted by another user.", error=True)
         self.refresh()
 
-    def _sync_scene_cards(
-        self, scene: dict[str, Any]
-    ) -> tuple[set[str], set[str], bool, bool]:
+    def _sync_scene_cards(self, scene: dict[str, Any]) -> tuple[set[str], set[str], bool, bool]:
         """Match the live cards to the scene state; return added/removed info."""
 
         figures = {figure["id"]: figure for figure in scene["figures"]}
-        legends = {
-            legend["id"]: legend for legend in scene.get("legends", [])
-        }
+        legends = {legend["id"]: legend for legend in scene.get("legends", [])}
 
         removed_figures = [
-            figure_id
-            for figure_id in self._figure_cards
-            if figure_id not in figures
+            figure_id for figure_id in self._figure_cards if figure_id not in figures
         ]
         removed_legends = [
-            legend_id
-            for legend_id in self._legend_cards
-            if legend_id not in legends
+            legend_id for legend_id in self._legend_cards if legend_id not in legends
         ]
         for figure_id in removed_figures:
             figure_card = self._figure_cards.pop(figure_id)
@@ -1812,25 +1756,13 @@ class DashboardShell:
             self._legend_delete_confirm_id = None
             selection_changed = True
 
+        added_figures = {figure_id for figure_id in figures if figure_id not in self._figure_cards}
         added_figures = {
-            figure_id
-            for figure_id in figures
-            if figure_id not in self._figure_cards
+            figure_id for figure_id in added_figures if self._append_figure_card(figures[figure_id])
         }
-        added_figures = {
-            figure_id
-            for figure_id in added_figures
-            if self._append_figure_card(figures[figure_id])
-        }
+        added_legends = {legend_id for legend_id in legends if legend_id not in self._legend_cards}
         added_legends = {
-            legend_id
-            for legend_id in legends
-            if legend_id not in self._legend_cards
-        }
-        added_legends = {
-            legend_id
-            for legend_id in added_legends
-            if self._append_legend_card(legends[legend_id])
+            legend_id for legend_id in added_legends if self._append_legend_card(legends[legend_id])
         }
 
         removed = bool(removed_figures or removed_legends)
@@ -1847,8 +1779,7 @@ class DashboardShell:
         self._refresh_linked_legends(figure_id)
         if figure_id in self._drafts:
             self._notify(
-                "Another user changed this figure; your unpublished changes "
-                "are still here."
+                "Another user changed this figure; your unpublished changes are still here."
             )
             self._update_figure_indicators()
         elif self._selected_figure_id == figure_id:
@@ -1866,9 +1797,7 @@ class DashboardShell:
         if self._selected_legend_id == legend_id:
             self._fill_settings()
 
-    def _apply_remote_layout(
-        self, layouts: Sequence[tuple[str, dict[str, int]]]
-    ) -> None:
+    def _apply_remote_layout(self, layouts: Sequence[tuple[str, dict[str, int]]]) -> None:
         if self._grid is None:
             return
         entries: list[tuple[Any, dict[str, int]]] = []
@@ -1898,19 +1827,181 @@ class DashboardShell:
         self.settings_body = None
         self.rail = None
         self._refresh_tool()
-        objects: list[Any] = [self._render_header(), self._render_page(), self.conflict_modal, self.notice]
+        objects: list[Any] = [
+            self._render_header(),
+            self._render_page(),
+            self.conflict_modal,
+            self.notice,
+        ]
         if self._selected_page == PAGE_DASHBOARDS:
             objects.append(self.tool_dial)
         self._view.objects = objects
 
+    def _is_owner(self) -> bool:
+        return bool(getattr(self.session, "role", None) == "owner" and self.auth_store is not None)
+
     def _render_page(self) -> pn.viewable.Viewable:
         if self._selected_page == PAGE_DATASETS:
             return self._render_datasets_page()
+        if self._selected_page == PAGE_USERS and self._is_owner():
+            return self._render_users_page()
         return pn.Row(
             self._render_rail(),
             self._render_canvas(),
             sizing_mode="stretch_both",
             styles={"min-height": "0"},
+        )
+
+    # -- users (owner-only) -------------------------------------------------
+
+    def _render_users_page(self) -> pn.Column:
+        if not self._is_owner() or self.auth_store is None:
+            return pn.Column(pn.pane.HTML("<p class='td-muted'>Not authorized.</p>"))
+        notice = getattr(self, "_user_notice", "")
+        try:
+            users = self.auth_store.list_users()
+        except Exception as exc:
+            return pn.Column(
+                pn.pane.HTML(
+                    "<p class='td-status td-status-error'>"
+                    f"Failed to load users: {html.escape(str(exc))}</p>"
+                )
+            )
+
+        rows = []
+        for u in users:
+            uid = int(u["user_id"])
+            is_self = uid == self.session.user_id
+            role_sel = pn.widgets.Select(
+                name="Role", options=["owner", "editor"], value=u["role"], width=120
+            )
+            active_toggle = pn.widgets.Toggle(
+                name="Active" if u["is_active"] else "Disabled",
+                value=bool(u["is_active"]),
+                width=90,
+            )
+            pw = pn.widgets.PasswordInput(
+                name="New password", placeholder="min 12 chars", width=180
+            )
+            save_btn = pn.widgets.Button(name="Save role/active", button_type="primary", width=130)
+            reset_btn = pn.widgets.Button(name="Reset password", button_type="default", width=130)
+
+            def _save(_event, user_id=uid, role_sel=role_sel, active_toggle=active_toggle):
+                self._admin_update_user(
+                    user_id, role=role_sel.value, active=bool(active_toggle.value)
+                )
+
+            def _reset(_event, user_id=uid, pw=pw):
+                self._admin_reset_password(user_id, pw.value)
+                pw.value = ""
+
+            save_btn.on_click(_save)
+            reset_btn.on_click(_reset)
+            rows.append(
+                pn.Column(
+                    pn.pane.HTML(
+                        f"<div style='font-weight:600'>{html.escape(str(u['email']))}</div>"
+                        f"<div class='td-muted'>id={uid}{' (you)' if is_self else ''} · "
+                        f"role={html.escape(str(u['role']))} · active={bool(u['is_active'])} · "
+                        f"last login: {html.escape(str(u.get('last_login_at') or 'never'))}</div>"
+                    ),
+                    pn.Row(role_sel, active_toggle, save_btn, sizing_mode="stretch_width"),
+                    pn.Row(pw, reset_btn, sizing_mode="stretch_width"),
+                    pn.layout.Divider(),
+                    sizing_mode="stretch_width",
+                )
+            )
+
+        email = pn.widgets.TextInput(name="Email", placeholder="user@example.com", width=280)
+        role = pn.widgets.Select(
+            name="Role", options=["editor", "owner"], value="editor", width=140
+        )
+        password = pn.widgets.PasswordInput(
+            name="Initial password", placeholder="min 12 chars", width=220
+        )
+        create = pn.widgets.Button(name="Create user", button_type="primary", width=140)
+
+        def _create(_event):
+            self._admin_create_user(email.value, password.value, role.value)
+            email.value = ""
+            password.value = ""
+            role.value = "editor"
+
+        create.on_click(_create)
+        notice_html = f"<p class='td-status'>{html.escape(notice)}</p>" if notice else ""
+        return pn.Column(
+            pn.pane.HTML(
+                "<h2 style='margin:0;'>Users</h2>"
+                "<p class='td-muted'>Owner-only. Admin-created accounts "
+                "(no self-serve registration).</p>"
+                + notice_html
+            ),
+            pn.Card(
+                pn.Row(email, role, password, create, sizing_mode="stretch_width"),
+                title="Create user",
+                sizing_mode="stretch_width",
+            ),
+            pn.Card(
+                *(rows if rows else [pn.pane.HTML("<p class='td-muted'>No users.</p>")]),
+                title="Accounts",
+                sizing_mode="stretch_width",
+            ),
+            sizing_mode="stretch_width",
+            styles={"padding": "1rem", "max-width": "1100px"},
+        )
+
+    def _admin_create_user(self, email: str, password: str, role: str) -> None:
+        if not self._is_owner() or self.auth_store is None:
+            self._user_notice = "Not authorized."
+            self._render()
+            return
+        try:
+            user = self.auth_store.create_user(
+                email=email, password=password, role=role, created_by=f"user:{self.session.user_id}"
+            )
+            self._audit(
+                "dashboard.user.create",
+                target_user_id=user.get("user_id"),
+                target_email=user.get("email"),
+                role=role,
+            )
+            self._user_notice = f"Created user {user.get('email')} ({role})."
+        except Exception as exc:
+            self._user_notice = f"Create failed: {exc}"
+        self._render()
+
+    def _admin_update_user(self, user_id: int, *, role: str, active: bool) -> None:
+        if not self._is_owner() or self.auth_store is None:
+            self._user_notice = "Not authorized."
+            self._render()
+            return
+        try:
+            self.auth_store.set_role(user_id, role)
+            self.auth_store.set_active(user_id, active)
+            self._audit("dashboard.user.update", target_user_id=user_id, role=role, active=active)
+            self._user_notice = f"Updated user {user_id}."
+        except Exception as exc:
+            self._user_notice = f"Update failed: {exc}"
+        self._render()
+
+    def _admin_reset_password(self, user_id: int, password: str) -> None:
+        if not self._is_owner() or self.auth_store is None:
+            self._user_notice = "Not authorized."
+            self._render()
+            return
+        try:
+            self.auth_store.reset_password(user_id, password)
+            self._audit("dashboard.user.reset_password", target_user_id=user_id)
+            self._user_notice = f"Password reset for user {user_id}."
+        except Exception as exc:
+            self._user_notice = f"Password reset failed: {exc}"
+        self._render()
+
+    def _audit(self, action: str, **fields: Any) -> None:
+        # No passwords/secrets.
+        safe = {k: v for k, v in fields.items() if "password" not in str(k).lower()}
+        logging.getLogger(__name__).info(
+            "audit action=%s actor_user_id=%s %s", action, self.session.user_id, safe
         )
 
     def _render_header(self) -> pn.Row:
@@ -1926,28 +2017,26 @@ class DashboardShell:
                 f'<span class="td-muted" style="{MUTED_STYLE}">· define data subsets</span>'
             )
         elif scene is None:
-            summary = (
-                f'<span class="td-muted" style="{MUTED_STYLE}">'
-                "No scene selected</span>"
-            )
+            summary = f'<span class="td-muted" style="{MUTED_STYLE}">No scene selected</span>'
         else:
             count = len(scene["figures"])
             legend_count = len(scene.get("legends", []))
             summary = (
                 f"<strong>{html.escape(scene['name'])}</strong> "
                 f'<span class="td-muted" style="{MUTED_STYLE}">· {count} '
-                f'figure{"s" if count != 1 else ""}'
+                f"figure{'s' if count != 1 else ''}"
             )
             if legend_count:
-                summary += (
-                    f" · {legend_count} legend"
-                    f"{'s' if legend_count != 1 else ''}"
-                )
+                summary += f" · {legend_count} legend{'s' if legend_count != 1 else ''}"
             summary += "</span>"
 
+        page_options = PAGE_OPTIONS_OWNER if self._is_owner() else PAGE_OPTIONS
+        page_value = (
+            self._selected_page if self._selected_page in page_options.values() else PAGE_DASHBOARDS
+        )
         self.page_selector = pn.widgets.Select(
-            options=PAGE_OPTIONS,
-            value=self._selected_page,
+            options=page_options,
+            value=page_value,
             width=160,
             margin=0,
             sizing_mode="fixed",
@@ -1971,7 +2060,7 @@ class DashboardShell:
             f'<span class="td-muted" style="{MUTED_STYLE}">'
             f"Signed in as {label}</span>"
             '<form method="post" action="logout" style="margin:0">'
-            f'<input type="hidden" name="csrf_token" value="{html.escape(pn.state.cookies.get("transducer_dashboard_csrf",""))}">' 
+            f'<input type="hidden" name="csrf_token" value="{html.escape(pn.state.cookies.get("transducer_dashboard_csrf", ""))}">'
             '<button type="submit">Sign out</button></form>'
             "</div>",
             sizing_mode="stretch_width",
@@ -2192,7 +2281,9 @@ class DashboardShell:
     def _render_dataset_detail_page(self, dataset: dict[str, Any]) -> pn.Column:
         dataset_id = str(dataset.get("id"))
         name = str(dataset.get("name", "Untitled dataset"))
-        operations = dataset.get("operations", []) if isinstance(dataset.get("operations"), list) else []
+        operations = (
+            dataset.get("operations", []) if isinstance(dataset.get("operations"), list) else []
+        )
 
         name_input = pn.widgets.TextInput(
             name="Dataset name",
@@ -2220,13 +2311,17 @@ class DashboardShell:
         )
         add_button = pn.widgets.Button(name="Add", button_type="primary", width=90, margin=0)
         add_button.on_click(
-            lambda event, did=dataset_id, sel=add_type: self._add_dataset_operation(did, str(sel.value))
+            lambda event, did=dataset_id, sel=add_type: self._add_dataset_operation(
+                did, str(sel.value)
+            )
         )
 
         op_rows: list[Any] = []
         for index, op in enumerate(operations):
             if isinstance(op, dict):
-                op_rows.append(self._render_operation_row(dataset_id, op, index=index, total=len(operations)))
+                op_rows.append(
+                    self._render_operation_row(dataset_id, op, index=index, total=len(operations))
+                )
         if not op_rows:
             op_rows.append(
                 pn.pane.HTML(
@@ -2248,9 +2343,17 @@ class DashboardShell:
                 ),
                 margin=(0, 0, 12, 0),
             ),
-            pn.pane.HTML("<h2 style='margin:0 0 0.5rem 0;'>Dataset</h2>", sizing_mode="stretch_width"),
+            pn.pane.HTML(
+                "<h2 style='margin:0 0 0.5rem 0;'>Dataset</h2>", sizing_mode="stretch_width"
+            ),
             name_input,
-            pn.Row(add_type, add_button, sizing_mode="stretch_width", styles={"align-items": "end"}, margin=(0, 0, 12, 0)),
+            pn.Row(
+                add_type,
+                add_button,
+                sizing_mode="stretch_width",
+                styles={"align-items": "end"},
+                margin=(0, 0, 12, 0),
+            ),
             pn.pane.HTML(
                 f"<p class='td-muted' style='margin:0 0 0.75rem 0;color:#5b6472;'>"
                 f"{len(operations)} operation{'s' if len(operations) != 1 else ''}. "
@@ -2308,7 +2411,9 @@ class DashboardShell:
             cancel.on_click(lambda event: self._cancel_delete_dataset())
             delete_control = pn.Row(confirm, cancel, margin=0, sizing_mode="fixed")
         else:
-            delete_button = pn.widgets.Button(label="Delete", button_type="danger", width=72, margin=0)
+            delete_button = pn.widgets.Button(
+                label="Delete", button_type="danger", width=72, margin=0
+            )
             delete_button.on_click(lambda event, did=dataset_id: self._request_delete_dataset(did))
             delete_control = delete_button
 
@@ -2356,14 +2461,26 @@ class DashboardShell:
             "value_range": "Value range",
         }.get(op_type, op_type or "Operation")
 
-        up = pn.widgets.Button(name="Up", button_type="default", width=55, margin=0, disabled=index == 0)
+        up = pn.widgets.Button(
+            name="Up", button_type="default", width=55, margin=0, disabled=index == 0
+        )
         down = pn.widgets.Button(
             name="Down", button_type="default", width=65, margin=0, disabled=index >= total - 1
         )
         delete = pn.widgets.Button(name="Delete", button_type="danger", width=75, margin=0)
-        up.on_click(lambda event, did=dataset_id, oid=op_id, i=index: self._move_dataset_operation(did, oid, i - 1))
-        down.on_click(lambda event, did=dataset_id, oid=op_id, i=index: self._move_dataset_operation(did, oid, i + 1))
-        delete.on_click(lambda event, did=dataset_id, oid=op_id: self._delete_dataset_operation(did, oid))
+        up.on_click(
+            lambda event, did=dataset_id, oid=op_id, i=index: self._move_dataset_operation(
+                did, oid, i - 1
+            )
+        )
+        down.on_click(
+            lambda event, did=dataset_id, oid=op_id, i=index: self._move_dataset_operation(
+                did, oid, i + 1
+            )
+        )
+        delete.on_click(
+            lambda event, did=dataset_id, oid=op_id: self._delete_dataset_operation(did, oid)
+        )
 
         if op_type == "column_filter":
             body = self._render_column_filter_editor(dataset_id, operation)
@@ -2372,7 +2489,9 @@ class DashboardShell:
         elif op_type == "value_range":
             body = self._render_value_range_editor(dataset_id, operation)
         else:
-            body = pn.pane.HTML(f"<div>Unknown operation type: {html.escape(str(op_type))}</div>", margin=0)
+            body = pn.pane.HTML(
+                f"<div>Unknown operation type: {html.escape(str(op_type))}</div>", margin=0
+            )
 
         return pn.Column(
             pn.Row(
@@ -2405,8 +2524,12 @@ class DashboardShell:
         if field not in DATASET_COLUMN_FILTER_FIELDS:
             field = DATASET_COLUMN_FILTER_FIELDS[0]
         options = self._dataset_field_values(field)
-        include = [v for v in operation.get("include", []) if isinstance(v, (str, int, float, bool))]
-        exclude = [v for v in operation.get("exclude", []) if isinstance(v, (str, int, float, bool))]
+        include = [
+            v for v in operation.get("include", []) if isinstance(v, (str, int, float, bool))
+        ]
+        exclude = [
+            v for v in operation.get("exclude", []) if isinstance(v, (str, int, float, bool))
+        ]
         for value in include + exclude:
             if value not in options:
                 options.append(value)
@@ -2437,7 +2560,9 @@ class DashboardShell:
             new_field = str(event.new)
             values = self._dataset_field_values(new_field)
             # New field starts with all values included.
-            self._update_dataset_operation(dataset_id, op_id, field=new_field, include=list(values), exclude=[])
+            self._update_dataset_operation(
+                dataset_id, op_id, field=new_field, include=list(values), exclude=[]
+            )
 
         def on_values(event: Any) -> None:
             if event.type != "changed" or event.name != "value":
@@ -2446,7 +2571,9 @@ class DashboardShell:
             selected_set = set(selected_values)
             all_values = list(selector.options)
             excluded = [v for v in all_values if v not in selected_set]
-            self._update_dataset_operation(dataset_id, op_id, include=selected_values, exclude=excluded)
+            self._update_dataset_operation(
+                dataset_id, op_id, include=selected_values, exclude=excluded
+            )
 
         field_select.param.watch(on_field, "value", onlychanged=True)
         selector.param.watch(on_values, "value", onlychanged=True)
@@ -2454,7 +2581,6 @@ class DashboardShell:
 
     def _render_date_range_editor(self, dataset_id: str, operation: dict[str, Any]) -> pn.Column:
         op_id = str(operation.get("id"))
-        field = "ts"  # v1: only ts date range
         start = self._coerce_datetime(operation.get("start")) or datetime.now() - timedelta(days=7)
         end = self._coerce_datetime(operation.get("end")) or datetime.now()
         if end < start:
@@ -2756,9 +2882,7 @@ class DashboardShell:
     def _dataset_has_bounded_window(self, dataset: dict[str, Any]) -> bool:
         ops = dataset.get("operations", []) if isinstance(dataset.get("operations"), list) else []
         return any(
-            isinstance(op, dict)
-            and op.get("type") == "date_range"
-            and op.get("field") == "ts"
+            isinstance(op, dict) and op.get("type") == "date_range" and op.get("field") == "ts"
             for op in ops
         )
 
@@ -2802,9 +2926,7 @@ class DashboardShell:
         Remaining operations are applied client-side. Probe mode stops after max_rows.
         """
         operations = (
-            dataset.get("operations", [])
-            if isinstance(dataset.get("operations"), list)
-            else []
+            dataset.get("operations", []) if isinstance(dataset.get("operations"), list) else []
         )
         params: dict[str, Any] = {"tz": "local"}
         client_ops: list[dict[str, Any]] = []
@@ -2822,14 +2944,10 @@ class DashboardShell:
             if op_type == "column_filter":
                 field = str(op.get("field", ""))
                 include = [
-                    v
-                    for v in op.get("include", [])
-                    if isinstance(v, (str, int, float, bool))
+                    v for v in op.get("include", []) if isinstance(v, (str, int, float, bool))
                 ]
                 exclude = [
-                    v
-                    for v in op.get("exclude", [])
-                    if isinstance(v, (str, int, float, bool))
+                    v for v in op.get("exclude", []) if isinstance(v, (str, int, float, bool))
                 ]
                 # Compile simple single-value include filters to API params for narrowing.
                 if (
@@ -3037,8 +3155,7 @@ class DashboardShell:
                 label=scene["name"],
                 color="primary" if selected else "default",
                 sizing_mode="stretch_width",
-                css_classes=["td-scene-button"]
-                + (["td-scene-selected"] if selected else []),
+                css_classes=["td-scene-button"] + (["td-scene-selected"] if selected else []),
             )
             scene_id = scene["id"]
 
@@ -3179,9 +3296,7 @@ class DashboardShell:
         legend_cards: dict[str, LegendCard] = {}
         for legend in legends:
             legend_card = LegendCard(legend, on_select=self.select_legend)
-            legend_card.set_selected(
-                legend["id"] == self._selected_legend_id
-            )
+            legend_card.set_selected(legend["id"] == self._selected_legend_id)
             legend_card.set_locked(self._locked)
             layout = legend["layout"]
             grid[
@@ -3195,9 +3310,7 @@ class DashboardShell:
         self._grid = grid
         self._figure_cards = cards
         self._legend_cards = legend_cards
-        self._grid_item_ids = {
-            str(id(card)): figure_id for figure_id, card in cards.items()
-        }
+        self._grid_item_ids = {str(id(card)): figure_id for figure_id, card in cards.items()}
         self._grid_item_ids.update(
             {str(id(card)): legend_id for legend_id, card in legend_cards.items()}
         )
@@ -3235,18 +3348,14 @@ class DashboardShell:
             card = self._figure_cards.get(figure["id"])
             if card is None:
                 continue
-            card.set_chart(
-                self._render_chart(self._effective_figure(figure))
-            )
+            card.set_chart(self._render_chart(self._effective_figure(figure)))
         for legend in scene.get("legends", []):
             legend_card = self._legend_cards.get(legend["id"])
             if legend_card is None:
                 continue
             legend_card.set_chart(self._render_legend(legend))
 
-    def _figure_query(
-        self, figure: dict[str, Any]
-    ) -> tuple[dict[str, Any], str, str] | str:
+    def _figure_query(self, figure: dict[str, Any]) -> tuple[dict[str, Any], str, str] | str:
         """Return the API params and window, or a message explaining a problem."""
 
         try:
@@ -3256,16 +3365,11 @@ class DashboardShell:
         except StateError as exc:
             return str(exc)
         if start_date is not None and end_date is not None:
-            span_days = (
-                date.fromisoformat(end_date) - date.fromisoformat(start_date)
-            ).days
+            span_days = (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days
             # The end timestamp is inclusive through the selected day, so a
             # 430-calendar-day selection spans just under 430 API days.
             if span_days + 1 > self.settings.max_range_days:
-                return (
-                    f"Date range exceeds the {self.settings.max_range_days}-day "
-                    "limit."
-                )
+                return f"Date range exceeds the {self.settings.max_range_days}-day limit."
             start = f"{start_date}T00:00:00"
             end = f"{end_date}T23:59:59.999999"
         else:
@@ -3281,32 +3385,23 @@ class DashboardShell:
         }
         return params, start, end
 
-    def _template_chart_payload(
-        self, figure: dict[str, Any]
-    ) -> tuple[str, dict[str, Any]] | None:
+    def _template_chart_payload(self, figure: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
         """Build the template request shared by charts and legend panes."""
 
-        template = str(
-            figure.get("template") or chart_templates.DEFAULT_TEMPLATE
-        )
-        if (
-            self._catalog.get("source") == "fallback"
-            or template not in self._catalog.get("templates", {})
+        template = str(figure.get("template") or chart_templates.DEFAULT_TEMPLATE)
+        if self._catalog.get("source") == "fallback" or template not in self._catalog.get(
+            "templates", {}
         ):
             return None
         chart_settings = normalize_chart_settings(figure.get("chart_settings"))
         resolved = chart_templates.default_mapping(
             self._catalog, template, current=figure.get("mappings", {})
         )
-        template_settings = (
-            figure.get("template_settings", {}).get(template) or {}
-        )
+        template_settings = figure.get("template_settings", {}).get(template) or {}
         renderer = chart_settings["renderer"]
         payload = {
             "template": template,
-            "mapping": {
-                key: value for key, value in resolved.items() if value
-            },
+            "mapping": {key: value for key, value in resolved.items() if value},
             "settings": {
                 "title": chart_settings["title"] or figure["title"],
                 "x_label": figure["x_label"],
@@ -3342,11 +3437,7 @@ class DashboardShell:
         image: bytes | None = None
         document: dict[str, Any] | None = None
         try:
-            if (
-                template_payload is not None
-                and renderer == "bokeh"
-                and render_bokeh is not None
-            ):
+            if template_payload is not None and renderer == "bokeh" and render_bokeh is not None:
                 _template, payload = template_payload
                 document = render_bokeh(
                     self.settings.read_api_token, params=params, payload=payload
@@ -3365,13 +3456,9 @@ class DashboardShell:
                 color = mappings.get("color") or None
                 if color is not None:
                     legacy_params["group_by"] = color
-                image = self.client.chart_png(
-                    self.settings.read_api_token, params=legacy_params
-                )
+                image = self.client.chart_png(self.settings.read_api_token, params=legacy_params)
         except ReadApiError as exc:
-            return chart_placeholder(
-                f"Could not load chart: {exc.detail}", error=True
-            )
+            return chart_placeholder(f"Could not load chart: {exc.detail}", error=True)
         if renderer == "bokeh" and render_bokeh is not None and template_payload:
             if document is None:
                 if figure_id:
@@ -3379,15 +3466,11 @@ class DashboardShell:
                 return empty_chart_placeholder(figure, start, end)
             _template, payload = template_payload
             try:
-                view = bokeh_chart_view(
-                    document, mapping=payload.get("mapping") or {}
-                )
+                view = bokeh_chart_view(document, mapping=payload.get("mapping") or {})
             except (TypeError, ValueError) as exc:
                 if figure_id:
                     self._bokeh_views[figure_id] = None
-                return chart_placeholder(
-                    f"Could not load chart: {exc}", error=True
-                )
+                return chart_placeholder(f"Could not load chart: {exc}", error=True)
             if figure_id:
                 self._bokeh_views[figure_id] = view
             return view.pane
@@ -3424,9 +3507,7 @@ class DashboardShell:
         available = data.get("channels") if isinstance(data, dict) else None
         if not isinstance(available, list):
             return LEGEND_CHANNELS
-        supported = tuple(
-            channel for channel in LEGEND_CHANNELS if channel in available
-        )
+        supported = tuple(channel for channel in LEGEND_CHANNELS if channel in available)
         if not supported:
             return LEGEND_CHANNELS
         self._legend_channel_support[key] = supported
@@ -3437,9 +3518,7 @@ class DashboardShell:
 
         stored = self._find_figure(legend.get("figure_id", ""))
         if stored is None:
-            return chart_placeholder(
-                "The linked figure is missing.", error=True, kind="legend"
-            )
+            return chart_placeholder("The linked figure is missing.", error=True, kind="legend")
         figure = self._effective_figure(stored)
         query = self._figure_query(figure)
         if isinstance(query, str):
@@ -3455,18 +3534,17 @@ class DashboardShell:
                 kind="legend",
             )
         _template, payload = template_payload
-        if payload.get("renderer") == "bokeh" and getattr(
-            self.client, "render_chart_bokeh", None
-        ) is not None:
+        if (
+            payload.get("renderer") == "bokeh"
+            and getattr(self.client, "render_chart_bokeh", None) is not None
+        ):
             figure_id = str(figure.get("id") or "")
             if figure_id not in self._bokeh_views:
                 # The chart pane loads first; its document carries the legend.
                 return chart_placeholder("Loading legend.", kind="legend")
             view = self._bokeh_views[figure_id]
             if view is None:
-                return chart_placeholder(
-                    "No legend entries in this range.", kind="legend"
-                )
+                return chart_placeholder("No legend entries in this range.", kind="legend")
             return self._linked_legend_pane(view, legend)
         if render_legend is None:
             return chart_placeholder(
@@ -3475,13 +3553,9 @@ class DashboardShell:
                 kind="legend",
             )
         payload = dict(payload)
-        payload["hidden_channels"] = list(
-            legend.get("hidden_channels") or []
-        )
+        payload["hidden_channels"] = list(legend.get("hidden_channels") or [])
         try:
-            image = render_legend(
-                self.settings.read_api_token, params=params, payload=payload
-            )
+            image = render_legend(self.settings.read_api_token, params=params, payload=payload)
         except ReadApiError as exc:
             return chart_placeholder(
                 f"Could not load legend: {exc.detail}",
@@ -3489,20 +3563,14 @@ class DashboardShell:
                 kind="legend",
             )
         if image is None:
-            return chart_placeholder(
-                "No legend entries in this range.", kind="legend"
-            )
+            return chart_placeholder("No legend entries in this range.", kind="legend")
         return pn.pane.Image(image, sizing_mode="stretch_both")
 
-    def _linked_legend_pane(
-        self, view: BokehChartView, legend: dict[str, Any]
-    ) -> Any:
+    def _linked_legend_pane(self, view: BokehChartView, legend: dict[str, Any]) -> Any:
         """Render a Bokeh legend hosted in a figure linked to the chart."""
 
         try:
-            host = linked_legend_figure(
-                view, hidden_channels=legend.get("hidden_channels") or []
-            )
+            host = linked_legend_figure(view, hidden_channels=legend.get("hidden_channels") or [])
         except (AttributeError, TypeError, ValueError) as exc:
             return chart_placeholder(
                 f"Could not load legend: {exc}",
@@ -3510,9 +3578,7 @@ class DashboardShell:
                 kind="legend",
             )
         if host is None:
-            return chart_placeholder(
-                "No legend entries in this range.", kind="legend"
-            )
+            return chart_placeholder("No legend entries in this range.", kind="legend")
         return pn.pane.Bokeh(host, sizing_mode="stretch_both")
 
     def _render_settings(self) -> pn.Card:
@@ -3524,9 +3590,7 @@ class DashboardShell:
         card = pn.Card(
             self.settings_body,
             header=drawer_title(
-                "Legend settings"
-                if self._selected_legend_id is not None
-                else "Figure settings"
+                "Legend settings" if self._selected_legend_id is not None else "Figure settings"
             ),
             collapsed=self._settings_collapsed,
             header_background="#fff",
@@ -3595,9 +3659,7 @@ class DashboardShell:
             if warning is not None:
                 objects.append(warning)
             objects.append(
-                pn.pane.HTML(
-                    '<p class="td-muted">Select a figure or legend to edit it.</p>'
-                )
+                pn.pane.HTML('<p class="td-muted">Select a figure or legend to edit it.</p>')
             )
             return objects
 
@@ -3681,21 +3743,13 @@ class DashboardShell:
         renderer = pn.widgets.Select(
             label="Renderer",
             options=RENDERER_OPTIONS,
-            value=self._option_value(
-                RENDERER_OPTIONS, chart_settings["renderer"]
-            ),
+            value=self._option_value(RENDERER_OPTIONS, chart_settings["renderer"]),
             sizing_mode="stretch_width",
         )
         self.settings_chart_renderer = renderer
 
-        start_value = (
-            date.fromisoformat(figure["start_date"])
-            if figure.get("start_date")
-            else None
-        )
-        end_value = (
-            date.fromisoformat(figure["end_date"]) if figure.get("end_date") else None
-        )
+        start_value = date.fromisoformat(figure["start_date"]) if figure.get("start_date") else None
+        end_value = date.fromisoformat(figure["end_date"]) if figure.get("end_date") else None
         start_date = pn.widgets.DatePicker(
             label="Start date",
             value=start_value,
@@ -3723,9 +3777,7 @@ class DashboardShell:
         aggregation = pn.widgets.Select(
             label="Aggregation method",
             options=AGGREGATION_OPTIONS,
-            value=self._option_value(
-                AGGREGATION_OPTIONS, figure.get("aggregation", "mean")
-            ),
+            value=self._option_value(AGGREGATION_OPTIONS, figure.get("aggregation", "mean")),
             sizing_mode="stretch_width",
         )
         self.settings_aggregation = aggregation
@@ -3744,8 +3796,7 @@ class DashboardShell:
         else:
             template_settings_objects = [
                 pn.pane.HTML(
-                    '<p class="td-muted">This template declares no additional '
-                    "settings.</p>"
+                    '<p class="td-muted">This template declares no additional settings.</p>'
                 )
             ]
 
@@ -3757,9 +3808,7 @@ class DashboardShell:
             widget = pn.widgets.Select(
                 label=field["label"],
                 options=field["options"],
-                value=self._option_value(
-                    field["options"], mappings.get(field["key"]) or ""
-                ),
+                value=self._option_value(field["options"], mappings.get(field["key"]) or ""),
                 description=field["description"],
                 sizing_mode="stretch_width",
             )
@@ -3830,14 +3879,10 @@ class DashboardShell:
         def on_aggregation(event: Any, target: str = figure_id) -> None:
             self._on_settings_aggregation_change(event, target)
 
-        def on_mapping(
-            event: Any, field: str, target: str = figure_id
-        ) -> None:
+        def on_mapping(event: Any, field: str, target: str = figure_id) -> None:
             self._on_settings_mapping_change(event, field, target)
 
-        def on_chart_setting(
-            event: Any, field: str, target: str = figure_id
-        ) -> None:
+        def on_chart_setting(event: Any, field: str, target: str = figure_id) -> None:
             self._on_settings_chart_setting_change(event, field, target)
 
         def on_template_setting(
@@ -3846,9 +3891,7 @@ class DashboardShell:
             template_key: str,
             target: str = figure_id,
         ) -> None:
-            self._on_settings_template_setting_change(
-                event, field, template_key, target
-            )
+            self._on_settings_template_setting_change(event, field, template_key, target)
 
         # Watchers are attached after the widgets are populated so building the
         # form does not create drafts.
@@ -3856,39 +3899,27 @@ class DashboardShell:
         x_label.param.watch(on_x_label, "value")
         y_label.param.watch(on_y_label, "value")
         chart_title.param.watch(
-            lambda event, target=figure_id: on_chart_setting(
-                event, "title", target
-            ),
+            lambda event, target=figure_id: on_chart_setting(event, "title", target),
             "value",
         )
         grid.param.watch(
-            lambda event, target=figure_id: on_chart_setting(
-                event, "grid", target
-            ),
+            lambda event, target=figure_id: on_chart_setting(event, "grid", target),
             "value",
         )
         aspect.param.watch(
-            lambda event, target=figure_id: on_chart_setting(
-                event, "aspect", target
-            ),
+            lambda event, target=figure_id: on_chart_setting(event, "aspect", target),
             "value",
         )
         xscale.param.watch(
-            lambda event, target=figure_id: on_chart_setting(
-                event, "xscale", target
-            ),
+            lambda event, target=figure_id: on_chart_setting(event, "xscale", target),
             "value",
         )
         yscale.param.watch(
-            lambda event, target=figure_id: on_chart_setting(
-                event, "yscale", target
-            ),
+            lambda event, target=figure_id: on_chart_setting(event, "yscale", target),
             "value",
         )
         renderer.param.watch(
-            lambda event, target=figure_id: on_chart_setting(
-                event, "renderer", target
-            ),
+            lambda event, target=figure_id: on_chart_setting(event, "renderer", target),
             "value",
         )
         start_date.param.watch(on_start_date, "value")
@@ -3897,16 +3928,13 @@ class DashboardShell:
         aggregation.param.watch(on_aggregation, "value")
         for field_key, widget in self.settings_mapping.items():
             widget.param.watch(
-                lambda event, key=field_key, target=figure_id: on_mapping(
-                    event, key, target
-                ),
+                lambda event, key=field_key, target=figure_id: on_mapping(event, key, target),
                 "value",
             )
         for field_key, widget in self.settings_template_settings.items():
             widget.param.watch(
-                lambda event, key=field_key, template_key=template.value,
-                target=figure_id: on_template_setting(
-                    event, key, template_key, target
+                lambda event, key=field_key, template_key=template.value, target=figure_id: (
+                    on_template_setting(event, key, template_key, target)
                 ),
                 "value",
             )
@@ -3942,9 +3970,7 @@ class DashboardShell:
             objects.insert(0, warning)
         return objects
 
-    def _legend_settings_objects(
-        self, legend: dict[str, Any]
-    ) -> list[Any]:
+    def _legend_settings_objects(self, legend: dict[str, Any]) -> list[Any]:
         """Build the immediately-saved settings for one legend pane."""
 
         self.settings_title = None
@@ -3985,16 +4011,11 @@ class DashboardShell:
         )
         figures = scene["figures"] if scene is not None else []
         figure_options = self._option_map(
-            [
-                (self._figure_title(figure), figure["id"])
-                for figure in figures
-            ]
+            [(self._figure_title(figure), figure["id"]) for figure in figures]
         )
         current_figure = legend.get("figure_id")
         if current_figure not in figure_options.values():
-            current_figure = next(
-                iter(figure_options.values()), legend.get("figure_id", "")
-            )
+            current_figure = next(iter(figure_options.values()), legend.get("figure_id", ""))
         linked = pn.widgets.Select(
             label="Linked figure",
             options=figure_options,
@@ -4009,9 +4030,7 @@ class DashboardShell:
         linked_figure = self._find_figure(str(legend.get("figure_id") or ""))
         channels: tuple[str, ...] = LEGEND_CHANNELS
         if linked_figure is not None:
-            channels = self._legend_channels_for(
-                self._effective_figure(linked_figure)
-            )
+            channels = self._legend_channels_for(self._effective_figure(linked_figure))
         for channel in channels:
             checkbox = pn.widgets.Checkbox(
                 label=LEGEND_CHANNEL_LABELS.get(channel, channel.title()),
@@ -4060,9 +4079,7 @@ class DashboardShell:
                 return
             value = (event.new or "").strip()
             if not value:
-                self._set_settings_message(
-                    "Legend title must not be blank.", error=True
-                )
+                self._set_settings_message("Legend title must not be blank.", error=True)
                 return
             self._save_legend(target, title=value)
 
@@ -4071,15 +4088,11 @@ class DashboardShell:
                 return
             self._save_legend(target, figure_id=event.new)
 
-        def on_channel(
-            event: Any, channel: str, target: str = legend_id
-        ) -> None:
+        def on_channel(event: Any, channel: str, target: str = legend_id) -> None:
             if self._suspend_settings:
                 return
             hidden_channels = [
-                name
-                for name, widget in self.settings_legend_channels.items()
-                if not widget.value
+                name for name, widget in self.settings_legend_channels.items() if not widget.value
             ]
             self._save_legend(target, hidden_channels=hidden_channels)
 
@@ -4087,9 +4100,7 @@ class DashboardShell:
         linked.param.watch(on_figure, "value")
         for channel, widget in channel_widgets.items():
             widget.param.watch(
-                lambda event, name=channel, target=legend_id: on_channel(
-                    event, name, target
-                ),
+                lambda event, name=channel, target=legend_id: on_channel(event, name, target),
                 "value",
             )
 
@@ -4119,9 +4130,7 @@ class DashboardShell:
             return
         try:
             self._state, legend = self.store.mutate(
-                lambda data: scenes.update_legend(
-                    data, scene_id, legend_id, **changes
-                )
+                lambda data: scenes.update_legend(data, scene_id, legend_id, **changes)
             )
         except (scenes.SceneError, StateError) as exc:
             self._recover(str(exc))
@@ -4237,27 +4246,19 @@ class DashboardShell:
             return
         self._set_draft_field(figure_id, title=(event.new or "").strip())
 
-    def _on_settings_label_change(
-        self, event: Any, field: str, figure_id: str
-    ) -> None:
+    def _on_settings_label_change(self, event: Any, field: str, figure_id: str) -> None:
         if self._suspend_settings:
             return
-        self._set_draft_field(
-            figure_id, refresh_chart=True, **{field: (event.new or "").strip()}
-        )
+        self._set_draft_field(figure_id, refresh_chart=True, **{field: (event.new or "").strip()})
 
-    def _on_settings_chart_setting_change(
-        self, event: Any, field: str, figure_id: str
-    ) -> None:
+    def _on_settings_chart_setting_change(self, event: Any, field: str, figure_id: str) -> None:
         if self._suspend_settings:
             return
         stored = self._find_figure(figure_id)
         if stored is None:
             return
         current = dict(
-            normalize_chart_settings(
-                self._effective_figure(stored).get("chart_settings")
-            )
+            normalize_chart_settings(self._effective_figure(stored).get("chart_settings"))
         )
         value = event.new
         if field == "title":
@@ -4277,13 +4278,10 @@ class DashboardShell:
         stored = self._find_figure(figure_id)
         if stored is None:
             return
-        current = dict(
-            self._effective_figure(stored).get("template_settings") or {}
-        )
+        current = dict(self._effective_figure(stored).get("template_settings") or {})
         values = dict(current.get(template) or {})
         declared = {
-            item["key"]: item
-            for item in chart_templates.setting_fields(self._catalog, template)
+            item["key"]: item for item in chart_templates.setting_fields(self._catalog, template)
         }
         value = event.new
         if value is None or value == "":
@@ -4302,9 +4300,7 @@ class DashboardShell:
             template_settings=current,
         )
 
-    def _on_settings_date_change(
-        self, event: Any, field: str, figure_id: str
-    ) -> None:
+    def _on_settings_date_change(self, event: Any, field: str, figure_id: str) -> None:
         if self._suspend_settings:
             return
         if isinstance(event.new, datetime):
@@ -4325,23 +4321,17 @@ class DashboardShell:
         mapping = chart_templates.default_mapping(
             self._catalog, event.new, current=current.get("mappings", {})
         )
-        self._set_draft_field(
-            figure_id, template=event.new, mappings=mapping
-        )
+        self._set_draft_field(figure_id, template=event.new, mappings=mapping)
         self._fill_settings()
         self._refresh_figure_chart(figure_id)
         self._refresh_linked_legends(figure_id)
 
-    def _on_settings_aggregation_change(
-        self, event: Any, figure_id: str
-    ) -> None:
+    def _on_settings_aggregation_change(self, event: Any, figure_id: str) -> None:
         if self._suspend_settings:
             return
         self._set_draft_field(figure_id, aggregation=event.new, refresh_chart=True)
 
-    def _on_settings_mapping_change(
-        self, event: Any, field: str, figure_id: str
-    ) -> None:
+    def _on_settings_mapping_change(self, event: Any, field: str, figure_id: str) -> None:
         if self._suspend_settings:
             return
         stored = self._find_figure(figure_id)
@@ -4353,9 +4343,7 @@ class DashboardShell:
             mappings[field] = value
         else:
             mappings.pop(field, None)
-        self._set_draft_field(
-            figure_id, refresh_chart=True, mappings=mappings
-        )
+        self._set_draft_field(figure_id, refresh_chart=True, mappings=mappings)
 
     def _validate_publish(self, effective: dict[str, Any]) -> str | None:
         labels = {
@@ -4389,9 +4377,7 @@ class DashboardShell:
         if start is not None and end is not None:
             span_days = (date.fromisoformat(end) - date.fromisoformat(start)).days
             if span_days + 1 > self.settings.max_range_days:
-                return (
-                    f"Date range must be at most {self.settings.max_range_days} days."
-                )
+                return f"Date range must be at most {self.settings.max_range_days} days."
         return None
 
     def _on_publish_figure(self, event: Any = None) -> None:
@@ -4405,9 +4391,7 @@ class DashboardShell:
         figure_id: str | None = None,
     ) -> None:
         target_scene = scene_id if scene_id is not None else self._selected_scene_id
-        target_figure = (
-            figure_id if figure_id is not None else self._selected_figure_id
-        )
+        target_figure = figure_id if figure_id is not None else self._selected_figure_id
         if target_scene is None or target_figure is None:
             return
         draft = self._drafts.get(target_figure)
@@ -4420,9 +4404,7 @@ class DashboardShell:
             self._state = self.store.load()
 
         scene = scenes.find_scene(self._state, target_scene)
-        stored = (
-            scenes.find_figure(scene, target_figure) if scene is not None else None
-        )
+        stored = scenes.find_figure(scene, target_figure) if scene is not None else None
         if stored is None:
             self._drop_draft(target_figure)
             self._notify("This figure was deleted.", error=True)
@@ -4446,16 +4428,12 @@ class DashboardShell:
             self._set_settings_message(error, error=True)
             return
 
-        baseline = self._draft_baselines.get(
-            target_figure, self._settings_signature(stored)
-        )
+        baseline = self._draft_baselines.get(target_figure, self._settings_signature(stored))
 
         def operation(data: dict[str, Any]) -> dict[str, Any]:
             scene_data = scenes.find_scene(data, target_scene)
             figure = (
-                scenes.find_figure(scene_data, target_figure)
-                if scene_data is not None
-                else None
+                scenes.find_figure(scene_data, target_figure) if scene_data is not None else None
             )
             if figure is None:
                 raise scenes.FigureNotFound("figure not found")
@@ -4481,9 +4459,7 @@ class DashboardShell:
                 ]
                 if changed:
                     raise PublishConflict(
-                        "This figure changed on the server ("
-                        + ", ".join(changed)
-                        + ")."
+                        "This figure changed on the server (" + ", ".join(changed) + ")."
                     )
 
             updates: dict[str, Any] = {}
@@ -4501,9 +4477,7 @@ class DashboardShell:
             ):
                 if field in fields:
                     updates[field] = fields[field]
-            return scenes.update_figure(
-                data, target_scene, target_figure, **updates
-            )
+            return scenes.update_figure(data, target_scene, target_figure, **updates)
 
         try:
             self._state, figure = self.store.mutate(operation)
@@ -4568,9 +4542,7 @@ class DashboardShell:
         modal.param.watch(self._on_conflict_close, "open")
         return modal
 
-    def _open_conflict_modal(
-        self, scene_id: str, figure_id: str, message: str
-    ) -> None:
+    def _open_conflict_modal(self, scene_id: str, figure_id: str, message: str) -> None:
         self._pending_publish = (scene_id, figure_id)
         if self.conflict_message is not None:
             self.conflict_message.object = (
@@ -4607,9 +4579,7 @@ class DashboardShell:
         self._selected_scene_id = self._resolve_scene(scene_id)
         if self._selected_scene_id == scene_id:
             scene = scenes.find_scene(self._state, scene_id)
-            found = (
-                scenes.find_figure(scene, figure_id) if scene is not None else None
-            )
+            found = scenes.find_figure(scene, figure_id) if scene is not None else None
             self._selected_figure_id = figure_id if found is not None else None
         else:
             self._selected_figure_id = None
@@ -4648,9 +4618,7 @@ class DashboardShell:
         self._figure_delete_confirm_id = None
         self._drop_draft(figure_id)
         self._clear_notice()
-        self._publish_change(
-            CardChanged(scene_id, "figure", figure_id, frozenset({"deleted"}))
-        )
+        self._publish_change(CardChanged(scene_id, "figure", figure_id, frozenset({"deleted"})))
         self.refresh()
 
     def _on_request_delete_legend(self, event: Any = None) -> None:
@@ -4683,7 +4651,5 @@ class DashboardShell:
         self._selected_legend_id = None
         self._legend_delete_confirm_id = None
         self._clear_notice()
-        self._publish_change(
-            CardChanged(scene_id, "legend", legend_id, frozenset({"deleted"}))
-        )
+        self._publish_change(CardChanged(scene_id, "legend", legend_id, frozenset({"deleted"})))
         self.refresh()

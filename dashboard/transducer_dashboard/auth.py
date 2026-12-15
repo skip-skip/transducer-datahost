@@ -290,10 +290,25 @@ class DashboardAuthStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def set_active(self, user_id: int, active: bool) -> None:
+        with self._connect() as conn, conn.transaction():
+            if not active and self._would_remove_last_owner(conn, user_id):
+                raise ValueError("Cannot disable the last active owner")
+            conn.execute(
+                """
+                UPDATE dashboard_auth.user_account
+                   SET is_active=%s, updated_at=now(), session_version=session_version+1
+                 WHERE user_id=%s
+                """,
+                (bool(active), int(user_id)),
+            )
+
     def set_role(self, user_id: int, role: str) -> None:
         if role not in {"owner", "editor"}:
             raise ValueError("Role must be owner or editor")
         with self._connect() as conn, conn.transaction():
+            if role != "owner" and self._would_remove_last_owner(conn, user_id):
+                raise ValueError("Cannot demote the last active owner")
             conn.execute(
                 """
                 UPDATE dashboard_auth.user_account
@@ -303,16 +318,37 @@ class DashboardAuthStore:
                 (role, int(user_id)),
             )
 
-    def set_active(self, user_id: int, active: bool) -> None:
+    def reset_password(self, user_id: int, password: str) -> None:
+        if not password or len(password) < 12:
+            raise ValueError("Password must be at least 12 characters")
+        pw_hash = hash_password(password)
         with self._connect() as conn, conn.transaction():
             conn.execute(
                 """
                 UPDATE dashboard_auth.user_account
-                   SET is_active=%s, updated_at=now(), session_version=session_version+1
+                   SET password_hash=%s, updated_at=now(), session_version=session_version+1
                  WHERE user_id=%s
                 """,
-                (bool(active), int(user_id)),
+                (pw_hash, int(user_id)),
             )
+
+    def _would_remove_last_owner(self, conn, user_id: int) -> bool:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS n
+              FROM dashboard_auth.user_account
+             WHERE role='owner' AND is_active=true AND user_id <> %s
+            """,
+            (int(user_id),),
+        ).fetchone()
+        # If target is active owner and no other active owners remain, block.
+        target = conn.execute(
+            "SELECT role, is_active FROM dashboard_auth.user_account WHERE user_id=%s",
+            (int(user_id),),
+        ).fetchone()
+        if not target:
+            return False
+        return bool(target["is_active"] and target["role"] == "owner" and int(row["n"]) == 0)
 
 
 def bootstrap_owner_if_needed(store: DashboardAuthStore, *, email: str, password: str) -> bool:

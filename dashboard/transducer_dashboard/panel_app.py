@@ -55,7 +55,7 @@ def build_view(
             role=str(user["role"]),
             session_version=int(user["session_version"]),
         )
-    return DashboardShell(store, client, session, settings, broker).view
+    return DashboardShell(store, client, session, settings, broker, auth_store=auth_store).view
 
 
 def create_panel_app(

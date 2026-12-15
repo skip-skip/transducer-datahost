@@ -45,9 +45,7 @@ def test_legacy_token_session_rejected() -> None:
 
     from transducer_dashboard.auth import COOKIE_SALT
 
-    raw = URLSafeTimedSerializer("x" * 32, salt=COOKIE_SALT).dumps(
-        {"label": "alice", "token": "t"}
-    )
+    raw = URLSafeTimedSerializer("x" * 32, salt=COOKIE_SALT).dumps({"label": "alice", "token": "t"})
     codec = SessionCodec("x" * 32, 60)
     assert codec.load(raw) is None
 
@@ -117,3 +115,14 @@ def test_bootstrap_requires_config_when_empty() -> None:
         assert "DASHBOARD_OWNER_EMAIL" in str(e)
     else:
         raise AssertionError("expected RuntimeError")
+
+
+def test_auth_store_role_active_password_methods_contract() -> None:
+    # lightweight contract against fake-like expectations
+    from transducer_dashboard.auth import DashboardAuthStore
+
+    # ensure methods exist (DB integration covered by Docker/manual stack)
+    assert hasattr(DashboardAuthStore, "list_users")
+    assert hasattr(DashboardAuthStore, "set_role")
+    assert hasattr(DashboardAuthStore, "set_active")
+    assert hasattr(DashboardAuthStore, "reset_password")

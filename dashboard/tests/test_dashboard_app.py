@@ -407,6 +407,35 @@ def test_build_view_rejects_an_invalid_cookie(tmp_path) -> None:
     assert "Sign in" in html_text(view)
 
 
+def test_build_view_owner_sees_users_page_editor_does_not(tmp_path) -> None:
+    from transducer_dashboard.workspace import DashboardShell
+
+    codec = SessionCodec("x" * 32, 60)
+    settings = make_settings(tmp_path)
+    auth = FakeAuthStore()
+    owner_shell = DashboardShell(
+        make_store(tmp_path),
+        FakeReadClient(),
+        codec.load(
+            codec.dump(user_id=1, email="owner@example.com", role="owner", session_version=1)
+        ),
+        settings,
+        auth_store=auth,
+    )
+    assert "Users" in owner_shell.page_selector.options
+
+    editor_shell = DashboardShell(
+        make_store(tmp_path),
+        FakeReadClient(),
+        codec.load(
+            codec.dump(user_id=2, email="editor@example.com", role="editor", session_version=1)
+        ),
+        settings,
+        auth_store=auth,
+    )
+    assert "Users" not in editor_shell.page_selector.options
+
+
 def test_create_app_exposes_the_change_broker(tmp_path) -> None:
     from transducer_dashboard.notifications import ChangeBroker
 

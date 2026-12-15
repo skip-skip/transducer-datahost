@@ -101,9 +101,7 @@ CHART_SETTING_KEYS = frozenset(DEFAULT_CHART_SETTINGS)
 
 STATE_KEYS = frozenset({"version", "scenes", "ui", "datasets"})
 REQUIRED_STATE_KEYS = frozenset({"version", "scenes", "ui", "datasets"})
-SCENE_KEYS = frozenset(
-    {"id", "name", "figures", "legends", "created_at", "updated_at"}
-)
+SCENE_KEYS = frozenset({"id", "name", "figures", "legends", "created_at", "updated_at"})
 # ``legends`` is additive: scenes written before legend panes existed load
 # normally and are normalized to an empty list.
 REQUIRED_SCENE_KEYS = SCENE_KEYS - {"legends"}
@@ -153,7 +151,8 @@ LEGEND_CHANNELS = ("color", "marker", "style")
 LAYOUT_KEYS = frozenset({"x", "y", "w", "h"})
 PAGE_DASHBOARDS = "dashboards"
 PAGE_DATASETS = "datasets"
-PAGES = (PAGE_DASHBOARDS, PAGE_DATASETS)
+PAGE_USERS = "users"
+PAGES = (PAGE_DASHBOARDS, PAGE_DATASETS, PAGE_USERS)
 
 UI_KEYS = frozenset(
     {
@@ -321,12 +320,8 @@ def validate_mappings(mappings: Any, where: str = "mappings") -> dict[str, Any]:
         raise StateError(f"{where} must be an object")
     for key, value in mappings.items():
         if not isinstance(key, str) or not key or len(key) > 120:
-            raise StateError(
-                f"{where} keys must be non-empty strings of at most 120 chars"
-            )
-        if value is not None and (
-            not isinstance(value, str) or not value or len(value) > 120
-        ):
+            raise StateError(f"{where} keys must be non-empty strings of at most 120 chars")
+        if value is not None and (not isinstance(value, str) or not value or len(value) > 120):
             raise StateError(f"{where}.{key} must be a column name or null")
     return mappings
 
@@ -343,9 +338,7 @@ def normalize_chart_settings(settings: Any) -> dict[str, Any]:
     return normalized
 
 
-def validate_chart_settings(
-    settings: Any, where: str = "chart_settings"
-) -> dict[str, Any]:
+def validate_chart_settings(settings: Any, where: str = "chart_settings") -> dict[str, Any]:
     """Validate the generic presentation settings shared by all templates."""
 
     if not isinstance(settings, dict):
@@ -382,9 +375,7 @@ def _validate_setting_value(value: Any, where: str) -> None:
     raise StateError(f"{where} must be a string, number, boolean or null")
 
 
-def validate_template_settings(
-    settings: Any, where: str = "template_settings"
-) -> dict[str, Any]:
+def validate_template_settings(settings: Any, where: str = "template_settings") -> dict[str, Any]:
     """Validate per-template presentation values without knowing the template."""
 
     if not isinstance(settings, dict):
@@ -393,9 +384,7 @@ def validate_template_settings(
         raise StateError(f"{where} has too many templates")
     for template_key, values in settings.items():
         if not isinstance(template_key, str) or not template_key or len(template_key) > 120:
-            raise StateError(
-                f"{where} keys must be non-empty strings of at most 120 chars"
-            )
+            raise StateError(f"{where} keys must be non-empty strings of at most 120 chars")
         if not isinstance(values, dict):
             raise StateError(f"{where}.{template_key} must be an object")
         if len(values) > 64:
@@ -403,12 +392,9 @@ def validate_template_settings(
         for field_key, value in values.items():
             if not isinstance(field_key, str) or not field_key or len(field_key) > 120:
                 raise StateError(
-                    f"{where}.{template_key} keys must be non-empty strings "
-                    "of at most 120 chars"
+                    f"{where}.{template_key} keys must be non-empty strings of at most 120 chars"
                 )
-            _validate_setting_value(
-                value, f"{where}.{template_key}.{field_key}"
-            )
+            _validate_setting_value(value, f"{where}.{template_key}.{field_key}")
     return settings
 
 
@@ -443,12 +429,8 @@ def normalize_figure(figure: dict[str, Any]) -> dict[str, Any]:
     normalized["template"] = normalized.get("template") or DEFAULT_TEMPLATE
     normalized["aggregation"] = aggregation
     normalized["mappings"] = mappings
-    normalized["chart_settings"] = normalize_chart_settings(
-        figure.get("chart_settings")
-    )
-    normalized["template_settings"] = normalize_template_settings(
-        figure.get("template_settings")
-    )
+    normalized["chart_settings"] = normalize_chart_settings(figure.get("chart_settings"))
+    normalized["template_settings"] = normalize_template_settings(figure.get("template_settings"))
     return normalized
 
 
@@ -472,9 +454,7 @@ def normalize_state(data: dict[str, Any]) -> dict[str, Any]:
         {
             **scene,
             "figures": [normalize_figure(figure) for figure in scene["figures"]],
-            "legends": [
-                normalize_legend(legend) for legend in scene.get("legends", [])
-            ],
+            "legends": [normalize_legend(legend) for legend in scene.get("legends", [])],
         }
         for scene in data["scenes"]
     ]
@@ -550,20 +530,14 @@ def _validate_figure(figure: Any, where: str) -> None:
     if "chart_settings" in figure:
         validate_chart_settings(figure["chart_settings"], f"{where}.chart_settings")
     if "template_settings" in figure:
-        validate_template_settings(
-            figure["template_settings"], f"{where}.template_settings"
-        )
+        validate_template_settings(figure["template_settings"], f"{where}.template_settings")
     validate_layout(figure["layout"], f"{where}.layout")
-    validate_figure_date_range(
-        figure.get("start_date"), figure.get("end_date"), where
-    )
+    validate_figure_date_range(figure.get("start_date"), figure.get("end_date"), where)
     _non_empty_string(figure["created_at"], f"{where}.created_at")
     _non_empty_string(figure["updated_at"], f"{where}.updated_at")
 
 
-def _validate_legend(
-    legend: Any, where: str, figure_ids: set[str]
-) -> None:
+def _validate_legend(legend: Any, where: str, figure_ids: set[str]) -> None:
     if not isinstance(legend, dict):
         raise StateError(f"{where} must be an object")
     _check_keys(legend, LEGEND_KEYS, where, required=False)
@@ -584,9 +558,7 @@ def _validate_legend(
     for index, channel in enumerate(hidden):
         if channel not in LEGEND_CHANNELS:
             allowed = ", ".join(LEGEND_CHANNELS)
-            raise StateError(
-                f"{where}.hidden_channels[{index}] must be one of {allowed}"
-            )
+            raise StateError(f"{where}.hidden_channels[{index}] must be one of {allowed}")
         if channel in seen:
             raise StateError(f"{where}.hidden_channels[{index}] is a duplicate")
         seen.add(channel)
@@ -710,16 +682,9 @@ def validate_ui(entry: Any, where: str = "ui") -> None:
         _optional_string(entry["selected_legend_id"], f"{where}.selected_legend_id")
     if "selected_dataset_id" in entry:
         _optional_string(entry["selected_dataset_id"], f"{where}.selected_dataset_id")
-    if (
-        entry.get("selected_figure_id") is not None
-        and entry.get("selected_legend_id") is not None
-    ):
-        raise StateError(
-            f"{where} cannot select a figure and a legend at the same time"
-        )
-    if "scenes_tray_collapsed" in entry and not isinstance(
-        entry["scenes_tray_collapsed"], bool
-    ):
+    if entry.get("selected_figure_id") is not None and entry.get("selected_legend_id") is not None:
+        raise StateError(f"{where} cannot select a figure and a legend at the same time")
+    if "scenes_tray_collapsed" in entry and not isinstance(entry["scenes_tray_collapsed"], bool):
         raise StateError(f"{where}.scenes_tray_collapsed must be a boolean")
     if "page" in entry:
         page = entry["page"]
@@ -784,10 +749,7 @@ def validate_state(data: Any) -> dict[str, Any]:
         validate_ui(entry, f"state.ui[{label!r}]")
         if isinstance(entry, dict):
             selected_dataset_id = entry.get("selected_dataset_id")
-            if (
-                selected_dataset_id is not None
-                and selected_dataset_id not in dataset_ids
-            ):
+            if selected_dataset_id is not None and selected_dataset_id not in dataset_ids:
                 raise StateError(
                     f"state.ui[{label!r}].selected_dataset_id must reference a dataset"
                 )
@@ -825,9 +787,7 @@ class StateStore:
         with self._mutex, self._lock:
             return self._load_unlocked()
 
-    def mutate(
-        self, operation: Callable[[dict[str, Any]], Any]
-    ) -> tuple[dict[str, Any], Any]:
+    def mutate(self, operation: Callable[[dict[str, Any]], Any]) -> tuple[dict[str, Any], Any]:
         with self._mutex, self._lock:
             data = self._load_unlocked()
             result = operation(data)
