@@ -181,6 +181,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     source_validate.add_argument("--json", action="store_true", help="Emit JSON")
 
+    source_test = source_sub.add_parser(
+        "test-connection",
+        help="Resolve secrets in memory and perform a safe read-only connection test",
+    )
+    source_test.add_argument("--config", type=Path, required=True, help="Datasource config file")
+    source_test.add_argument("--start", default=None, help="Optional window start (ISO 8601)")
+    source_test.add_argument("--end", default=None, help="Optional window end (ISO 8601)")
+    source_test.add_argument("--json", action="store_true", help="Emit JSON")
+
+    source_dry = source_sub.add_parser(
+        "dry-run",
+        help="Fetch + transform without DB writes; optionally save raw artifact",
+    )
+    source_dry.add_argument("--config", type=Path, required=True, help="Datasource config file")
+    source_dry.add_argument("--start", default=None, help="Optional window start (ISO 8601)")
+    source_dry.add_argument("--end", default=None, help="Optional window end (ISO 8601)")
+    source_dry.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=None,
+        help="Directory for raw artifacts (default: <config-dir>/.artifacts)",
+    )
+    source_dry.add_argument(
+        "--no-save-artifact",
+        action="store_true",
+        help="Do not persist raw payload artifact",
+    )
+    source_dry.add_argument("--json", action="store_true", help="Emit JSON")
+
     return parser
 
 
@@ -366,7 +395,14 @@ def _render_summary(summary, console, *, show_all: bool, since) -> None:
 
 
 def _run_source(args) -> int:
-    from .datasources.cli import format_json, list_sources, render_sources_table, validate_sources
+    from .datasources.cli import (
+        dry_run,
+        format_json,
+        list_sources,
+        render_sources_table,
+        test_connection,
+        validate_sources,
+    )
 
     if args.source_command == "list":
         rows = list_sources(args.config)
@@ -394,6 +430,51 @@ def _run_source(args) -> int:
             print(
                 f"Validated {result['count']} config(s): {'ok' if result['ok'] else 'errors found'}"
             )
+        return 0 if result["ok"] else 1
+
+    if args.source_command == "test-connection":
+        result = test_connection(args.config, window_start=args.start, window_end=args.end)
+        if args.json:
+            print(format_json(result))
+        elif result["ok"]:
+            r = result["result"]
+            print(
+                "[OK] "
+                f"{r['source_id']} status={r['status_code']} bytes={r['byte_size']} "
+                f"empty={r['empty']}"
+            )
+            print(f"  url: {r['url']}")
+        else:
+            print(f"[ERROR] {result.get('path')}")
+            print(f"  - {result['error']}")
+        return 0 if result["ok"] else 1
+
+    if args.source_command == "dry-run":
+        result = dry_run(
+            args.config,
+            window_start=args.start,
+            window_end=args.end,
+            save_artifact=not args.no_save_artifact,
+            artifacts_dir=str(args.artifacts_dir) if args.artifacts_dir else None,
+        )
+        if args.json:
+            print(format_json(result))
+        elif result["ok"]:
+            r = result["result"]
+            f = r["fetch"]
+            t = r["transform"]
+            print(
+                "[OK] "
+                f"{r['source']['id']} status={f['status_code']} records={t['record_count']} "
+                f"warnings={t['warning_count']}"
+            )
+            print(f"  url: {r['request']['url']}")
+            print(f"  artifact: {f.get('artifact_path')}")
+            for w in t.get("warnings", [])[:10]:
+                print(f"  - warning: {w}")
+        else:
+            print(f"[ERROR] {result.get('path')}")
+            print(f"  - {result['error']}")
         return 0 if result["ok"] else 1
 
     print(f"unknown source command: {args.source_command}", file=sys.stderr)

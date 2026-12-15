@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from .config import discover_source_configs, load_source_config
-from .errors import ConfigError, SecretResolutionError
+from .errors import ConfigError, DatasourceError, SecretResolutionError
 from .secrets import SecretResolver
 
 
@@ -68,6 +69,66 @@ def validate_sources(config_path: Path, *, resolve_secrets: bool = False) -> dic
             results.append({"path": str(path), "ok": False, "error": str(exc)})
             errors.append(str(exc))
     return {"ok": not errors, "count": len(results), "results": results}
+
+
+def test_connection(
+    config_path: Path, *, window_start: str | None = None, window_end: str | None = None
+) -> dict:
+    from .runner import test_connection as _test
+
+    runtime = _runtime_from_window(window_start, window_end)
+    try:
+        result = _test(config_path, runtime=runtime)
+        return {"ok": True, "result": result}
+    except DatasourceError as exc:
+        return {"ok": False, "error": str(exc), "path": str(config_path)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"{exc.__class__.__name__}: {exc}",
+            "path": str(config_path),
+        }
+
+
+def dry_run(
+    config_path: Path,
+    *,
+    window_start: str | None = None,
+    window_end: str | None = None,
+    save_artifact: bool = True,
+    artifacts_dir: str | None = None,
+) -> dict:
+    from .runner import dry_run_source as _dry_run
+
+    runtime = _runtime_from_window(window_start, window_end)
+    try:
+        result = _dry_run(
+            config_path,
+            runtime=runtime,
+            save_artifact=save_artifact,
+            artifacts_dir=artifacts_dir,
+        )
+        return {"ok": True, "result": result}
+    except DatasourceError as exc:
+        return {"ok": False, "error": str(exc), "path": str(config_path)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"{exc.__class__.__name__}: {exc}",
+            "path": str(config_path),
+        }
+
+
+def _runtime_from_window(window_start: str | None, window_end: str | None) -> dict[str, Any]:
+    runtime: dict[str, Any] = {"cursor": {}, "window": {}}
+    if window_start:
+        runtime["window"]["start"] = window_start
+        runtime["cursor"]["last_observed_at"] = window_start
+        runtime["cursor"]["start"] = window_start
+    if window_end:
+        runtime["window"]["end"] = window_end
+        runtime["cursor"]["end"] = window_end
+    return runtime
 
 
 def render_sources_table(rows: list[dict]) -> str:
