@@ -547,6 +547,8 @@ of relying on PostgreSQL's conversion rules. ADR-005 remains the historical reco
 
 **Ticket 016 (implemented):** `ingest.dataset_demand` stores DB-backed dataset demand declarations (target source/capability, refresh_interval_hours >=1, aggregation method/window, canonical filter_definition JSON, policy metadata, audit fields). Scheduler/materialization/GC tables below remain planned.
 
+**Ticket 018 (implemented, first slice):** `cache.dataset_window` / `cache.dataset_window_payload` / `cache.gc_run` (+ `cache.v_materialized_window`) store demand-window materialization metadata/provenance and GC audit. GC retires stale unreferenced cache metadata/links only; it never deletes `observation.*` source/result rows.
+
 **Status:** planned. This section defines the target model for dataset-driven API ingestion;
 tables/migrations are not implemented yet.
 

@@ -8,6 +8,7 @@ from typing import Any
 from .config_store import DbConfigStore
 from .credential_store import DatasourceCredentialStore
 from .dataset_demand_store import DbDatasetDemandStore
+from .cache_store import DbCacheStore
 from .demand_planner import PlannedPull, plan_dataset_pull
 from .runner import load_source as run_load_source
 from .secrets import SecretResolver
@@ -131,11 +132,13 @@ def run_demand_scheduler_once(
     cfg_store = DbConfigStore(conn)
     resolver = SecretResolver(credential_store=DatasourceCredentialStore(conn))
 
+    cache_store = DbCacheStore(conn)
     planned: list[dict[str, Any]] = []
     executed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
 
     due_plans: list[tuple[PlannedPull, Any, dict[str, Any] | None]] = []
+    active_dataset_ids: list[str] = [d.dataset_id for d in demands if d.enabled]
     for demand in demands:
         cfg = cfg_store.get(demand.target_source_id)
         state = cfg_store.get_status(demand.target_source_id)
@@ -153,7 +156,18 @@ def run_demand_scheduler_once(
         if not plan.due or not plan.job_key:
             skipped.append(item)
             continue
+        try:
+            cache_store.record_planned_window(plan, now=now)
+        except Exception:
+            # cache metadata is best-effort in this slice; pull planning still proceeds
+            pass
         due_plans.append((plan, cfg, state))
+
+    # mark windows for datasets no longer active in demand table as stale/unreferenced
+    try:
+        stale_marked = cache_store.mark_unreferenced_stale(active_dataset_ids=sorted(set(active_dataset_ids)), now=now)
+    except Exception:
+        stale_marked = 0
 
     # one job per source per tick (simple per-source rate limit)
     seen_sources: set[str] = set()
@@ -215,6 +229,19 @@ def run_demand_scheduler_once(
                 error=None,
                 summary={**summary, "fetch": result.get("fetch"), "transform": result.get("transform"), "load": result.get("load")},
             )
+            try:
+                load = result.get("load") or {}
+                cache_store.mark_refreshed(
+                    dataset_id=plan.dataset_id,
+                    job_key=plan.job_key,
+                    payload_sha256=(result.get("fetch") or {}).get("sha256"),
+                    source_file_id=load.get("source_file_id"),
+                    rows_materialized=load.get("created_results"),
+                    bytes_materialized=(result.get("fetch") or {}).get("byte_size"),
+                    now=finished,
+                )
+            except Exception:
+                pass
             conn.commit()
             executed.append({**plan.to_dict(), "status": "success", "load": result.get("load"), "fetch": result.get("fetch")})
         except Exception as exc:
@@ -245,4 +272,4 @@ def run_demand_scheduler_once(
                     pass
             executed.append({**plan.to_dict(), "status": "failed", "error": err[:500]})
 
-    return SchedulerResult(planned=planned, executed=executed, skipped=skipped)
+    return SchedulerResult(planned=planned, executed=executed, skipped=skipped + ([{"reason":"stale_marked","count":stale_marked}] if stale_marked else []))

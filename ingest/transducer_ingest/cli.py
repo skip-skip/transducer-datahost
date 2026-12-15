@@ -246,6 +246,14 @@ def build_parser() -> argparse.ArgumentParser:
     scheduler.add_argument("--limit", type=int, default=None, help="Max jobs to execute this tick")
     scheduler.add_argument("--json", action="store_true", help="Emit JSON")
 
+    cache_gc = subparsers.add_parser(
+        "cache-gc",
+        help="Retire stale/unreferenced cache materialization metadata (no observation row deletion)",
+    )
+    cache_gc.add_argument("--dry-run", action="store_true", help="Show candidates without retiring")
+    cache_gc.add_argument("--limit", type=int, default=100, help="Max candidates to process")
+    cache_gc.add_argument("--json", action="store_true", help="Emit JSON")
+
     return parser
 
 
@@ -272,6 +280,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "scheduler":
         return _run_scheduler(args)
+
+    if args.command == "cache-gc":
+        return _run_cache_gc(args)
 
     return _run_ingest(args)
 
@@ -460,6 +471,28 @@ def _run_scheduler(args) -> int:
         for item in result["skipped"]:
             if item.get("reason") not in {"not_due"}:
                 print(f"- skip {item.get('reason')} dataset={item.get('dataset_id')} source={item.get('source_id')}")
+    return 0
+
+
+def _run_cache_gc(args) -> int:
+    from .datasources.cache_gc import run_cache_gc_once
+    from .db import connect
+
+    try:
+        conn = connect()
+    except Exception as exc:
+        print(f"database connection failed: {exc}", file=sys.stderr)
+        return 2
+    try:
+        result = run_cache_gc_once(conn, dry_run=args.dry_run, limit=args.limit)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"candidates={result['candidates']} retired={result['windows_retired']} links_deleted={result['links_deleted']} bytes_reclaimed={result['bytes_reclaimed']} dry_run={result['dry_run']}"
+        )
     return 0
 
 

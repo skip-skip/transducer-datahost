@@ -62,6 +62,8 @@ fields to canonical observation targets (type/unit/timezone metadata). See
 
 **Ticket 017 (implemented, first slice):** `transducer-ingest scheduler --once [--dry-run] [--json]` plans pulls from active DB dataset-demand rows (`ingest.dataset_demand`) and executes due jobs using existing datasource connector/transform/loader. It uses hourly-aligned windows, 1-hour cadence due checks, per-source single-job-per-tick limiting, deterministic job keys, and skips side-effecting capabilities by default. Runs are recorded in `ingest.datasource_run/state` (no secrets). Daemonized service mode, cache/materialization, staleness/GC, and dashboard UI remain planned.
 
+**Ticket 018 (implemented, first slice):** scheduler records planned/refreshed demand windows in `cache.dataset_window` and marks windows for disabled/absent demand as stale/unreferenced. `transducer-ingest cache-gc [--dry-run]` retires stale unreferenced cache metadata/link rows (`cache.*` only; no `observation.*` deletions) and records `cache.gc_run` audit rows. Non-replayable candidates are skipped by GC.
+
 Planned behavior (not implemented yet):
 
 - **Datasets declare demand**: target API endpoint/capability, refresh frequency in 1-hour
