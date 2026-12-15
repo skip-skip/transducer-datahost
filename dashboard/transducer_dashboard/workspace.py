@@ -32,6 +32,42 @@ from typing import Any, cast
 import panel as pn
 
 from . import chart_templates, datasets, scenes, time_windows
+from copy import deepcopy
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, indent=2, sort_keys=False)
+
+def _json_loads_maybe(raw: str, default: Any) -> Any:
+    raw = (raw or '').strip()
+    if not raw:
+        return deepcopy(default)
+    return json.loads(raw)
+
+def _tags_to_text(tags: Any) -> str:
+    if not isinstance(tags, dict):
+        return ''
+    lines = []
+    for k, v in tags.items():
+        lines.append(f"{k}={v}")
+    return '\n'.join(lines)
+
+def _tags_from_text(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in (text or '').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if '=' in line:
+            k, v = line.split('=', 1)
+        elif ':' in line:
+            k, v = line.split(':', 1)
+        else:
+            k, v = line, ''
+        k = k.strip(); v = v.strip()
+        if k:
+            out[k] = v
+    return out
+
 from .auth import Session
 from .grid import (
     GRID_BACKGROUND,
@@ -61,6 +97,7 @@ from .state import (
     LEGEND_CHANNELS,
     PAGE_DASHBOARDS,
     PAGE_DATASETS,
+    PAGE_DATASOURCES,
     PAGE_USERS,
     PAGES,
     StateError,
@@ -159,6 +196,7 @@ PAGE_OPTIONS = {
 PAGE_OPTIONS_OWNER = {
     "Dashboards": PAGE_DASHBOARDS,
     "Datasets": PAGE_DATASETS,
+    "API Endpoints": PAGE_DATASOURCES,
     "Users": PAGE_USERS,
 }
 PAGE_LABELS = {value: label for label, value in PAGE_OPTIONS_OWNER.items()}
@@ -577,6 +615,11 @@ class DashboardShell:
         self._draft_baselines: dict[str, tuple[Any, ...]] = {}
         self._suspend_settings = False
         self._pending_publish: tuple[str, str] | None = None
+
+        # Datasources page (owner-only) state.
+        self._ds_notice = ""
+        self._ds_selected_id: str | None = None
+        self._ds_loaded_raw: dict[str, Any] | None = None
 
         # The catalog is fetched from the read API. A minimal built-in catalog
         # keeps the v4 settings usable when geofig metadata is unavailable, and
@@ -1816,6 +1859,9 @@ class DashboardShell:
     # -- rendering ---------------------------------------------------------
 
     def refresh(self) -> None:
+        self._render()
+
+    def _render(self) -> None:
         self._prune_drafts()
         self._scene_buttons = {}
         self._grid = None
@@ -1840,13 +1886,22 @@ class DashboardShell:
         self._view.objects = objects
 
     def _is_owner(self) -> bool:
-        return bool(getattr(self.session, "role", None) == "owner" and self.auth_store is not None)
+        return bool(getattr(self.session, "role", None) == "owner")
 
     def _render_page(self) -> pn.viewable.Viewable:
         if self._selected_page == PAGE_DATASETS:
             return self._render_datasets_page()
+        if self._selected_page == PAGE_DATASOURCES and self._is_owner():
+            return self._render_datasources_page()
         if self._selected_page == PAGE_USERS and self._is_owner():
             return self._render_users_page()
+        if self._selected_page == PAGE_DASHBOARDS or not self._is_owner():
+            # fall through to dashboards for editor/unknown selections
+            pass
+        if self._selected_page not in (PAGE_DASHBOARDS, PAGE_DATASETS, PAGE_DATASOURCES, PAGE_USERS):
+            self._selected_page = PAGE_DASHBOARDS
+        if self._selected_page in (PAGE_DATASOURCES, PAGE_USERS) and not self._is_owner():
+            self._selected_page = PAGE_DASHBOARDS
         return pn.Row(
             self._render_rail(),
             self._render_canvas(),
@@ -1875,97 +1930,150 @@ class DashboardShell:
         for ds in items:
             cid = str(ds.get("config_id"))
             status = ds.get("status") or {}
-            last = status.get("last_test") or {}
-            runs = status.get("last_run") or {}
+            last_test = status.get("last_test_summary") or {}
+            last_test_at = status.get("last_test_at")
+            last_test_ok = status.get("last_test_ok")
+            last_run = None
+            try:
+                runs = self.admin_client.datasource_runs(cid, limit=1)
+                last_run = runs[0] if runs else None
+            except Exception:
+                last_run = None
+            meta = ds.get("metadata") if isinstance(ds.get("metadata"), dict) else {}
+            source_meta = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+            tags = source_meta.get("tags") if isinstance(source_meta.get("tags"), dict) else {}
+            tag_text = ", ".join([f"{k}={v}" for k,v in tags.items()]) or "(none)"
+            api_name = source_meta.get("api_name") or (((ds.get("endpoint_config") or {}).get("api_name")) if isinstance(ds.get("endpoint_config"), dict) else None) or "(unset)"
+            protocol = ((ds.get("endpoint_config") or {}).get("protocol")) if isinstance(ds.get("endpoint_config"), dict) else None
+            caps = ((ds.get("endpoint_config") or {}).get("capabilities")) if isinstance(ds.get("endpoint_config"), dict) else []
+            cap_count = len(caps) if isinstance(caps, list) else 0
             body = pn.Column(
                 pn.pane.HTML(
                     f"<div style='font-weight:600'>{html.escape(str(ds.get('name') or cid))}</div>"
-                    f"<div class='td-muted'>id={html.escape(cid)} · enabled={bool(ds.get('enabled'))} · v={ds.get('version')}</div>"
-                    f"<div class='td-muted'>last test: {html.escape(str(last.get('ok')))} {html.escape(str(last.get('at') or ''))}</div>"
-                    f"<div class='td-muted'>last run: {html.escape(str(runs.get('status') or 'never'))} {html.escape(str(runs.get('finished_at') or ''))}</div>"
+                    f"<div class='td-muted'>id={html.escape(cid)} · enabled={bool(ds.get('enabled'))} · v={ds.get('version')} · api={html.escape(str(api_name))} · protocol={html.escape(str(protocol or '(unset)'))} · capabilities={cap_count}</div>"
+                    f"<div class='td-muted'>tags: {html.escape(tag_text)}</div>"
+                    f"<div class='td-muted'>last test: ok={html.escape(str(last_test_ok))} at={html.escape(str(last_test_at or 'never'))} msg={html.escape(str((last_test or {}).get('error') or (last_test or {}).get('summary') or ''))[:180]}</div>"
+                    f"<div class='td-muted'>last run: {html.escape(str((last_run or {}).get('status') or 'never'))} at={html.escape(str((last_run or {}).get('finished_at') or ''))} rows={html.escape(str((last_run or {}).get('rows_fetched') or ''))} records={html.escape(str((last_run or {}).get('records_loaded') or ''))}</div>"
                 ),
                 sizing_mode="stretch_width",
             )
             btn_row = pn.Row(sizing_mode="stretch_width")
             for label, action in (
+                ("Load/Edit", lambda e, c=cid: self._ds_load(c)),
                 ("Validate", lambda e, c=cid: self._ds_validate(c)),
                 ("Test", lambda e, c=cid: self._ds_test(c)),
-                ("Status", lambda e, c=cid: self._ds_status(c)),
+                ("Status/Runs", lambda e, c=cid: self._ds_status(c)),
+                ("Enable/Disable", lambda e, c=cid: self._ds_toggle_enabled(c)),
                 ("Delete", lambda e, c=cid: self._ds_delete(c)),
             ):
-                b = pn.widgets.Button(name=label, width=90)
+                b = pn.widgets.Button(name=label, width=110)
                 b.on_click(action)
                 btn_row.append(b)
             rows.append(pn.Column(body, btn_row, pn.layout.Divider(), sizing_mode="stretch_width"))
 
-        # Create/edit form (structured JSON for first pass).
-        config_id = pn.widgets.TextInput(name="Config ID", width=260)
-        name = pn.widgets.TextInput(name="Name", width=260)
-        enabled = pn.widgets.Checkbox(name="Enabled", value=True)
-        endpoint = pn.widgets.TextAreaInput(name="Endpoint config (JSON)", height=180, sizing_mode="stretch_width")
-        transform = pn.widgets.TextAreaInput(name="Transform config (JSON)", height=180, sizing_mode="stretch_width")
-        metadata = pn.widgets.TextAreaInput(name="Metadata (JSON)", value="{}", height=100, sizing_mode="stretch_width")
-        version = pn.widgets.IntInput(name="Version (for update)", value=1, start=1, width=160)
-        save_new = pn.widgets.Button(name="Create", button_type="primary", width=120)
-        save_upd = pn.widgets.Button(name="Update", button_type="default", width=120)
-        load_btn = pn.widgets.Button(name="Load existing", width=120)
+        # Structured + advanced JSON editor
+        selected = None
+        for it in items:
+            if str(it.get("config_id")) == str(self._ds_selected_id):
+                selected = it
+                break
+        if selected is None and self._ds_loaded_raw is not None:
+            selected = self._ds_loaded_raw
+        form = self._ds_form_from_record(selected or self._ds_default_body())
 
-        def _load(_e):
-            try:
-                rec = self.admin_client.get_datasource(config_id.value.strip())
-                name.value = rec.get("name", "")
-                enabled.value = bool(rec.get("enabled", True))
-                endpoint.value = json_dumps(rec.get("endpoint_config", {}))
-                transform.value = json_dumps(rec.get("transform_config", {}))
-                metadata.value = json_dumps(rec.get("metadata", {}))
-                version.value = int(rec.get("version") or 1)
-                self._ds_notice = f"Loaded {config_id.value.strip()}"
-            except Exception as exc:
-                self._ds_notice = f"Load failed: {exc}"
-            self._render()
+        config_id = pn.widgets.TextInput(name="Config ID", value=str(form["config_id"]), width=220)
+        name = pn.widgets.TextInput(name="Name", value=str(form["name"]), width=260)
+        enabled = pn.widgets.Checkbox(name="Enabled", value=bool(form["enabled"]))
+        version = pn.widgets.IntInput(name="Version (for update)", value=int(form["version"]), start=1, width=140)
+        api_name = pn.widgets.TextInput(name="API name", value=str(form["api_name"]), width=220)
+        owner = pn.widgets.TextInput(name="Owner", value=str(form["owner"]), width=180)
+        protocol = pn.widgets.TextInput(name="Protocol (http/soap/etc)", value=str(form["protocol"]), width=160)
+        description = pn.widgets.TextAreaInput(name="Description", value=str(form["description"]), height=60, sizing_mode="stretch_width")
+        tags_text = pn.widgets.TextAreaInput(name="Tags (one per line, key=value)", value=str(form["tags_text"]), height=90, sizing_mode="stretch_width")
 
+        connector_json = pn.widgets.TextAreaInput(name="Connector JSON", value=str(form["connector_json"]), height=140, sizing_mode="stretch_width")
+        auth_json = pn.widgets.TextAreaInput(name="Auth JSON (use secret refs like cred:...; no plaintext secrets)", value=str(form["auth_json"]), height=120, sizing_mode="stretch_width")
+        request_json = pn.widgets.TextAreaInput(name="Request JSON", value=str(form["request_json"]), height=100, sizing_mode="stretch_width")
+        response_json = pn.widgets.TextAreaInput(name="Response JSON", value=str(form["response_json"]), height=90, sizing_mode="stretch_width")
+        provenance_json = pn.widgets.TextAreaInput(name="Provenance JSON", value=str(form["provenance_json"]), height=100, sizing_mode="stretch_width")
+        capabilities_json = pn.widgets.TextAreaInput(name="Capabilities JSON (list; include id/kind/operation/params_schema/cadence/side_effects)", value=str(form["capabilities_json"]), height=170, sizing_mode="stretch_width")
+        credential_schema_json = pn.widgets.TextAreaInput(name="Credential schema JSON (required fields metadata; no secret values)", value=str(form["credential_schema_json"]), height=90, sizing_mode="stretch_width")
+        transform_json = pn.widgets.TextAreaInput(name="Transform JSON (type/mappings/input/identity/target/options)", value=str(form["transform_json"]), height=180, sizing_mode="stretch_width")
+        metadata_json = pn.widgets.TextAreaInput(name="Metadata JSON (advanced; unknown keys preserved)", value=str(form["metadata_json"]), height=120, sizing_mode="stretch_width")
+
+        def _collect_body():
+            base = self._ds_loaded_raw or self._ds_default_body()
+            return self._ds_merge_structured(
+                base,
+                config_id=config_id.value, name=name.value, enabled=enabled.value, api_name=api_name.value,
+                owner=owner.value, description=description.value, tags_text=tags_text.value, protocol=protocol.value,
+                connector_json=connector_json.value, auth_json=auth_json.value, request_json=request_json.value,
+                response_json=response_json.value, provenance_json=provenance_json.value,
+                capabilities_json=capabilities_json.value, credential_schema_json=credential_schema_json.value,
+                transform_json=transform_json.value, metadata_json=metadata_json.value, version=version.value,
+            )
+
+        def _load_existing(_e):
+            cid = config_id.value.strip()
+            if cid:
+                self._ds_load(cid)
         def _create(_e):
-            self._ds_save(False, config_id.value, name.value, enabled.value, endpoint.value, transform.value, metadata.value, version.value)
+            self._ds_save(False, _collect_body)
         def _update(_e):
-            self._ds_save(True, config_id.value, name.value, enabled.value, endpoint.value, transform.value, metadata.value, version.value)
-        load_btn.on_click(_load); save_new.on_click(_create); save_upd.on_click(_update)
+            self._ds_save(True, _collect_body)
+        def _validate_unsaved(_e):
+            self._ds_validate_unsaved(_collect_body)
+        def _test_unsaved(_e):
+            self._ds_test_unsaved_body(_collect_body, test_secrets.value)
+
+        save_new = pn.widgets.Button(name="Create", button_type="primary", width=110)
+        save_upd = pn.widgets.Button(name="Update", button_type="default", width=110)
+        load_btn = pn.widgets.Button(name="Load by ID", width=110)
+        validate_btn = pn.widgets.Button(name="Validate unsaved", width=130)
+        load_btn.on_click(_load_existing); save_new.on_click(_create); save_upd.on_click(_update); validate_btn.on_click(_validate_unsaved)
 
         # Credential write-only form
         cred_id = pn.widgets.TextInput(name="Credential ID", width=220)
         cred_name = pn.widgets.TextInput(name="Credential name", width=220)
-        cred_kind = pn.widgets.TextInput(name="Kind", value="generic", width=140)
-        cred_payload = pn.widgets.TextAreaInput(name="Payload JSON (write-only; never shown)", height=120, sizing_mode="stretch_width")
+        cred_kind = pn.widgets.Select(name="Kind", options=["generic","basic","bearer","soap","header_api_key","query_api_key"], value="generic", width=160)
+        cred_payload = pn.widgets.TextAreaInput(name="Payload JSON (write-only; never shown after save)", placeholder='{"username":"...","password":"..."} or {"token":"..."}', height=120, sizing_mode="stretch_width")
         cred_create = pn.widgets.Button(name="Create/Rotate credential", button_type="primary", width=180)
         def _save_cred(_e):
             self._ds_save_credential(cred_id.value, cred_name.value, cred_kind.value, cred_payload.value)
             cred_payload.value = ""
         cred_create.on_click(_save_cred)
-        cred_rows = [pn.pane.HTML("<p class='td-muted'>Stored secrets are never displayed.</p>")]
+        cred_rows = [pn.pane.HTML("<p class='td-muted'>Stored secrets are never displayed. Endpoint auth should reference <code>cred:&lt;id&gt;:&lt;field&gt;</code> (or supported secret refs). One-time test secrets are not persisted.</p>")]
         for c in creds:
             cred_rows.append(pn.pane.HTML(
                 f"<div><strong>{html.escape(str(c.get('name') or c.get('credential_id')))}</strong> "
-                f"<span class='td-muted'>id={html.escape(str(c.get('credential_id')))} kind={html.escape(str(c.get('kind')))} updated={html.escape(str(c.get('updated_at') or ''))}</span></div>"
+                f"<span class='td-muted'>id={html.escape(str(c.get('credential_id')))} kind={html.escape(str(c.get('kind')))} provider={html.escape(str(c.get('provider') or ''))} active={html.escape(str(c.get('is_active')))} updated={html.escape(str(c.get('updated_at') or ''))} rotated={html.escape(str(c.get('rotated_at') or ''))}</span></div>"
             ))
 
-        # Test-before-save
         test_secrets = pn.widgets.TextAreaInput(name="One-time test secrets JSON (optional; not saved)", value="{}", height=90, sizing_mode="stretch_width")
         test_unsaved = pn.widgets.Button(name="Test unsaved config", width=170)
-        def _test_unsaved(_e):
-            self._ds_test_unsaved(config_id.value, name.value, enabled.value, endpoint.value, transform.value, metadata.value, version.value, test_secrets.value)
         test_unsaved.on_click(_test_unsaved)
 
-        notice_html = f"<p class='td-status'>{html.escape(notice)}</p>" if notice else ""
+        notice_html = f"<p class='td-status {'td-status-error' if 'fail' in str(notice).lower() else ''}'>{html.escape(notice)}</p>" if notice else ""
         return pn.Column(
-            pn.pane.HTML("<h2 style='margin:0;'>Datasources</h2><p class='td-muted'>Owner-only. Configs via admin API; secrets are write-only.</p>" + notice_html),
-            pn.Card(*(rows or [pn.pane.HTML("<p class='td-muted'>No datasource configs.</p>")]), title="Configured sources", sizing_mode="stretch_width"),
+            pn.pane.HTML("<h2 style='margin:0;'>API Endpoints</h2><p class='td-muted'>Owner-only. Manage endpoint configs, tags, credential refs, and safe status via server-side admin API. No secret values are shown.</p>" + notice_html),
+            pn.Card(*(rows or [pn.pane.HTML("<p class='td-muted'>No datasource configs.</p>")]), title="Configured endpoints / status", sizing_mode="stretch_width"),
             pn.Card(
                 pn.Row(config_id, name, enabled, version, sizing_mode="stretch_width"),
-                endpoint,
-                transform,
-                metadata,
+                pn.Row(api_name, owner, protocol, sizing_mode="stretch_width"),
+                description,
+                tags_text,
+                pn.pane.HTML("<p class='td-muted' style='margin:0.25rem 0;'>Structured sections below accept JSON fragments and are merged into the saved config (unknown keys preserved when loading an existing config).</p>"),
+                connector_json,
+                auth_json,
+                pn.Row(request_json, response_json, sizing_mode="stretch_width"),
+                provenance_json,
+                capabilities_json,
+                credential_schema_json,
+                transform_json,
+                metadata_json,
                 test_secrets,
-                pn.Row(load_btn, save_new, save_upd, test_unsaved, sizing_mode="stretch_width"),
-                title="Create / edit datasource (JSON first pass)",
+                pn.Row(load_btn, save_new, save_upd, validate_btn, test_unsaved, sizing_mode="stretch_width"),
+                title="Create / edit endpoint (structured + advanced JSON)",
                 sizing_mode="stretch_width",
             ),
             pn.Card(
@@ -1973,7 +2081,7 @@ class DashboardShell:
                 cred_payload,
                 pn.Row(cred_create),
                 *cred_rows,
-                title="Credentials (write-only)",
+                title="Credentials (write-only metadata/listing)",
                 sizing_mode="stretch_width",
             ),
             sizing_mode="stretch_width",
@@ -1983,28 +2091,119 @@ class DashboardShell:
     def _ds_parse_json(self, label: str, raw: str, default: Any) -> Any:
         raw = (raw or "").strip()
         if not raw:
-            return default
+            return deepcopy(default)
         try:
             return json.loads(raw)
         except Exception as exc:
             raise ValueError(f"{label} must be valid JSON: {exc}") from exc
 
-    def _ds_body(self, config_id, name, enabled, endpoint, transform, metadata, version) -> dict[str, Any]:
+    def _ds_default_body(self) -> dict[str, Any]:
         return {
-            "config_id": config_id.strip(),
-            "name": name.strip(),
-            "enabled": bool(enabled),
-            "endpoint_config": self._ds_parse_json("Endpoint config", endpoint, {}),
-            "transform_config": self._ds_parse_json("Transform config", transform, {}),
-            "metadata": self._ds_parse_json("Metadata", metadata, {}),
-            "version": int(version) if version else 1,
+            "config_id": "",
+            "name": "",
+            "enabled": True,
+            "endpoint_config": {"connector": {}, "auth": {}, "request": {}, "response": {}, "provenance": {}, "capabilities": [], "credential_schema": {}},
+            "transform_config": {"type": "", "mappings": []},
+            "metadata": {"source": {"api_name": "", "owner": "", "description": "", "tags": {}, "metadata": {}}},
+            "version": 1,
         }
 
-    def _ds_save(self, update: bool, config_id, name, enabled, endpoint, transform, metadata, version) -> None:
+    def _ds_merge_structured(self, base: dict[str, Any], *, config_id: str, name: str, enabled: bool, api_name: str, owner: str, description: str, tags_text: str, protocol: str, connector_json: str, auth_json: str, request_json: str, response_json: str, provenance_json: str, capabilities_json: str, credential_schema_json: str, transform_json: str, metadata_json: str, version: int) -> dict[str, Any]:
+        body = deepcopy(base) if isinstance(base, dict) else self._ds_default_body()
+        body["config_id"] = config_id.strip()
+        body["name"] = name.strip()
+        body["enabled"] = bool(enabled)
+        body["version"] = int(version) if version else 1
+
+        endpoint = body.get("endpoint_config") if isinstance(body.get("endpoint_config"), dict) else {}
+        endpoint = deepcopy(endpoint)
+        endpoint["connector"] = self._ds_parse_json("Connector JSON", connector_json, endpoint.get("connector", {}))
+        endpoint["auth"] = self._ds_parse_json("Auth JSON", auth_json, endpoint.get("auth", {}))
+        endpoint["request"] = self._ds_parse_json("Request JSON", request_json, endpoint.get("request", {}))
+        endpoint["response"] = self._ds_parse_json("Response JSON", response_json, endpoint.get("response", {}))
+        endpoint["provenance"] = self._ds_parse_json("Provenance JSON", provenance_json, endpoint.get("provenance", {}))
+        endpoint["capabilities"] = self._ds_parse_json("Capabilities JSON", capabilities_json, endpoint.get("capabilities", []))
+        endpoint["credential_schema"] = self._ds_parse_json("Credential schema JSON", credential_schema_json, endpoint.get("credential_schema", {}))
+        if protocol.strip():
+            endpoint["protocol"] = protocol.strip()
+        elif "protocol" in endpoint and not endpoint.get("protocol"):
+            endpoint.pop("protocol", None)
+        if api_name.strip():
+            endpoint["api_name"] = api_name.strip()
+        body["endpoint_config"] = endpoint
+
+        body["transform_config"] = self._ds_parse_json("Transform JSON", transform_json, body.get("transform_config", {}))
+
+        metadata = self._ds_parse_json("Metadata JSON", metadata_json, body.get("metadata", {}))
+        if not isinstance(metadata, dict):
+            raise ValueError("Metadata JSON must be an object")
+        source_meta = metadata.get("source") if isinstance(metadata.get("source"), dict) else {}
+        source_meta = deepcopy(source_meta)
+        source_meta["tags"] = _tags_from_text(tags_text)
+        if api_name.strip():
+            source_meta["api_name"] = api_name.strip()
+        if owner.strip():
+            source_meta["owner"] = owner.strip()
+        elif "owner" in source_meta and not owner.strip():
+            source_meta.pop("owner", None)
+        if description.strip():
+            source_meta["description"] = description.strip()
+        elif "description" in source_meta and not description.strip():
+            source_meta.pop("description", None)
+        metadata["source"] = source_meta
+        body["metadata"] = metadata
+        return body
+
+    def _ds_form_from_record(self, rec: dict[str, Any]) -> dict[str, Any]:
+        rec = deepcopy(rec or {})
+        endpoint = rec.get("endpoint_config") if isinstance(rec.get("endpoint_config"), dict) else {}
+        transform = rec.get("transform_config") if isinstance(rec.get("transform_config"), dict) else {}
+        metadata = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+        source_meta = metadata.get("source") if isinstance(metadata.get("source"), dict) else {}
+        tags = source_meta.get("tags") if isinstance(source_meta.get("tags"), dict) else {}
+        return {
+            "config_id": rec.get("config_id", ""),
+            "name": rec.get("name", ""),
+            "enabled": bool(rec.get("enabled", True)),
+            "api_name": source_meta.get("api_name") or endpoint.get("api_name") or "",
+            "owner": source_meta.get("owner") or "",
+            "description": source_meta.get("description") or "",
+            "tags_text": _tags_to_text(tags),
+            "protocol": endpoint.get("protocol") or "",
+            "connector_json": _json_dumps(endpoint.get("connector", {})),
+            "auth_json": _json_dumps(endpoint.get("auth", {})),
+            "request_json": _json_dumps(endpoint.get("request", {})),
+            "response_json": _json_dumps(endpoint.get("response", {})),
+            "provenance_json": _json_dumps(endpoint.get("provenance", {})),
+            "capabilities_json": _json_dumps(endpoint.get("capabilities", [])),
+            "credential_schema_json": _json_dumps(endpoint.get("credential_schema", {})),
+            "transform_json": _json_dumps(transform),
+            "metadata_json": _json_dumps(metadata),
+            "version": int(rec.get("version") or 1),
+        }
+
+    def _ds_body(self, config_id, name, enabled, endpoint, transform, metadata, version) -> dict[str, Any]:
+        # Back-compat shim for older call sites/tests.
+        base = self._ds_loaded_raw or self._ds_default_body()
+        return self._ds_merge_structured(
+            base,
+            config_id=config_id, name=name, enabled=enabled, api_name="", owner="", description="", tags_text="",
+            protocol="", connector_json=endpoint if isinstance(endpoint, str) else _json_dumps(endpoint),
+            auth_json="{}", request_json="{}", response_json="{}", provenance_json="{}", capabilities_json="[]",
+            credential_schema_json="{}", transform_json=transform if isinstance(transform, str) else _json_dumps(transform),
+            metadata_json=metadata if isinstance(metadata, str) else _json_dumps(metadata), version=version,
+        )
+
+    def _ds_save(self, update: bool, config_id_or_body, name=None, enabled=None, endpoint=None, transform=None, metadata=None, version=None) -> None:
         if not self._is_owner() or self.admin_client is None:
             self._ds_notice = "Not authorized."; self._render(); return
         try:
-            body = self._ds_body(config_id, name, enabled, endpoint, transform, metadata, version)
+            if isinstance(config_id_or_body, dict):
+                body = config_id_or_body
+            else:
+                body = self._ds_body(config_id_or_body, name, enabled, endpoint, transform, metadata, version)
+            if not body.get("config_id") or not body.get("name"):
+                raise ValueError("config_id and name are required")
             if update:
                 self.admin_client.update_datasource(body["config_id"], body)
                 self._audit("dashboard.datasource.update", config_id=body["config_id"])
@@ -2013,40 +2212,99 @@ class DashboardShell:
                 self.admin_client.create_datasource(body)
                 self._audit("dashboard.datasource.create", config_id=body["config_id"])
                 self._ds_notice = f"Created {body['config_id']}"
+            self._ds_selected_id = body["config_id"]
+            self._ds_loaded_raw = body
         except Exception as exc:
             self._ds_notice = f"Save failed: {exc}"
+        self._render()
+
+    def _ds_load(self, config_id: str) -> None:
+        if not self._is_owner() or self.admin_client is None: return
+        try:
+            rec = self.admin_client.get_datasource(config_id)
+            self._ds_loaded_raw = rec
+            self._ds_selected_id = config_id
+            self._ds_notice = f"Loaded {config_id}"
+        except Exception as exc:
+            self._ds_notice = f"Load failed: {exc}"
+        self._render()
+
+    def _ds_toggle_enabled(self, config_id: str) -> None:
+        if not self._is_owner() or self.admin_client is None: return
+        try:
+            rec = self.admin_client.get_datasource(config_id)
+            rec["enabled"] = not bool(rec.get("enabled", True))
+            self.admin_client.update_datasource(config_id, rec)
+            self._audit("dashboard.datasource.toggle", config_id=config_id, enabled=rec["enabled"])
+            self._ds_notice = f"{'Enabled' if rec['enabled'] else 'Disabled'} {config_id}"
+        except Exception as exc:
+            self._ds_notice = f"Enable/disable failed: {exc}"
         self._render()
 
     def _ds_validate(self, config_id: str) -> None:
         if not self._is_owner() or self.admin_client is None: return
         try:
             res = self.admin_client.validate_datasource(config_id)
-            self._ds_notice = f"Validate {config_id}: {res}"
+            self._ds_notice = f"Validate {config_id}: ok={res.get('ok', True)} {res}"
         except Exception as exc:
             self._ds_notice = f"Validate failed: {exc}"
         self._audit("dashboard.datasource.validate", config_id=config_id)
+        self._render()
+
+    def _ds_validate_unsaved(self, body_or_builder) -> None:
+        if not self._is_owner() or self.admin_client is None: return
+        try:
+            body = body_or_builder() if callable(body_or_builder) else body_or_builder
+            if not str(body.get("config_id", "")).strip():
+                raise ValueError("config_id is required")
+            if not str(body.get("name", "")).strip():
+                raise ValueError("name is required")
+            if not isinstance(body.get("endpoint_config"), dict):
+                raise ValueError("endpoint_config must be an object")
+            if not isinstance(body.get("transform_config"), dict):
+                raise ValueError("transform_config must be an object")
+            if not isinstance(body.get("metadata"), dict):
+                raise ValueError("metadata must be an object")
+            self._ds_notice = f"Unsaved config looks structurally valid for {body.get('config_id')} (server-side validation occurs on save/test)."
+        except Exception as exc:
+            self._ds_notice = f"Validate failed: {exc}"
         self._render()
 
     def _ds_test(self, config_id: str) -> None:
         if not self._is_owner() or self.admin_client is None: return
         try:
             res = self.admin_client.test_connection(config_id)
-            self._ds_notice = f"Test {config_id}: {res}"
+            self._ds_notice = f"Test {config_id}: ok={res.get('ok')} {res}"
         except Exception as exc:
             self._ds_notice = f"Test failed: {exc}"
         self._audit("dashboard.datasource.test", config_id=config_id)
         self._render()
 
     def _ds_test_unsaved(self, config_id, name, enabled, endpoint, transform, metadata, version, secrets_raw) -> None:
+        # Back-compat signature.
         if not self._is_owner() or self.admin_client is None: return
         try:
             body = self._ds_body(config_id, name, enabled, endpoint, transform, metadata, version)
             secrets = self._ds_parse_json("Test secrets", secrets_raw, {})
             res = self.admin_client.test_connection_unsaved(config=body, secrets=secrets)
-            self._ds_notice = f"Unsaved test {body['config_id']}: {res}"
+            self._ds_notice = f"Unsaved test {body['config_id']}: ok={res.get('ok')} {res}"
         except Exception as exc:
             self._ds_notice = f"Unsaved test failed: {exc}"
         self._audit("dashboard.datasource.test_unsaved", config_id=(config_id or "").strip())
+        self._render()
+
+    def _ds_test_unsaved_body(self, body_or_builder, secrets_raw: str) -> None:
+        if not self._is_owner() or self.admin_client is None: return
+        try:
+            body = body_or_builder() if callable(body_or_builder) else body_or_builder
+            secrets = self._ds_parse_json("Test secrets", secrets_raw, {})
+            if not isinstance(secrets, dict):
+                raise ValueError("Test secrets JSON must be an object")
+            res = self.admin_client.test_connection_unsaved(config=body, secrets=secrets)
+            self._ds_notice = f"Unsaved test {body.get('config_id')}: ok={res.get('ok')} {res}"
+        except Exception as exc:
+            self._ds_notice = f"Unsaved test failed: {exc}"
+        self._audit("dashboard.datasource.test_unsaved", config_id=str(body.get('config_id','')).strip())
         self._render()
 
     def _ds_status(self, config_id: str) -> None:
@@ -2054,7 +2312,25 @@ class DashboardShell:
         try:
             st = self.admin_client.datasource_status(config_id)
             runs = self.admin_client.datasource_runs(config_id, limit=5)
-            self._ds_notice = f"Status {config_id}: status={st} runs={runs[:2]}"
+            run_summary = [
+                {
+                    "status": r.get("status"),
+                    "trigger": r.get("trigger"),
+                    "started_at": r.get("started_at"),
+                    "finished_at": r.get("finished_at"),
+                    "rows_fetched": r.get("rows_fetched"),
+                    "records_loaded": r.get("records_loaded"),
+                    "error_summary": ((r.get("error") or {}) if isinstance(r.get("error"), dict) else {}),
+                }
+                for r in runs[:3]
+            ]
+            self._ds_notice = (
+                f"Status {config_id}: enabled={st.get('config',{}).get('enabled') if isinstance(st.get('config'), dict) else ''} "
+                f"last_test_ok={st.get('state',{}).get('last_test_ok') if isinstance(st.get('state'), dict) else ''} "
+                f"last_run={((st.get('state') or {}).get('last_run_at')) if isinstance(st.get('state'), dict) else ''} "
+                f"last_error={(st.get('state') or {}).get('last_error') if isinstance(st.get('state'), dict) else ''} "
+                f"runs={run_summary}"
+            )
         except Exception as exc:
             self._ds_notice = f"Status failed: {exc}"
         self._render()

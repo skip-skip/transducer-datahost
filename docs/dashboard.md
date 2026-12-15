@@ -116,6 +116,28 @@ in PostgreSQL.
 > evaluated against canonical DB schema. Dataset filtering remains downstream of main DB/cache
 > materialization; scheduler pulls are planned from dataset demand declarations only.
 
+## 3.1 API Endpoints page (owner-only)
+
+Owners get an **API Endpoints** page (dashboard nav) for datasource endpoint
+configuration and safe operational status. It is server-side only: the browser
+never calls the admin API and never receives admin/read tokens or secret
+values.
+
+- Backed by datasource admin API (`/admin/v1/datasources*`, `/admin/v1/credentials*`)
+  via `AdminClient` using `DASHBOARD_ADMIN_API_URL` + `DASHBOARD_ADMIN_API_TOKEN`.
+- Endpoint config editor supports structured fields (name/id/enabled/api name/
+  owner/description/tags/protocol/connector/auth/request/response/provenance/
+  capabilities/credential schema/transform/metadata) plus an **Advanced JSON**
+  escape hatch. Unknown config keys are preserved when editing existing records.
+- Credentials are write-only: the UI lists credential metadata only and submits
+  create/rotate payloads; stored secret values are never displayed or returned.
+  Endpoint auth should reference secret refs (for example `cred:<id>:<field>`).
+  "Test unsaved config" accepts one-time secrets and does not persist them.
+- Status/actions: validate, test saved connection, test unsaved config, view
+  status/recent runs, enable/disable, delete. Errors are shown as safe summaries.
+- Dataset-demand pull scheduling controls remain on the Datasets page (ticket 019);
+  this page manages endpoint definitions/credentials/status.
+
 ```json
 {
   "version": 5,

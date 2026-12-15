@@ -209,19 +209,26 @@ def make_shell(
     store.ensure()
     settings = DashboardSettings(
         read_api_url="http://read-api:8080",
+        read_api_token="read-token",
         secret_key="x" * 32,
         state_dir=tmp_path,
         default_window_days=default_window_days,
         max_range_days=max_range_days,
         cookie_secure=False,
     )
+    session = type("S", (), {"label": label, "user_id": 1, "email": f"{label}@example.com", "role": "owner", "session_version": 1, "is_owner": True})()
     shell = DashboardShell(
         store,
         client or FakeReadClient(),  # type: ignore[arg-type]
-        Session(label=label, token=token),
+        session,  # type: ignore[arg-type]
         settings,
         broker,
     )
+    # legacy tests use label-based UI keys; map label to session identity for those helpers
+    shell.session.label = label  # type: ignore[attr-defined]
+    shell.session.user_id = 1 if label == 'alice' else 2
+    shell.session.email = f"{label}@example.com"
+
     return shell, store
 
 
@@ -284,6 +291,166 @@ def test_the_rail_overrides_the_panel_minimum_width(tmp_path) -> None:
     assert shell.rail.stylesheets == [RAIL_CSS]
     assert "min-width: 0 !important" in RAIL_CSS
     assert "width: max-content !important" in RAIL_CSS
+
+
+class FakeAdminClient:
+    def __init__(self) -> None:
+        self.items: dict[str, dict[str, Any]] = {
+            "mace-a": {
+                "config_id": "mace-a",
+                "name": "MACE A",
+                "enabled": True,
+                "version": 2,
+                "endpoint_config": {
+                    "api_name": "MACE WebComm",
+                    "protocol": "http",
+                    "connector": {"type": "http_json"},
+                    "auth": {"type": "basic", "credential": {"ref": "cred:mace-basic:password"}},
+                    "capabilities": [{"id": "download_csv", "kind": "pull"}],
+                },
+                "transform_config": {"type": "mace_webcomm_csv", "mappings": [{"source_path": "a", "target_field": "raw_value"}]},
+                "metadata": {"source": {"api_name": "MACE WebComm", "owner": "ops", "description": "desc", "tags": {"site": "alpha", "env": "prod"}}},
+                "status": {"last_test_ok": True, "last_test_at": "2026-01-01T00:00:00+00:00", "last_test_summary": {"ok": True}},
+            }
+        }
+        self.credentials = [{"credential_id": "mace-basic", "name": "MACE basic", "kind": "basic", "provider": "manual", "is_active": True, "updated_at": "2026-01-01T00:00:00+00:00"}]
+        self.created: list[dict[str, Any]] = []
+        self.updated: list[dict[str, Any]] = []
+        self.validated: list[str] = []
+        self.tested: list[str] = []
+        self.unsaved_tests: list[dict[str, Any]] = []
+        self.saved_creds: list[dict[str, Any]] = []
+
+    def list_datasources(self):
+        return list(self.items.values())
+
+    def get_datasource(self, config_id: str):
+        return json.loads(json.dumps(self.items[config_id]))
+
+    def datasource_status(self, config_id: str):
+        return {"config": self.items[config_id], "state": {"last_test_ok": True, "last_run_at": "2026-01-01T00:00:00+00:00", "last_error": None}}
+
+    def datasource_runs(self, config_id: str, limit: int = 10):
+        return [{"status": "succeeded", "trigger": "manual", "started_at": "2026-01-01T00:00:00+00:00", "finished_at": "2026-01-01T00:01:00+00:00", "rows_fetched": 10, "records_loaded": 10, "error": None}]
+
+    def create_datasource(self, body):
+        self.created.append(body)
+        self.items[body["config_id"]] = dict(body, status={})
+        return {"config_id": body["config_id"]}
+
+    def update_datasource(self, config_id, body):
+        self.updated.append(body)
+        self.items[config_id] = dict(body, status=self.items.get(config_id, {}).get("status", {}))
+        return {"config_id": config_id}
+
+    def validate_datasource(self, config_id):
+        self.validated.append(config_id)
+        return {"ok": True, "config_id": config_id}
+
+    def test_connection(self, config_id):
+        self.tested.append(config_id)
+        return {"ok": True, "config_id": config_id}
+
+    def test_connection_unsaved(self, *, config, secrets=None):
+        self.unsaved_tests.append({"config": config, "secrets": secrets or {}})
+        return {"ok": True, "config_id": config.get("config_id")}
+
+    def delete_datasource(self, config_id):
+        self.items.pop(config_id, None)
+        return {"ok": True}
+
+    def list_credentials(self):
+        return list(self.credentials)
+
+    def create_credential(self, body):
+        self.saved_creds.append(body)
+        return body
+
+    def update_credential(self, credential_id, body):
+        self.saved_creds.append(body)
+        return body
+
+    def list_dataset_demands(self): return []
+    def get_dataset_demand_status(self): return {"items": []}
+
+
+def _all_text(obj: Any) -> str:
+    parts: list[str] = []
+    for attr in ("object", "text", "title", "name", "value"):
+        v = getattr(obj, attr, None)
+        if isinstance(v, str):
+            parts.append(v)
+    for attr in ("objects",):
+        v = getattr(obj, attr, None)
+        if isinstance(v, (list, tuple)):
+            for child in v:
+                parts.append(_all_text(child))
+    return " ".join(parts)
+
+
+def test_owner_page_selector_includes_api_endpoints(tmp_path) -> None:
+    from transducer_dashboard.auth import Session
+    settings = DashboardSettings(read_api_url="http://unused", read_api_token="t", secret_key="x"*32, state_dir=tmp_path, cookie_secure=False)
+    shell = DashboardShell(StateStore(tmp_path), FakeReadClient(), Session(user_id=1, email="owner@example.com", role="owner", session_version=1), settings, admin_client=FakeAdminClient())
+    assert "API Endpoints" in shell.page_selector.options
+    shell.page_selector.value = "datasources"
+    shell._render()
+    html = _all_text(shell.view)
+    assert "API Endpoints" in html
+    assert "Owner-only. Manage endpoint configs" in html
+
+
+def test_editor_cannot_route_to_api_endpoints(tmp_path) -> None:
+    from transducer_dashboard.auth import Session
+    settings = DashboardSettings(read_api_url="http://unused", read_api_token="t", secret_key="x"*32, state_dir=tmp_path, cookie_secure=False)
+    shell = DashboardShell(StateStore(tmp_path), FakeReadClient(), Session(user_id=2, email="editor@example.com", role="editor", session_version=1), settings, admin_client=FakeAdminClient())
+    assert "API Endpoints" not in shell.page_selector.options
+    shell._selected_page = "datasources"
+    shell._render()
+    html = " ".join(str(getattr(o, "object", getattr(o, "text", ""))) for o in getattr(shell.view, "objects", []))
+    assert "Owner-only. Manage endpoint configs" not in html
+
+
+def test_datasource_save_preserves_unknown_fields_and_tags(tmp_path) -> None:
+    from transducer_dashboard.auth import Session
+    settings = DashboardSettings(read_api_url="http://unused", read_api_token="t", secret_key="x"*32, state_dir=tmp_path, cookie_secure=False)
+    admin = FakeAdminClient()
+    shell = DashboardShell(StateStore(tmp_path), FakeReadClient(), Session(user_id=1, email="owner@example.com", role="owner", session_version=1), settings, admin_client=admin)
+    shell._ds_load("mace-a")
+    base = admin.get_datasource("mace-a")
+    body = shell._ds_merge_structured(
+        base,
+        config_id="mace-a", name="MACE A2", enabled=True, api_name="MACE WebComm", owner="ops2", description="desc2",
+        tags_text="site=beta\nenv=prod", protocol="http",
+        connector_json='{"type":"http_json","keep":true}', auth_json='{"type":"basic","credential":{"ref":"cred:mace-basic:password"}}',
+        request_json='{"method":"GET"}', response_json='{"format":"csv"}', provenance_json='{"source_system":"mace"}',
+        capabilities_json='[{"id":"download_csv","kind":"pull","operation":"download","side_effects":"none"}]',
+        credential_schema_json='{"required_fields":["username","password"]}',
+        transform_json='{"type":"mace_webcomm_csv","mappings":[{"source_path":"a","target_field":"raw_value"}],"extra":true}',
+        metadata_json='{"source":{"api_name":"MACE WebComm","tags":{"site":"alpha"},"custom":"keep"},"other":1}',
+        version=2,
+    )
+    shell._ds_save(True, body)
+    saved = admin.updated[-1]
+    assert saved["endpoint_config"]["connector"]["keep"] is True
+    assert saved["transform_config"]["extra"] is True
+    assert saved["metadata"]["source"]["tags"] == {"site": "beta", "env": "prod"}
+    assert saved["metadata"]["source"]["custom"] == "keep"
+    assert saved["metadata"]["other"] == 1
+
+
+def test_datasource_unsaved_test_does_not_persist_secrets(tmp_path) -> None:
+    from transducer_dashboard.auth import Session
+    settings = DashboardSettings(read_api_url="http://unused", read_api_token="t", secret_key="x"*32, state_dir=tmp_path, cookie_secure=False)
+    admin = FakeAdminClient()
+    shell = DashboardShell(StateStore(tmp_path), FakeReadClient(), Session(user_id=1, email="owner@example.com", role="owner", session_version=1), settings, admin_client=admin)
+    shell._ds_load("mace-a")
+    body = admin.get_datasource("mace-a")
+    shell._ds_test_unsaved_body(body, '{"cred:mace-basic:password":"secret"}')
+    assert admin.unsaved_tests[0]["secrets"]["cred:mace-basic:password"] == "secret"
+    assert admin.created == []
+    assert admin.updated == []
+    assert "secret" not in json.dumps(admin.items)
 
 
 def test_create_scene_selects_and_persists_it(tmp_path) -> None:
