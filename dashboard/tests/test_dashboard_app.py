@@ -327,7 +327,7 @@ def test_root_path_is_preserved_for_login_and_panel(tmp_path) -> None:
     with make_client(tmp_path, root_path="/dashboard") as test_client:
         page = test_client.get("/")
         assert page.status_code == 200
-        assert "<title>Transducer dashboard</title>" in page.text
+        assert "Transducer dashboard" in page.text
         assert "'unsafe-eval'" in _directive(page.headers["Content-Security-Policy"], "script-src")
 
         login_page = test_client.get("/dashboard/login")

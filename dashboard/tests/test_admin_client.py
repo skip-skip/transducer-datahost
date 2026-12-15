@@ -1,0 +1,38 @@
+import httpx
+
+from transducer_dashboard.admin_client import AdminApiError, AdminClient
+
+
+def test_admin_client_lists_datasources() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer tok"
+        assert request.url.path == "/admin/v1/datasources"
+        return httpx.Response(200, json={"items": [{"config_id": "mace-a"}], "count": 1})
+
+    transport = httpx.MockTransport(handler)
+    client = AdminClient("http://admin", "tok")
+    client._client = httpx.Client(base_url="http://admin", transport=transport)
+    try:
+        items = client.list_datasources()
+    finally:
+        client.close()
+    assert items[0]["config_id"] == "mace-a"
+
+
+def test_admin_client_surfaces_error() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "bad config"}})
+
+    transport = httpx.MockTransport(handler)
+    client = AdminClient("http://admin", "tok")
+    client._client = httpx.Client(base_url="http://admin", transport=transport)
+    try:
+        try:
+            client.validate_datasource("x")
+        except AdminApiError as exc:
+            assert exc.status_code == 400
+            assert "bad config" in str(exc)
+        else:
+            raise AssertionError("expected AdminApiError")
+    finally:
+        client.close()

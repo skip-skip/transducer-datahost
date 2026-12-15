@@ -535,6 +535,7 @@ class DashboardShell:
         settings: DashboardSettings,
         broker: ChangeBroker | None = None,
         auth_store: Any | None = None,
+        admin_client: Any | None = None,
     ) -> None:
         self.store = store
         self.client = client
@@ -542,6 +543,7 @@ class DashboardShell:
         self.settings = settings
         self._broker = broker
         self.auth_store = auth_store
+        self.admin_client = admin_client
         self._document = pn.state.curdoc
 
         self._state: dict[str, Any] = {}
@@ -1851,6 +1853,237 @@ class DashboardShell:
             sizing_mode="stretch_both",
             styles={"min-height": "0"},
         )
+
+    # -- datasources (owner-only) ------------------------------------------
+
+    def _render_datasources_page(self) -> pn.Column:
+        if not self._is_owner() or self.admin_client is None:
+            msg = "Datasource admin API is not configured." if self._is_owner() else "Not authorized."
+            return pn.Column(pn.pane.HTML(f"<p class='td-muted'>{html.escape(msg)}</p>"))
+        notice = getattr(self, "_ds_notice", "")
+        try:
+            items = self.admin_client.list_datasources()
+            creds = self.admin_client.list_credentials()
+        except Exception as exc:
+            return pn.Column(
+                pn.pane.HTML(
+                    f"<p class='td-status td-status-error'>Failed to load datasources: {html.escape(str(exc))}</p>"
+                )
+            )
+
+        rows = []
+        for ds in items:
+            cid = str(ds.get("config_id"))
+            status = ds.get("status") or {}
+            last = status.get("last_test") or {}
+            runs = status.get("last_run") or {}
+            body = pn.Column(
+                pn.pane.HTML(
+                    f"<div style='font-weight:600'>{html.escape(str(ds.get('name') or cid))}</div>"
+                    f"<div class='td-muted'>id={html.escape(cid)} · enabled={bool(ds.get('enabled'))} · v={ds.get('version')}</div>"
+                    f"<div class='td-muted'>last test: {html.escape(str(last.get('ok')))} {html.escape(str(last.get('at') or ''))}</div>"
+                    f"<div class='td-muted'>last run: {html.escape(str(runs.get('status') or 'never'))} {html.escape(str(runs.get('finished_at') or ''))}</div>"
+                ),
+                sizing_mode="stretch_width",
+            )
+            btn_row = pn.Row(sizing_mode="stretch_width")
+            for label, action in (
+                ("Validate", lambda e, c=cid: self._ds_validate(c)),
+                ("Test", lambda e, c=cid: self._ds_test(c)),
+                ("Status", lambda e, c=cid: self._ds_status(c)),
+                ("Delete", lambda e, c=cid: self._ds_delete(c)),
+            ):
+                b = pn.widgets.Button(name=label, width=90)
+                b.on_click(action)
+                btn_row.append(b)
+            rows.append(pn.Column(body, btn_row, pn.layout.Divider(), sizing_mode="stretch_width"))
+
+        # Create/edit form (structured JSON for first pass).
+        config_id = pn.widgets.TextInput(name="Config ID", width=260)
+        name = pn.widgets.TextInput(name="Name", width=260)
+        enabled = pn.widgets.Checkbox(name="Enabled", value=True)
+        endpoint = pn.widgets.TextAreaInput(name="Endpoint config (JSON)", height=180, sizing_mode="stretch_width")
+        transform = pn.widgets.TextAreaInput(name="Transform config (JSON)", height=180, sizing_mode="stretch_width")
+        metadata = pn.widgets.TextAreaInput(name="Metadata (JSON)", value="{}", height=100, sizing_mode="stretch_width")
+        version = pn.widgets.IntInput(name="Version (for update)", value=1, start=1, width=160)
+        save_new = pn.widgets.Button(name="Create", button_type="primary", width=120)
+        save_upd = pn.widgets.Button(name="Update", button_type="default", width=120)
+        load_btn = pn.widgets.Button(name="Load existing", width=120)
+
+        def _load(_e):
+            try:
+                rec = self.admin_client.get_datasource(config_id.value.strip())
+                name.value = rec.get("name", "")
+                enabled.value = bool(rec.get("enabled", True))
+                endpoint.value = json_dumps(rec.get("endpoint_config", {}))
+                transform.value = json_dumps(rec.get("transform_config", {}))
+                metadata.value = json_dumps(rec.get("metadata", {}))
+                version.value = int(rec.get("version") or 1)
+                self._ds_notice = f"Loaded {config_id.value.strip()}"
+            except Exception as exc:
+                self._ds_notice = f"Load failed: {exc}"
+            self._render()
+
+        def _create(_e):
+            self._ds_save(False, config_id.value, name.value, enabled.value, endpoint.value, transform.value, metadata.value, version.value)
+        def _update(_e):
+            self._ds_save(True, config_id.value, name.value, enabled.value, endpoint.value, transform.value, metadata.value, version.value)
+        load_btn.on_click(_load); save_new.on_click(_create); save_upd.on_click(_update)
+
+        # Credential write-only form
+        cred_id = pn.widgets.TextInput(name="Credential ID", width=220)
+        cred_name = pn.widgets.TextInput(name="Credential name", width=220)
+        cred_kind = pn.widgets.TextInput(name="Kind", value="generic", width=140)
+        cred_payload = pn.widgets.TextAreaInput(name="Payload JSON (write-only; never shown)", height=120, sizing_mode="stretch_width")
+        cred_create = pn.widgets.Button(name="Create/Rotate credential", button_type="primary", width=180)
+        def _save_cred(_e):
+            self._ds_save_credential(cred_id.value, cred_name.value, cred_kind.value, cred_payload.value)
+            cred_payload.value = ""
+        cred_create.on_click(_save_cred)
+        cred_rows = [pn.pane.HTML("<p class='td-muted'>Stored secrets are never displayed.</p>")]
+        for c in creds:
+            cred_rows.append(pn.pane.HTML(
+                f"<div><strong>{html.escape(str(c.get('name') or c.get('credential_id')))}</strong> "
+                f"<span class='td-muted'>id={html.escape(str(c.get('credential_id')))} kind={html.escape(str(c.get('kind')))} updated={html.escape(str(c.get('updated_at') or ''))}</span></div>"
+            ))
+
+        # Test-before-save
+        test_secrets = pn.widgets.TextAreaInput(name="One-time test secrets JSON (optional; not saved)", value="{}", height=90, sizing_mode="stretch_width")
+        test_unsaved = pn.widgets.Button(name="Test unsaved config", width=170)
+        def _test_unsaved(_e):
+            self._ds_test_unsaved(config_id.value, name.value, enabled.value, endpoint.value, transform.value, metadata.value, version.value, test_secrets.value)
+        test_unsaved.on_click(_test_unsaved)
+
+        notice_html = f"<p class='td-status'>{html.escape(notice)}</p>" if notice else ""
+        return pn.Column(
+            pn.pane.HTML("<h2 style='margin:0;'>Datasources</h2><p class='td-muted'>Owner-only. Configs via admin API; secrets are write-only.</p>" + notice_html),
+            pn.Card(*(rows or [pn.pane.HTML("<p class='td-muted'>No datasource configs.</p>")]), title="Configured sources", sizing_mode="stretch_width"),
+            pn.Card(
+                pn.Row(config_id, name, enabled, version, sizing_mode="stretch_width"),
+                endpoint,
+                transform,
+                metadata,
+                test_secrets,
+                pn.Row(load_btn, save_new, save_upd, test_unsaved, sizing_mode="stretch_width"),
+                title="Create / edit datasource (JSON first pass)",
+                sizing_mode="stretch_width",
+            ),
+            pn.Card(
+                pn.Row(cred_id, cred_name, cred_kind, sizing_mode="stretch_width"),
+                cred_payload,
+                pn.Row(cred_create),
+                *cred_rows,
+                title="Credentials (write-only)",
+                sizing_mode="stretch_width",
+            ),
+            sizing_mode="stretch_width",
+            styles={"padding": "1rem", "max-width": "1200px"},
+        )
+
+    def _ds_parse_json(self, label: str, raw: str, default: Any) -> Any:
+        raw = (raw or "").strip()
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except Exception as exc:
+            raise ValueError(f"{label} must be valid JSON: {exc}") from exc
+
+    def _ds_body(self, config_id, name, enabled, endpoint, transform, metadata, version) -> dict[str, Any]:
+        return {
+            "config_id": config_id.strip(),
+            "name": name.strip(),
+            "enabled": bool(enabled),
+            "endpoint_config": self._ds_parse_json("Endpoint config", endpoint, {}),
+            "transform_config": self._ds_parse_json("Transform config", transform, {}),
+            "metadata": self._ds_parse_json("Metadata", metadata, {}),
+            "version": int(version) if version else 1,
+        }
+
+    def _ds_save(self, update: bool, config_id, name, enabled, endpoint, transform, metadata, version) -> None:
+        if not self._is_owner() or self.admin_client is None:
+            self._ds_notice = "Not authorized."; self._render(); return
+        try:
+            body = self._ds_body(config_id, name, enabled, endpoint, transform, metadata, version)
+            if update:
+                self.admin_client.update_datasource(body["config_id"], body)
+                self._audit("dashboard.datasource.update", config_id=body["config_id"])
+                self._ds_notice = f"Updated {body['config_id']}"
+            else:
+                self.admin_client.create_datasource(body)
+                self._audit("dashboard.datasource.create", config_id=body["config_id"])
+                self._ds_notice = f"Created {body['config_id']}"
+        except Exception as exc:
+            self._ds_notice = f"Save failed: {exc}"
+        self._render()
+
+    def _ds_validate(self, config_id: str) -> None:
+        if not self._is_owner() or self.admin_client is None: return
+        try:
+            res = self.admin_client.validate_datasource(config_id)
+            self._ds_notice = f"Validate {config_id}: {res}"
+        except Exception as exc:
+            self._ds_notice = f"Validate failed: {exc}"
+        self._audit("dashboard.datasource.validate", config_id=config_id)
+        self._render()
+
+    def _ds_test(self, config_id: str) -> None:
+        if not self._is_owner() or self.admin_client is None: return
+        try:
+            res = self.admin_client.test_connection(config_id)
+            self._ds_notice = f"Test {config_id}: {res}"
+        except Exception as exc:
+            self._ds_notice = f"Test failed: {exc}"
+        self._audit("dashboard.datasource.test", config_id=config_id)
+        self._render()
+
+    def _ds_test_unsaved(self, config_id, name, enabled, endpoint, transform, metadata, version, secrets_raw) -> None:
+        if not self._is_owner() or self.admin_client is None: return
+        try:
+            body = self._ds_body(config_id, name, enabled, endpoint, transform, metadata, version)
+            secrets = self._ds_parse_json("Test secrets", secrets_raw, {})
+            res = self.admin_client.test_connection_unsaved(config=body, secrets=secrets)
+            self._ds_notice = f"Unsaved test {body['config_id']}: {res}"
+        except Exception as exc:
+            self._ds_notice = f"Unsaved test failed: {exc}"
+        self._audit("dashboard.datasource.test_unsaved", config_id=(config_id or "").strip())
+        self._render()
+
+    def _ds_status(self, config_id: str) -> None:
+        if not self._is_owner() or self.admin_client is None: return
+        try:
+            st = self.admin_client.datasource_status(config_id)
+            runs = self.admin_client.datasource_runs(config_id, limit=5)
+            self._ds_notice = f"Status {config_id}: status={st} runs={runs[:2]}"
+        except Exception as exc:
+            self._ds_notice = f"Status failed: {exc}"
+        self._render()
+
+    def _ds_delete(self, config_id: str) -> None:
+        if not self._is_owner() or self.admin_client is None: return
+        try:
+            self.admin_client.delete_datasource(config_id)
+            self._audit("dashboard.datasource.delete", config_id=config_id)
+            self._ds_notice = f"Deleted {config_id}"
+        except Exception as exc:
+            self._ds_notice = f"Delete failed: {exc}"
+        self._render()
+
+    def _ds_save_credential(self, cred_id: str, name: str, kind: str, payload_raw: str) -> None:
+        if not self._is_owner() or self.admin_client is None: return
+        try:
+            payload = self._ds_parse_json("Credential payload", payload_raw, {})
+            body = {"credential_id": cred_id.strip(), "name": name.strip() or cred_id.strip(), "kind": kind.strip() or "generic", "provider": "manual", "scope": None, "payload": payload}
+            # create or rotate via PUT by id
+            try:
+                self.admin_client.create_credential(body)
+            except Exception:
+                self.admin_client.rotate_credential(body["credential_id"], body)
+            self._audit("dashboard.credential.upsert", credential_id=body["credential_id"], kind=body["kind"])
+            self._ds_notice = f"Saved credential {body['credential_id']} (value not shown)."
+        except Exception as exc:
+            self._ds_notice = f"Credential save failed: {exc}"
+        self._render()
 
     # -- users (owner-only) -------------------------------------------------
 

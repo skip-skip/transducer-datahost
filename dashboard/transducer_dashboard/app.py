@@ -14,6 +14,7 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from panel.io.fastapi import add_applications
 
+from .admin_client import AdminClient
 from .auth import (
     COOKIE_NAME,
     CSRF_COOKIE_NAME,
@@ -108,6 +109,7 @@ def create_app(
     settings: DashboardSettings | None = None,
     read_client: ReadClient | None = None,
     auth_store: DashboardAuthStore | None = None,
+    admin_client: AdminClient | None = None,
 ) -> FastAPI:
     settings = settings or DashboardSettings.from_env()
     client = read_client or ReadClient(settings.read_api_url, timeout=settings.request_timeout)
@@ -116,6 +118,12 @@ def create_app(
 
     auth = auth_store or DashboardAuthStore(settings.db_dsn())
     bootstrap_owner_if_needed(auth, email=settings.owner_email, password=settings.owner_password)
+    if admin_client is None and settings.admin_api_url and settings.admin_api_token:
+        admin_client = AdminClient(
+            settings.admin_api_url,
+            settings.admin_api_token,
+            timeout=settings.request_timeout,
+        )
 
     codec = SessionCodec(settings.secret_key, settings.session_max_age)
     limiter = LoginRateLimiter(
@@ -133,7 +141,17 @@ def create_app(
     )
 
     add_applications(
-        {"/": create_panel_app(settings, codec, store, client, change_broker, auth)},
+        {
+            "/": create_panel_app(
+                settings,
+                codec,
+                store,
+                client,
+                change_broker,
+                auth,
+                admin_client=admin_client,
+            )
+        },
         app=app,
         title="Transducer dashboard",
         location=False,

@@ -50,6 +50,8 @@ class DashboardSettings:
     read_api_token: str
     secret_key: str
     state_dir: Path
+    admin_api_url: str = ""
+    admin_api_token: str = ""
     db_host: str = "127.0.0.1"
     db_port: int = 5432
     db_name: str = "transducer"
@@ -109,6 +111,8 @@ class DashboardSettings:
             "DASHBOARD_OWNER_PASSWORD", file_env="DASHBOARD_OWNER_PASSWORD_FILE"
         )
         owner_email = os.environ.get("DASHBOARD_OWNER_EMAIL", "").strip().lower()
+        admin_api_token = _env_secret("DASHBOARD_ADMIN_API_TOKEN")
+        admin_api_url = os.environ.get("DASHBOARD_ADMIN_API_URL", "").rstrip("/")
 
         return cls(
             read_api_url=os.environ.get("READ_API_URL", "http://read-api:8080").rstrip("/"),
@@ -131,4 +135,6 @@ class DashboardSettings:
             request_timeout=float(os.environ.get("DASHBOARD_REQUEST_TIMEOUT", "15")),
             login_rate_limit_window_seconds=_env_int("DASHBOARD_LOGIN_RATE_WINDOW_SECONDS", 300),
             login_rate_limit_max_attempts=_env_int("DASHBOARD_LOGIN_RATE_MAX_ATTEMPTS", 10),
+            admin_api_url=admin_api_url,
+            admin_api_token=admin_api_token,
         )

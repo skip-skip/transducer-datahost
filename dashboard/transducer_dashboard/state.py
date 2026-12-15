@@ -152,7 +152,8 @@ LAYOUT_KEYS = frozenset({"x", "y", "w", "h"})
 PAGE_DASHBOARDS = "dashboards"
 PAGE_DATASETS = "datasets"
 PAGE_USERS = "users"
-PAGES = (PAGE_DASHBOARDS, PAGE_DATASETS, PAGE_USERS)
+PAGE_DATASOURCES = "datasources"
+PAGES = (PAGE_DASHBOARDS, PAGE_DATASETS, PAGE_USERS, PAGE_DATASOURCES)
 
 UI_KEYS = frozenset(
     {
