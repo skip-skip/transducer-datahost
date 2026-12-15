@@ -205,6 +205,35 @@ class CredentialStoreSecretProvider:
         self.resolve(ref)
 
 
+class OverlaySecretProvider:
+    """In-memory one-time secret values for test-before-save flows.
+
+    Keys are full ref strings (e.g. "inline:temp_password") or raw names.
+    Values are never persisted and never described with plaintext.
+    """
+
+    name = "inline"
+
+    def __init__(self, values: dict[str, str] | None = None):
+        self.values = dict(values or {})
+
+    def resolve(self, ref: SecretRef) -> str:
+        key = ref.raw or f"{ref.provider}:{ref.name}"
+        if key in self.values:
+            return self.values[key]
+        if ref.name in self.values:
+            return self.values[ref.name]
+        raise SecretResolutionError(ref.provider, ref.name, "inline test secret was not provided")
+
+    def describe(self, ref: SecretRef) -> dict[str, str]:
+        key = ref.raw or f"{ref.provider}:{ref.name}"
+        configured = str(key in self.values or ref.name in self.values)
+        return {"provider": self.name, "name": ref.name, "ref": key, "configured": configured}
+
+    def test_resolve(self, ref: SecretRef) -> None:
+        self.resolve(ref)
+
+
 class SecretResolver:
     """Resolve secret references using registered read-only providers.
 
@@ -227,7 +256,23 @@ class SecretResolver:
             "cred": CredentialStoreSecretProvider(store=credential_store),
         }
 
+        self.overrides: dict[str, str] = {}
+
+    def with_overrides(self, overrides: dict[str, str] | None) -> SecretResolver:
+        """Return a resolver that uses one-time override values for exact ref strings/names."""
+        r = SecretResolver(self.providers.copy())
+        r.overrides = dict(overrides or {})
+        return r
+
+    def _override_key(self, ref: SecretRef) -> str | None:
+        for k in (ref.raw, f"{ref.provider}:{ref.name}", ref.name):
+            if k in self.overrides:
+                return k
+        return None
+
     def provider_for(self, ref: SecretRef) -> SecretProvider:
+        if self._override_key(ref) is not None:
+            return OverlaySecretProvider(values=self.overrides)
         provider = self.providers.get(ref.provider)
         if provider is None:
             raise SecretResolutionError(ref.provider, ref.name, "unknown secret provider")

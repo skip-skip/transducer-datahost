@@ -282,6 +282,13 @@ version, timestamps). Plaintext secret payloads are never stored; decryption req
 host-anchored master key (`DATASOURCE_MASTER_KEY_FILE` / Docker secret). Runtime resolution
 is by `cred:<credential_id>[:<field>]`.
 
+### 10.2 Datasource config/status store (ticket 010)
+
+`ingest.datasource_config` stores datasource endpoint/transform config JSON + metadata/version.
+`ingest.datasource_state` stores runtime/status summary (cursor state, last run/success/error,
+last test result summary, last payload hash/counts). `ingest.datasource_run` stores run history.
+Secret values are not stored in these tables (only refs/metadata).
+
 The dashboard deliberately adds no tables and no database role. Its layout state is a
 single JSON document on the `dashboard_state` Docker volume, owned by the dashboard
 service:

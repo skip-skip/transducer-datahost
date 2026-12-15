@@ -1,0 +1,372 @@
+# ruff: noqa: B008
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from .admin_settings import AdminApiSettings
+from .auth import TokenRegistry, make_bearer_dependency
+
+
+class DatasourceConfigIn(BaseModel):
+    config_id: str
+    name: str
+    enabled: bool = True
+    endpoint_config: dict[str, Any]
+    transform_config: dict[str, Any]
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    version: int | None = None
+
+
+class CredentialIn(BaseModel):
+    credential_id: str
+    name: str
+    kind: str = "generic"
+    provider: str = "manual"
+    scope: str | None = None
+    payload: dict[str, Any]
+
+
+class TestConnectionIn(BaseModel):
+    # Optional unsaved config; if omitted, uses stored config by config_id.
+    config: DatasourceConfigIn | None = None
+    # One-time secrets for "test before save" only. Never persisted.
+    # Map secret ref/name -> value, e.g. {"cred:temp:password": "..."}.
+    secrets: dict[str, str] = Field(default_factory=dict)
+
+
+def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
+    settings = settings or AdminApiSettings.from_env()
+    registry = TokenRegistry(settings.tokens)
+    require_admin = make_bearer_dependency(registry)
+
+    app = FastAPI(
+        title="Transducer datasource admin API",
+        version="0.1.0",
+        docs_url="/docs" if settings.docs_enabled else None,
+        redoc_url=None,
+    )
+
+    def get_conn():
+        import psycopg
+
+        conn = psycopg.connect(settings.dsn())
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/admin/v1/datasources")
+    def list_datasources(_identity=Depends(require_admin), conn=Depends(get_conn)):
+        from ..datasources.config_store import DbConfigStore
+
+        store = DbConfigStore(conn)
+        rows = [r.to_api_dict() for r in store.list()]
+        for row in rows:
+            row["status"] = store.get_status(row["config_id"])
+        return {"items": rows, "count": len(rows)}
+
+    @app.post("/admin/v1/datasources", status_code=201)
+    def create_datasource(
+        body: DatasourceConfigIn, _identity=Depends(require_admin), conn=Depends(get_conn)
+    ):
+        from ..datasources.config_store import DatasourceConfigRecord, DbConfigStore
+        from ..datasources.errors import ConfigError
+
+        store = DbConfigStore(conn)
+        rec = DatasourceConfigRecord(
+            config_id=body.config_id,
+            name=body.name,
+            enabled=body.enabled,
+            endpoint_config=body.endpoint_config,
+            transform_config=body.transform_config,
+            metadata=body.metadata,
+            version=1,
+        )
+        try:
+            with conn.transaction():
+                created = store.create(rec, actor=_identity.label)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            if "duplicate key" in str(exc).lower():
+                raise HTTPException(
+                    status_code=409, detail="datasource config already exists"
+                ) from exc
+            raise
+        return created.to_api_dict()
+
+    @app.get("/admin/v1/datasources/{config_id}")
+    def get_datasource(config_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)):
+        from ..datasources.config_store import DbConfigStore
+
+        store = DbConfigStore(conn)
+        rec = store.get(config_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="datasource config not found")
+        out = rec.to_api_dict()
+        out["status"] = store.get_status(config_id)
+        return out
+
+    @app.put("/admin/v1/datasources/{config_id}")
+    def update_datasource(
+        config_id: str,
+        body: DatasourceConfigIn,
+        _identity=Depends(require_admin),
+        conn=Depends(get_conn),
+    ):
+        from ..datasources.config_store import DatasourceConfigRecord, DbConfigStore
+        from ..datasources.errors import ConfigError
+
+        if body.config_id != config_id:
+            raise HTTPException(status_code=400, detail="config_id in path and body must match")
+        store = DbConfigStore(conn)
+        rec = DatasourceConfigRecord(
+            config_id=config_id,
+            name=body.name,
+            enabled=body.enabled,
+            endpoint_config=body.endpoint_config,
+            transform_config=body.transform_config,
+            metadata=body.metadata,
+            version=body.version or 0,
+        )
+        try:
+            with conn.transaction():
+                updated = store.update(rec, actor=_identity.label, expected_version=body.version)
+        except ConfigError as exc:
+            msg = str(exc)
+            status = (
+                404
+                if "not found" in msg.lower()
+                else 409
+                if "version conflict" in msg.lower()
+                else 400
+            )
+            raise HTTPException(status_code=status, detail=msg) from exc
+        return updated.to_api_dict()
+
+    @app.delete("/admin/v1/datasources/{config_id}")
+    def delete_datasource(config_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)):
+        from ..datasources.config_store import DbConfigStore
+
+        store = DbConfigStore(conn)
+        with conn.transaction():
+            ok = store.delete(config_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="datasource config not found")
+        return {"deleted": True, "config_id": config_id}
+
+    @app.post("/admin/v1/datasources/{config_id}/validate")
+    def validate_datasource(
+        config_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)
+    ):
+        from ..datasources.config import parse_source_config
+        from ..datasources.config_store import DbConfigStore
+        from ..datasources.errors import DatasourceError
+
+        store = DbConfigStore(conn)
+        rec = store.get(config_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="datasource config not found")
+        try:
+            cfg = parse_source_config(rec.to_source_dict(), path=f"db:{config_id}")
+            return {"ok": True, "config_id": config_id, "source": cfg.summary()}
+        except DatasourceError as exc:
+            return {"ok": False, "config_id": config_id, "error": str(exc)}
+
+    @app.post("/admin/v1/datasources/{config_id}/test-connection")
+    def test_datasource_connection(
+        config_id: str,
+        body: TestConnectionIn | None = None,
+        _identity=Depends(require_admin),
+        conn=Depends(get_conn),
+    ):
+        from ..datasources.config import parse_source_config
+        from ..datasources.config_store import DatasourceConfigRecord, DbConfigStore
+        from ..datasources.credential_store import DatasourceCredentialStore
+        from ..datasources.errors import DatasourceError
+        from ..datasources.runner import _connector_for
+        from ..datasources.secrets import SecretResolver
+
+        store = DbConfigStore(conn)
+        rec = store.get(config_id)
+        body = body or TestConnectionIn()
+        if body.config is not None:
+            if body.config.config_id != config_id:
+                raise HTTPException(status_code=400, detail="config_id in path and body must match")
+            rec = DatasourceConfigRecord(
+                config_id=body.config.config_id,
+                name=body.config.name,
+                enabled=body.config.enabled,
+                endpoint_config=body.config.endpoint_config,
+                transform_config=body.config.transform_config,
+                metadata=body.config.metadata,
+                version=body.config.version or 1,
+            )
+        if rec is None:
+            raise HTTPException(status_code=404, detail="datasource config not found")
+        base = SecretResolver(credential_store=DatasourceCredentialStore(conn))
+        resolver = base.with_overrides(body.secrets) if body.secrets else base
+        try:
+            source = parse_source_config(rec.to_source_dict(), path=f"db:{config_id}")
+            connector = _connector_for(source, resolver=resolver)
+            result = connector.test_connection(source)
+            summary = {
+                "ok": bool(result.get("ok")),
+                "checks": result.get("checks", []),
+                "source_id": source.id,
+            }
+            # Persist status only for stored-config tests (not unsaved/one-time-secret tests).
+            if body.config is None and not body.secrets:
+                with conn.transaction():
+                    store.record_test(config_id, ok=summary["ok"], summary=summary)
+            return summary
+        except DatasourceError as exc:
+            summary = {"ok": False, "error": str(exc), "source_id": config_id}
+            if body.config is None and not body.secrets and store.get(config_id) is not None:
+                with conn.transaction():
+                    store.record_test(config_id, ok=False, summary=summary)
+            return summary
+
+    @app.post("/admin/v1/datasources/test-connection")
+    def test_datasource_connection_unsaved(
+        body: TestConnectionIn, _identity=Depends(require_admin), conn=Depends(get_conn)
+    ):
+        """Test unsaved config (test-before-save). One-time secrets are never persisted."""
+        from ..datasources.config import parse_source_config
+        from ..datasources.config_store import DatasourceConfigRecord
+        from ..datasources.credential_store import DatasourceCredentialStore
+        from ..datasources.errors import DatasourceError
+        from ..datasources.runner import _connector_for
+        from ..datasources.secrets import SecretResolver
+
+        if body.config is None:
+            raise HTTPException(status_code=400, detail="config is required")
+        rec = DatasourceConfigRecord(
+            config_id=body.config.config_id,
+            name=body.config.name,
+            enabled=body.config.enabled,
+            endpoint_config=body.config.endpoint_config,
+            transform_config=body.config.transform_config,
+            metadata=body.config.metadata,
+            version=body.config.version or 1,
+        )
+        base = SecretResolver(credential_store=DatasourceCredentialStore(conn))
+        resolver = base.with_overrides(body.secrets) if body.secrets else base
+        try:
+            source = parse_source_config(rec.to_source_dict(), path=f"db:{rec.config_id}")
+            connector = _connector_for(source, resolver=resolver)
+            result = connector.test_connection(source)
+            return {
+                "ok": bool(result.get("ok")),
+                "checks": result.get("checks", []),
+                "source_id": source.id,
+            }
+        except DatasourceError as exc:
+            return {"ok": False, "error": str(exc), "source_id": rec.config_id}
+
+    @app.get("/admin/v1/datasources/{config_id}/status")
+    def datasource_status(config_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)):
+        from ..datasources.config_store import DbConfigStore
+
+        store = DbConfigStore(conn)
+        if store.get(config_id) is None:
+            raise HTTPException(status_code=404, detail="datasource config not found")
+        return {"config_id": config_id, "status": store.get_status(config_id)}
+
+    @app.get("/admin/v1/datasources/{config_id}/runs")
+    def datasource_runs(
+        config_id: str,
+        limit: int = Query(50, ge=1, le=200),
+        _identity=Depends(require_admin),
+        conn=Depends(get_conn),
+    ):
+        from ..datasources.config_store import DbConfigStore
+
+        store = DbConfigStore(conn)
+        if store.get(config_id) is None:
+            raise HTTPException(status_code=404, detail="datasource config not found")
+        return {"config_id": config_id, "items": store.list_runs(config_id, limit=limit)}
+
+    @app.get("/admin/v1/credentials")
+    def list_credentials(_identity=Depends(require_admin), conn=Depends(get_conn)):
+        from ..datasources.credential_store import DatasourceCredentialStore
+
+        store = DatasourceCredentialStore(conn)
+        items = [m.to_dict() for m in store.list_metadata()]
+        return {"items": items, "count": len(items)}
+
+    def _put_credential(body: CredentialIn, _identity, conn):
+        from ..datasources.credential_store import DatasourceCredentialStore
+        from ..datasources.crypto import CredentialStoreError
+
+        store = DatasourceCredentialStore(conn)
+        try:
+            with conn.transaction():
+                meta = store.put_secret(
+                    credential_id=body.credential_id,
+                    name=body.name,
+                    payload=body.payload,
+                    kind=body.kind,
+                    provider=body.provider,
+                    scope=body.scope,
+                    actor=_identity.label,
+                )
+        except CredentialStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return meta.to_dict()
+
+    @app.post("/admin/v1/credentials", status_code=201)
+    def create_credential(
+        body: CredentialIn, _identity=Depends(require_admin), conn=Depends(get_conn)
+    ):
+        return _put_credential(body, _identity, conn)
+
+    @app.put("/admin/v1/credentials/{credential_id}")
+    def rotate_credential(
+        credential_id: str,
+        body: CredentialIn,
+        _identity=Depends(require_admin),
+        conn=Depends(get_conn),
+    ):
+        if body.credential_id != credential_id:
+            raise HTTPException(status_code=400, detail="credential_id in path and body must match")
+        return _put_credential(body, _identity, conn)
+
+    @app.get("/admin/v1/credentials/{credential_id}")
+    def get_credential(
+        credential_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)
+    ):
+        from ..datasources.credential_store import DatasourceCredentialStore
+
+        store = DatasourceCredentialStore(conn)
+        meta = store.get_metadata(credential_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail="credential not found")
+        return meta.to_dict()
+
+    @app.delete("/admin/v1/credentials/{credential_id}")
+    def delete_credential(
+        credential_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)
+    ):
+        from ..datasources.credential_store import DatasourceCredentialStore
+
+        store = DatasourceCredentialStore(conn)
+        with conn.transaction():
+            ok = store.delete(credential_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="credential not found")
+        return {"deleted": True, "credential_id": credential_id}
+
+    @app.exception_handler(HTTPException)
+    async def http_exc(_request, exc: HTTPException):
+        return JSONResponse(status_code=exc.status_code, content={"error": {"message": exc.detail}})
+
+    return app

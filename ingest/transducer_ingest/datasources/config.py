@@ -465,23 +465,21 @@ def _parse_transform(raw: dict[str, Any], *, path: str) -> TransformConfig:
     )
 
 
-def load_source_config(path: str | Path) -> SourceConfig:
-    p = Path(path)
-    raw = _load_raw(p)
+def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>") -> SourceConfig:
     version = raw.get("version", 1)
-    version = _expect_int(version, path=str(p), field="version", min_value=1)
+    version = _expect_int(version, path=path, field="version", min_value=1)
     if version != 1:
-        raise ConfigError("unsupported config version (expected 1)", path=str(p), field="version")
+        raise ConfigError("unsupported config version (expected 1)", path=path, field="version")
 
     source_raw = raw.get("source")
-    source = _expect_dict(source_raw, path=str(p), field="source")
-    source_id = _expect_str(source.get("id"), path=str(p), field="source.id")
-    name = _expect_str(source.get("name", source_id), path=str(p), field="source.name")
-    enabled = _expect_bool(source.get("enabled", True), path=str(p), field="source.enabled")
-    description = _optional_str(source.get("description"), path=str(p), field="source.description")
+    source = _expect_dict(source_raw, path=path, field="source")
+    source_id = _expect_str(source.get("id"), path=path, field="source.id")
+    name = _expect_str(source.get("name", source_id), path=path, field="source.name")
+    enabled = _expect_bool(source.get("enabled", True), path=path, field="source.enabled")
+    description = _optional_str(source.get("description"), path=path, field="source.description")
 
-    endpoint = _parse_endpoint(raw, path=str(p))
-    transform = _parse_transform(raw, path=str(p))
+    endpoint = _parse_endpoint(raw, path=path)
+    transform = _parse_transform(raw, path=path)
 
     # Light cross-checks between endpoint and transform.
     if (
@@ -490,14 +488,15 @@ def load_source_config(path: str | Path) -> SourceConfig:
         and transform.type not in {"mace_webcomm_csv", "tabular_mapping"}
     ):
         raise ConfigError(
-            "CSV http_pull sources should use mace_webcomm_csv or tabular_mapping transform",
-            path=str(p),
+            "csv http_pull sources currently require transform.type "
+            "'mace_webcomm_csv' or 'tabular_mapping'",
+            path=path,
             field="transform.type",
         )
-    if endpoint.connector.type == "soap_wsdl" and transform.type != "soap_datatable":
+    if endpoint.connector.type == "soap_wsdl" and transform.type not in {"soap_datatable"}:
         raise ConfigError(
-            "soap_wsdl sources should use soap_datatable transform",
-            path=str(p),
+            "soap_wsdl sources currently require transform.type 'soap_datatable'",
+            path=path,
             field="transform.type",
         )
 
@@ -505,10 +504,28 @@ def load_source_config(path: str | Path) -> SourceConfig:
         id=source_id,
         name=name,
         enabled=enabled,
+        description=description,
         endpoint=endpoint,
         transform=transform,
         version=version,
-        description=description,
+        path=Path(path)
+        if path not in {"<memory>", ""} and not str(path).startswith("db:")
+        else None,
+    )
+
+
+def load_source_config(path: str | Path) -> SourceConfig:
+    p = Path(path)
+    raw = _load_raw(p)
+    cfg = parse_source_config(raw, path=str(p))
+    return SourceConfig(
+        id=cfg.id,
+        name=cfg.name,
+        enabled=cfg.enabled,
+        description=cfg.description,
+        endpoint=cfg.endpoint,
+        transform=cfg.transform,
+        version=cfg.version,
         path=str(p),
     )
 

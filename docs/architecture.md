@@ -48,6 +48,15 @@ master key mounted as a Docker secret (`/run/secrets/datasource_master_key`,
 `DATASOURCE_MASTER_KEY_FILE`). Plaintext secret values are decrypted in memory only for
 connector execution and are never logged or returned by APIs.
 
+## 5. Datasource config admin API (ticket 010)
+
+Datasource config/credential management is a separate admin control plane (not the read API).
+It stores datasource endpoint/transform configs and run/status state in `ingest.datasource_*`
+tables, validates configs, and runs side-effect-free connection tests. Admin endpoints require
+separate admin tokens (`ADMIN_API_TOKENS`) and never accept read/upload tokens. Credential
+write endpoints accept secret payloads for store/rotate flows only; list/get/status/test
+responses return metadata/redacted summaries and never plaintext secret values.
+
 ## 3. System context
 
 ```

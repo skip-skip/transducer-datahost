@@ -139,6 +139,15 @@ DATASOURCE_MASTER_KEY_HOST_FILE=/etc/transducer/secrets/datasource_master.key
 Compose mounts it as Docker secret `/run/secrets/datasource_master_key` and sets
 `DATASOURCE_MASTER_KEY_FILE` for services that resolve `cred:` references.
 
+### Datasource admin API (ticket 010)
+
+The datasource admin control plane is separate from read/upload APIs and uses
+`ADMIN_API_TOKENS` (do not reuse read/upload tokens). It manages datasource config records and
+credential metadata/write-only secret payloads (`cred:` store) and exposes test/status endpoints.
+Keep it internal (localhost/VPN/reverse-proxy auth) because it can trigger outbound connector
+tests and mutate config/credential state. API responses/logs must remain redacted (no secret
+values).
+
 Rotation (manual, v1): generate a new key, run a controlled re-encrypt/migration job that
 decrypts with old key and re-writes blobs with new key, then swap the host file and restart
 affected services. If the key is lost, encrypted credentials cannot be recovered; re-enter
