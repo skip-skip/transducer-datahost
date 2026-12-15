@@ -1,11 +1,19 @@
-version: 1
+version: 2
 source:
   id: solsat-example
   name: SolSat 5 / ROM RDIws Example
+  api_name: solsat_rdiws
   enabled: false
+  owner: operations
   description: Example SOAP config for SolSat RDIws (no secrets). Uses idempotent GetUnitData by default.
+  tags:
+    vendor: solinst
+    protocol: soap
+    product: solsat5
 
 endpoint:
+  api_name: solsat_rdiws
+  protocol: https
   connector:
     type: soap_wsdl
     engine: python_zeep
@@ -20,6 +28,40 @@ endpoint:
     args:
       UserID: env:SOLINST_USER_ID
       Password: env:SOLINST_PASSWORD
+  credential_schema:
+    type: soap_args
+    required_fields: [UserID, Password]
+    allow_secret_refs: true
+    notes: Use cred:* refs in deployed configs; env refs shown for local/dev only.
+  capabilities:
+    - id: get_unit_data_window
+      kind: pull_window
+      description: Pull unit data for a bounded time window (idempotent).
+      operation: GetUnitData
+      params_schema:
+        UnitIdent: {type: string, required: true}
+        StartDate: {type: datetime, required: true}
+        EndDate: {type: datetime, required: true}
+      request_defaults:
+        args:
+          UnitIdent: "EXAMPLE_UNIT"
+          StartDate: "{cursor.start}"
+          EndDate: "{runtime.now}"
+      response_schema: solsat_rdiws_datatable_v1
+      cadence: {min_interval_hours: 1}
+      constraints: {supports_cursor: true}
+      side_effects: false
+      replayable: true
+    - id: get_queued_data
+      kind: queue_ack_pull
+      description: Queue-consuming pull; opt-in only and not safe for automatic scheduler refresh.
+      operation: GetQueuedData
+      params_schema:
+        UnitIdent: {type: string, required: true}
+      response_schema: solsat_rdiws_datatable_v1
+      side_effects: true
+      replayable: false
+      enabled: false
   request:
     operation: GetUnitData
     args:
@@ -41,6 +83,7 @@ endpoint:
 
 transform:
   type: soap_datatable
+  input_schema: solsat_rdiws_datatable_v1
   input:
     format: xml_datatable
     record_path: DataTable.diffgram.DocumentElement.CurrentData
@@ -56,6 +99,30 @@ transform:
     kind: observation_result
     defaults:
       method_code: api_pull
+  mappings:
+    - target: observed_at
+      source: {field: UTC_Date}
+      transform: datetime
+      type: timestamptz
+      timezone: UTC
+      required: true
+    - target: location_code
+      source: {field: UnitIdent}
+      type: text
+      required: true
+    - target: parameter
+      const: POSITION
+      type: text
+      required: true
+    - target: unit
+      const: deg
+      type: text
+      required: true
+    - target: value
+      source: {field: heading}
+      transform: float
+      type: numeric
+      required: true
   fields:
     - target: observed_at
       from: { field: UTC_Date }

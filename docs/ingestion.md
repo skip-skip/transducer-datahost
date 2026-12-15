@@ -44,6 +44,37 @@ minimal JSON shape check for `.json`. It stores the file under its SHA-256 in th
 and enqueues a job. Parsing, compensation detection, full validation, revisioning, and
 loading happen in the worker.
 
+### 2.1 External datasource pulls (current)
+
+External API datasources are configured separately from file uploads (`ingest.datasource_*`
+control-plane tables + `transducer_ingest.datasources` module). Current runtime is manual /
+operator-triggered (`source validate/test-connection/dry-run/load`, admin test-connection).
+Successful loads write canonical observation results and record run/status metadata.
+
+Datasource configs support schema v1 (legacy) and v2 (catalog) formats. v2 adds safe catalog
+metadata for planning: `api_name`/`protocol`, endpoint capability catalog (`kind`, operation,
+param schema, cadence/constraints, side-effect/replayability flags), `credential_schema`
+(required fields; values remain secret refs), and explicit `transform.mappings` from source
+fields to canonical observation targets (type/unit/timezone metadata). See
+`ingest/config/datasources/*.example.yaml`.
+
+### 2.2 Planned demand-controlled pull model (tickets 015-019)
+
+Planned behavior (not implemented yet):
+
+- **Datasets declare demand**: target API endpoint/capability, refresh frequency in 1-hour
+  increments, aggregation method, and aggregation window size.
+- **Scheduler plans pulls** from active dataset demand only. No active dataset reference means
+  no scheduled API refresh.
+- **Main DB is an intermediate cache/materialization tier** for demand-referenced data.
+  Unreferenced data becomes stale, is excluded from refresh, and is retired by GC under
+  space/age policy.
+- **Dataset filtering is downstream** of main DB materialization and is evaluated against
+  canonical DB schema (query/read layer), not by bespoke per-dataset source fetch logic.
+
+This keeps external API access auditable and bounded while making storage/refresh cost follow
+actual dataset demand.
+
 ## 3. Upload selection
 
 A file is eligible for upload when all of the following are true:

@@ -200,14 +200,20 @@ def _runtime_from_window(window_start: str | None, window_end: str | None) -> di
 def render_sources_table(rows: list[dict]) -> str:
     if not rows:
         return "No datasource configs found."
-    headers = ["id", "name", "enabled", "connector", "engine", "auth", "transform"]
+    headers = ["id", "name", "enabled", "api_name", "protocol", "auth", "capabilities", "transform"]
     widths = {h: len(h) for h in headers}
+    normalized = []
     for row in rows:
+        r = dict(row)
+        caps = r.get("capabilities") or []
+        r["capabilities"] = ",".join(caps) if isinstance(caps, list) else str(caps)
+        normalized.append(r)
+    for row in normalized:
         for h in headers:
             widths[h] = max(widths[h], len(str(row.get(h, ""))))
     line = "  ".join(h.ljust(widths[h]) for h in headers)
     sep = "  ".join("-" * widths[h] for h in headers)
-    body = ["  ".join(str(row.get(h, "")).ljust(widths[h]) for h in headers) for row in rows]
+    body = ["  ".join(str(row.get(h, "")).ljust(widths[h]) for h in headers) for row in normalized]
     return "\n".join([line, sep, *body])
 
 

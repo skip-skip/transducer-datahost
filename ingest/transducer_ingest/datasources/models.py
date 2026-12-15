@@ -105,6 +105,36 @@ class ProvenanceConfig:
 
 
 @dataclass(frozen=True)
+class EndpointCapability:
+    """Cataloged API capability/operation that dataset demand can target."""
+
+    id: str
+    kind: str
+    description: str | None = None
+    operation: str | None = None
+    method: str | None = None
+    path: str | None = None
+    params_schema: dict[str, Any] = field(default_factory=dict)
+    request_defaults: dict[str, Any] = field(default_factory=dict)
+    response_schema: str | None = None
+    cadence: dict[str, Any] = field(default_factory=dict)
+    constraints: dict[str, Any] = field(default_factory=dict)
+    side_effects: bool = False
+    replayable: bool = True
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
+class CredentialSchema:
+    """Required credential fields/shape for an auth mode (values stored separately)."""
+
+    type: str
+    required_fields: tuple[str, ...] = ()
+    allow_secret_refs: bool = True
+    notes: str | None = None
+
+
+@dataclass(frozen=True)
 class EndpointConfig:
     connector: ConnectorConfig
     auth: AuthConfig
@@ -114,6 +144,26 @@ class EndpointConfig:
     provenance: ProvenanceConfig = field(
         default_factory=lambda: ProvenanceConfig(source_type="instrument_continuous")
     )
+    api_name: str | None = None
+    protocol: str | None = None
+    capabilities: tuple[EndpointCapability, ...] = ()
+    credential_schema: CredentialSchema | None = None
+
+
+@dataclass(frozen=True)
+class SchemaMapping:
+    """Explicit source-field to canonical-schema mapping metadata."""
+
+    target: str
+    source: dict[str, Any] = field(default_factory=dict)
+    const: Any = None
+    transform: str | None = None
+    type: str | None = None
+    unit: str | None = None
+    parameter: str | None = None
+    timezone: str | None = None
+    required: bool = False
+    description: str | None = None
 
 
 @dataclass(frozen=True)
@@ -124,6 +174,8 @@ class TransformConfig:
     target: dict[str, Any] = field(default_factory=dict)
     fields: list[dict[str, Any]] = field(default_factory=list)
     options: dict[str, Any] = field(default_factory=dict)
+    input_schema: str | None = None
+    mappings: tuple[SchemaMapping, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -136,6 +188,10 @@ class SourceConfig:
     version: int = 1
     description: str | None = None
     path: str | None = None
+    api_name: str | None = None
+    owner: str | None = None
+    tags: dict[str, str] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -147,5 +203,8 @@ class SourceConfig:
             "auth": self.endpoint.auth.type,
             "transform": self.transform.type,
             "source_type": self.endpoint.provenance.source_type,
+            "api_name": self.api_name or self.endpoint.api_name,
+            "protocol": self.endpoint.protocol,
+            "capabilities": [c.id for c in self.endpoint.capabilities],
             "path": self.path,
         }

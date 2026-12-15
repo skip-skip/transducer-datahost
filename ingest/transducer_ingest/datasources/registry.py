@@ -16,6 +16,28 @@ TRANSFORM_TYPES = frozenset({"mace_webcomm_csv", "soap_datatable", "tabular_mapp
 CURSOR_TYPES = frozenset({"none", "timestamp", "queue_ack", "opaque_token"})
 RESPONSE_FORMATS = frozenset({"csv", "json", "xml", "soap_datatable"})
 SECRET_PROVIDERS = frozenset({"env", "file", "docker_secret", "cred"})
+GENERIC_PULL_KINDS = frozenset(
+    {"pull_window", "get_latest", "get_record", "list_entities", "queue_ack_pull", "push_receive"}
+)
+CANONICAL_TARGET_FIELDS = frozenset(
+    {
+        "observed_at",
+        "location_code",
+        "parameter",
+        "unit",
+        "value",
+        "value_text",
+        "detection_flag",
+        "reporting_limit",
+        "quality_flag",
+        "method_code",
+        "source_event_key",
+        "source_record_key",
+        "observation_key",
+        "latitude",
+        "longitude",
+    }
+)
 
 
 class Connector(Protocol):

@@ -9,21 +9,26 @@ from .models import (
     AuthConfig,
     ConnectorConfig,
     CredentialRef,
+    CredentialSchema,
     CursorConfig,
+    EndpointCapability,
     EndpointConfig,
     ProvenanceConfig,
     RequestConfig,
     ResponseConfig,
     RetryPolicy,
+    SchemaMapping,
     SecretRef,
     SourceConfig,
     TransformConfig,
 )
 from .registry import (
     AUTH_TYPES,
+    CANONICAL_TARGET_FIELDS,
     CONNECTOR_ENGINES,
     CONNECTOR_TYPES,
     CURSOR_TYPES,
+    GENERIC_PULL_KINDS,
     RESPONSE_FORMATS,
     SECRET_PROVIDERS,
     TRANSFORM_TYPES,
@@ -31,6 +36,7 @@ from .registry import (
 from .secrets import parse_secret_ref
 
 SUPPORTED_SUFFIXES = {".json", ".yaml", ".yml"}
+PROTOCOLS = frozenset({"http", "https", "soap"})
 
 
 def _load_raw(path: Path) -> dict[str, Any]:
@@ -112,6 +118,16 @@ def _optional_str(value: Any, *, path: str, field: str) -> str | None:
     if value is None:
         return None
     return _expect_str(value, path=path, field=field)
+
+
+def _parse_string_map(value: Any, *, path: str, field: str) -> dict[str, str]:
+    raw = _expect_dict(value, path=path, field=field)
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ConfigError("keys must be non-empty strings", path=path, field=field)
+        out[k.strip()] = _expect_str(v, path=path, field=f"{field}.{k}")
+    return out
 
 
 def _parse_secret_ref(value: Any, *, path: str, field: str) -> SecretRef:
@@ -234,7 +250,33 @@ def _parse_credential_ref(value: Any, *, path: str, field: str) -> CredentialRef
     return CredentialRef(kind=kind, ref=single_ref, refs=refs)
 
 
-def _parse_auth(raw: dict[str, Any], *, path: str) -> AuthConfig:
+def _parse_credential_schema(value: Any, *, path: str) -> CredentialSchema | None:
+    if value is None:
+        return None
+    raw = _expect_dict(value, path=path, field="endpoint.credential_schema")
+    ctype = _expect_str(raw.get("type"), path=path, field="endpoint.credential_schema.type")
+    required_raw = raw.get("required_fields", [])
+    required_list = _expect_list(required_raw, path=path, field="endpoint.credential_schema.required_fields")
+    required: list[str] = []
+    for i, item in enumerate(required_list):
+        required.append(
+            _expect_str(item, path=path, field=f"endpoint.credential_schema.required_fields[{i}]")
+        )
+    allow_secret_refs = _expect_bool(
+        raw.get("allow_secret_refs", True),
+        path=path,
+        field="endpoint.credential_schema.allow_secret_refs",
+    )
+    notes = _optional_str(raw.get("notes"), path=path, field="endpoint.credential_schema.notes")
+    return CredentialSchema(
+        type=ctype,
+        required_fields=tuple(required),
+        allow_secret_refs=allow_secret_refs,
+        notes=notes,
+    )
+
+
+def _parse_auth(raw: dict[str, Any], *, path: str, credential_schema: CredentialSchema | None) -> AuthConfig:
     auth = _expect_dict(raw.get("auth"), path=path, field="endpoint.auth")
     atype = _expect_str(auth.get("type"), path=path, field="endpoint.auth.type")
     if atype not in AUTH_TYPES:
@@ -290,6 +332,25 @@ def _parse_auth(raw: dict[str, Any], *, path: str) -> AuthConfig:
             )
     elif atype == "none":
         pass
+
+    if credential_schema is not None:
+        if credential_schema.type != atype:
+            raise ConfigError(
+                f"credential_schema.type {credential_schema.type!r} must match endpoint.auth.type {atype!r}",
+                path=path,
+                field="endpoint.credential_schema.type",
+            )
+        for field_name in credential_schema.required_fields:
+            if field_name == "username" and username is None and not (credential and (credential.ref or "username" in credential.refs)):
+                raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field="endpoint.auth.username")
+            if field_name == "password" and password is None and not (credential and (credential.ref or "password" in credential.refs)):
+                raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field="endpoint.auth.password")
+            if field_name == "token" and token is None and not (credential and (credential.ref or "token" in credential.refs)):
+                raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field="endpoint.auth.token")
+            # generic arg fields
+            if field_name not in {"username", "password", "token"}:
+                if field_name not in args and not (credential and (credential.ref or field_name in credential.refs)):
+                    raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field=f"endpoint.auth.args.{field_name}")
 
     return AuthConfig(
         type=atype,
@@ -348,6 +409,51 @@ def _parse_response(raw: dict[str, Any], *, path: str) -> ResponseConfig:
     return ResponseConfig(format=fmt, expect=expect)
 
 
+def _parse_capabilities(raw: dict[str, Any], *, path: str) -> tuple[EndpointCapability, ...]:
+    caps_raw = raw.get("capabilities", [])
+    if caps_raw is None:
+        return ()
+    caps_list = _expect_list(caps_raw, path=path, field="endpoint.capabilities")
+    caps: list[EndpointCapability] = []
+    seen: set[str] = set()
+    for i, item in enumerate(caps_list):
+        item_raw = _expect_dict(item, path=path, field=f"endpoint.capabilities[{i}]")
+        field = f"endpoint.capabilities[{i}]"
+        cid = _expect_str(item_raw.get("id"), path=path, field=f"{field}.id")
+        if cid in seen:
+            raise ConfigError(f"duplicate capability id {cid!r}", path=path, field=f"{field}.id")
+        seen.add(cid)
+        kind = _expect_str(item_raw.get("kind"), path=path, field=f"{field}.kind")
+        if kind not in GENERIC_PULL_KINDS:
+            raise ConfigError(
+                f"unknown capability kind {kind!r}; expected one of {sorted(GENERIC_PULL_KINDS)}",
+                path=path,
+                field=f"{field}.kind",
+            )
+        method = _optional_str(item_raw.get("method"), path=path, field=f"{field}.method")
+        if method is not None:
+            method = method.upper()
+        caps.append(
+            EndpointCapability(
+                id=cid,
+                kind=kind,
+                description=_optional_str(item_raw.get("description"), path=path, field=f"{field}.description"),
+                operation=_optional_str(item_raw.get("operation"), path=path, field=f"{field}.operation"),
+                method=method,
+                path=_optional_str(item_raw.get("path"), path=path, field=f"{field}.path"),
+                params_schema=_expect_dict(item_raw.get("params_schema", {}), path=path, field=f"{field}.params_schema"),
+                request_defaults=_expect_dict(item_raw.get("request_defaults", {}), path=path, field=f"{field}.request_defaults"),
+                response_schema=_optional_str(item_raw.get("response_schema"), path=path, field=f"{field}.response_schema"),
+                cadence=_expect_dict(item_raw.get("cadence", {}), path=path, field=f"{field}.cadence"),
+                constraints=_expect_dict(item_raw.get("constraints", {}), path=path, field=f"{field}.constraints"),
+                side_effects=_expect_bool(item_raw.get("side_effects", False), path=path, field=f"{field}.side_effects"),
+                replayable=_expect_bool(item_raw.get("replayable", True), path=path, field=f"{field}.replayable"),
+                enabled=_expect_bool(item_raw.get("enabled", True), path=path, field=f"{field}.enabled"),
+            )
+        )
+    return tuple(caps)
+
+
 def _parse_provenance(raw: dict[str, Any], *, path: str) -> ProvenanceConfig:
     prov = _expect_dict(raw.get("provenance"), path=path, field="endpoint.provenance")
     source_type = _expect_str(
@@ -387,14 +493,26 @@ def _parse_provenance(raw: dict[str, Any], *, path: str) -> ProvenanceConfig:
     )
 
 
-def _parse_endpoint(raw: dict[str, Any], *, path: str) -> EndpointConfig:
+def _parse_endpoint(raw: dict[str, Any], *, path: str, version: int) -> EndpointConfig:
     endpoint = _expect_dict(raw.get("endpoint"), path=path, field="endpoint")
     connector = _parse_connector(endpoint, path=path)
-    auth = _parse_auth(endpoint, path=path)
+    credential_schema = _parse_credential_schema(endpoint.get("credential_schema"), path=path)
+    auth = _parse_auth(endpoint, path=path, credential_schema=credential_schema)
     request = _parse_request(endpoint, path=path)
     response = _parse_response(endpoint, path=path)
     cursor = _parse_cursor(endpoint, path=path)
     provenance = _parse_provenance(endpoint, path=path)
+    api_name = _optional_str(endpoint.get("api_name"), path=path, field="endpoint.api_name")
+    protocol = _optional_str(endpoint.get("protocol"), path=path, field="endpoint.protocol")
+    if protocol is not None:
+        protocol = protocol.lower()
+        if protocol not in PROTOCOLS:
+            raise ConfigError(
+                f"unknown protocol {protocol!r}; expected one of {sorted(PROTOCOLS)}",
+                path=path,
+                field="endpoint.protocol",
+            )
+    capabilities = _parse_capabilities(endpoint, path=path)
 
     # Cross-field validation.
     if connector.type == "http_pull" and response.format not in {"csv", "json", "xml"}:
@@ -410,12 +528,18 @@ def _parse_endpoint(raw: dict[str, Any], *, path: str) -> EndpointConfig:
                 path=path,
                 field="endpoint.response.format",
             )
-        if not request.operation:
+        if not request.operation and not any(c.operation for c in capabilities):
             raise ConfigError(
-                "soap_wsdl request.operation is required",
+                "soap_wsdl request.operation is required (or declare capability.operation)",
                 path=path,
                 field="endpoint.request.operation",
             )
+
+    if version >= 2:
+        if not api_name:
+            raise ConfigError("endpoint.api_name is required for v2 configs", path=path, field="endpoint.api_name")
+        if not protocol:
+            raise ConfigError("endpoint.protocol is required for v2 configs", path=path, field="endpoint.protocol")
 
     return EndpointConfig(
         connector=connector,
@@ -424,10 +548,55 @@ def _parse_endpoint(raw: dict[str, Any], *, path: str) -> EndpointConfig:
         response=response,
         cursor=cursor,
         provenance=provenance,
+        api_name=api_name,
+        protocol=protocol,
+        capabilities=capabilities,
+        credential_schema=credential_schema,
     )
 
 
-def _parse_transform(raw: dict[str, Any], *, path: str) -> TransformConfig:
+def _parse_mappings(raw: dict[str, Any], *, path: str, version: int) -> tuple[SchemaMapping, ...]:
+    mappings_raw = raw.get("mappings", [])
+    if mappings_raw is None:
+        mappings_raw = []
+    if not isinstance(mappings_raw, list):
+        raise ConfigError("must be a list", path=path, field="transform.mappings")
+    mappings: list[SchemaMapping] = []
+    for i, item in enumerate(mappings_raw):
+        field = f"transform.mappings[{i}]"
+        item_raw = _expect_dict(item, path=path, field=field)
+        target = _expect_str(item_raw.get("target"), path=path, field=f"{field}.target")
+        if target not in CANONICAL_TARGET_FIELDS:
+            raise ConfigError(
+                f"unknown canonical target {target!r}; expected one of {sorted(CANONICAL_TARGET_FIELDS)}",
+                path=path,
+                field=f"{field}.target",
+            )
+        source = _expect_dict(item_raw.get("source", {}), path=path, field=f"{field}.source")
+        has_source = bool(source)
+        has_const = "const" in item_raw
+        if not has_source and not has_const:
+            raise ConfigError("mapping must define source or const", path=path, field=field)
+        mappings.append(
+            SchemaMapping(
+                target=target,
+                source=source,
+                const=item_raw.get("const"),
+                transform=_optional_str(item_raw.get("transform"), path=path, field=f"{field}.transform"),
+                type=_optional_str(item_raw.get("type"), path=path, field=f"{field}.type"),
+                unit=_optional_str(item_raw.get("unit"), path=path, field=f"{field}.unit"),
+                parameter=_optional_str(item_raw.get("parameter"), path=path, field=f"{field}.parameter"),
+                timezone=_optional_str(item_raw.get("timezone"), path=path, field=f"{field}.timezone"),
+                required=_expect_bool(item_raw.get("required", False), path=path, field=f"{field}.required"),
+                description=_optional_str(item_raw.get("description"), path=path, field=f"{field}.description"),
+            )
+        )
+    if version >= 2 and not mappings:
+        raise ConfigError("transform.mappings is required for v2 configs", path=path, field="transform.mappings")
+    return tuple(mappings)
+
+
+def _parse_transform(raw: dict[str, Any], *, path: str, version: int) -> TransformConfig:
     transform = _expect_dict(raw.get("transform"), path=path, field="transform")
     ttype = _expect_str(transform.get("type"), path=path, field="transform.type")
     if ttype not in TRANSFORM_TYPES:
@@ -445,6 +614,8 @@ def _parse_transform(raw: dict[str, Any], *, path: str) -> TransformConfig:
     for i, item in enumerate(fields):
         normalized_fields.append(_expect_dict(item, path=path, field=f"transform.fields[{i}]"))
     options = _expect_dict(transform.get("options", {}), path=path, field="transform.options")
+    input_schema = _optional_str(transform.get("input_schema"), path=path, field="transform.input_schema")
+    mappings = _parse_mappings(transform, path=path, version=version)
 
     if not target.get("kind"):
         raise ConfigError(
@@ -454,6 +625,20 @@ def _parse_transform(raw: dict[str, Any], *, path: str) -> TransformConfig:
         raise ConfigError(
             "transform.identity must define key templates", path=path, field="transform.identity"
         )
+    if version >= 2 and not input_schema:
+        raise ConfigError("transform.input_schema is required for v2 configs", path=path, field="transform.input_schema")
+
+    # v2 mapping sanity: require core observation fields when target is observation_result
+    if version >= 2 and str(target.get("kind")) == "observation_result":
+        mapped = {m.target for m in mappings}
+        required = {"observed_at", "location_code", "parameter", "unit", "value"}
+        missing = sorted(required - mapped)
+        if missing:
+            raise ConfigError(
+                f"observation_result mappings missing required targets: {missing}",
+                path=path,
+                field="transform.mappings",
+            )
 
     return TransformConfig(
         type=ttype,
@@ -462,14 +647,16 @@ def _parse_transform(raw: dict[str, Any], *, path: str) -> TransformConfig:
         target=target,
         fields=normalized_fields,
         options=options,
+        input_schema=input_schema,
+        mappings=mappings,
     )
 
 
 def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>") -> SourceConfig:
     version = raw.get("version", 1)
     version = _expect_int(version, path=path, field="version", min_value=1)
-    if version != 1:
-        raise ConfigError("unsupported config version (expected 1)", path=path, field="version")
+    if version not in {1, 2}:
+        raise ConfigError("unsupported config version (expected 1 or 2)", path=path, field="version")
 
     source_raw = raw.get("source")
     source = _expect_dict(source_raw, path=path, field="source")
@@ -477,9 +664,13 @@ def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>") -> Sourc
     name = _expect_str(source.get("name", source_id), path=path, field="source.name")
     enabled = _expect_bool(source.get("enabled", True), path=path, field="source.enabled")
     description = _optional_str(source.get("description"), path=path, field="source.description")
+    api_name = _optional_str(source.get("api_name"), path=path, field="source.api_name")
+    owner = _optional_str(source.get("owner"), path=path, field="source.owner")
+    tags = _parse_string_map(source.get("tags", {}), path=path, field="source.tags") if source.get("tags") is not None else {}
+    metadata = _expect_dict(source.get("metadata", {}), path=path, field="source.metadata")
 
-    endpoint = _parse_endpoint(raw, path=path)
-    transform = _parse_transform(raw, path=path)
+    endpoint = _parse_endpoint(raw, path=path, version=version)
+    transform = _parse_transform(raw, path=path, version=version)
 
     # Light cross-checks between endpoint and transform.
     if (
@@ -500,6 +691,9 @@ def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>") -> Sourc
             field="transform.type",
         )
 
+    if version >= 2 and not (api_name or endpoint.api_name):
+        raise ConfigError("source.api_name or endpoint.api_name is required for v2 configs", path=path, field="source.api_name")
+
     return SourceConfig(
         id=source_id,
         name=name,
@@ -511,6 +705,10 @@ def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>") -> Sourc
         path=Path(path)
         if path not in {"<memory>", ""} and not str(path).startswith("db:")
         else None,
+        api_name=api_name or endpoint.api_name,
+        owner=owner,
+        tags=tags,
+        metadata=metadata,
     )
 
 
@@ -527,6 +725,10 @@ def load_source_config(path: str | Path) -> SourceConfig:
         transform=cfg.transform,
         version=cfg.version,
         path=str(p),
+        api_name=cfg.api_name,
+        owner=cfg.owner,
+        tags=cfg.tags,
+        metadata=cfg.metadata,
     )
 
 
@@ -563,10 +765,10 @@ def redact_config(raw: dict[str, Any]) -> dict[str, Any]:
                     and isinstance(v, str)
                     and ":" in v
                 ):
-                    provider, name = v.split(":", 1)
+                    provider, _name = v.split(":", 1)
                     out[k] = f"{provider.strip().lower()}:***"
                 elif k in {"username"} and isinstance(v, str) and ":" in v and key != "identity":
-                    provider, name = v.split(":", 1)
+                    provider, _name = v.split(":", 1)
                     out[k] = f"{provider.strip().lower()}:***"
                 else:
                     out[k] = walk(v, k)
