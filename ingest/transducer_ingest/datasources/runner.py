@@ -5,17 +5,23 @@ from pathlib import Path
 from typing import Any
 
 from .config import load_source_config
-from .connectors.http_pull import HttpPullConnector, save_raw_artifact
+from .connectors.http_pull import HttpPullConnector
+from .connectors.http_pull import save_raw_artifact as save_http_artifact
+from .connectors.soap_wsdl import SoapWsdlConnector
+from .connectors.soap_wsdl import save_raw_artifact as save_soap_artifact
 from .errors import ConfigError
 from .models import SourceConfig
 from .runtime import CanonicalBatch, RawBatch
 from .transforms.mace_webcomm import MaceWebcommTransform
+from .transforms.soap_datatable import SoapDataTableTransform
 
 
 def _connector_for(source: SourceConfig):
     ctype = source.endpoint.connector.type
     if ctype == "http_pull":
         return HttpPullConnector()
+    if ctype == "soap_wsdl":
+        return SoapWsdlConnector()
     raise ConfigError(
         f"connector runtime not implemented: {ctype}", field="endpoint.connector.type"
     )
@@ -25,7 +31,15 @@ def _transform_for(source: SourceConfig):
     ttype = source.transform.type
     if ttype == "mace_webcomm_csv":
         return MaceWebcommTransform()
+    if ttype == "soap_datatable":
+        return SoapDataTableTransform()
     raise ConfigError(f"transform runtime not implemented: {ttype}", field="transform.type")
+
+
+def _save_artifact(batch: RawBatch, artifacts_dir: str | Path) -> str:
+    if batch.connector_type == "soap_wsdl":
+        return str(save_soap_artifact(batch, artifacts_dir))
+    return str(save_http_artifact(batch, artifacts_dir))
 
 
 def test_connection(config_path: Path, *, runtime: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -51,11 +65,10 @@ def dry_run_source(
     artifact_path = None
     if save_artifact:
         base = artifacts_dir or (Path(config_path).parent / ".artifacts")
-        artifact_path = str(save_raw_artifact(batch, base))
+        artifact_path = _save_artifact(batch, base)
 
     canonical: CanonicalBatch = transform.apply(source, batch, runtime=runtime)
     records = [asdict(r) for r in canonical.records]
-    # keep report bounded
     preview = records[:20]
     return {
         "ok": True,
@@ -64,6 +77,8 @@ def dry_run_source(
         "request": {
             "url": batch.request.get("url"),
             "method": batch.request.get("method"),
+            "operation": batch.request.get("operation"),
+            "arg_names": batch.request.get("arg_names"),
             "param_names": sorted((batch.request.get("params") or {}).keys()),
         },
         "fetch": {
