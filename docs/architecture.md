@@ -39,6 +39,15 @@ production backfill, and legacy cutover remain. See [docs/roadmap.md](roadmap.md
 - Scheduled/automated uploads.
 - Dashboard state in PostgreSQL, personal or private scenes, or non-time-series figures.
 
+## 4. External datasource credentials (ticket 012)
+
+External API datasource connectors (MACE/SolSat etc.) use config-declared secret references
+(`env:`, `file:`, `docker_secret:`, and `cred:`). `cred:` references resolve through an
+encrypted DB-backed store (`ingest.datasource_credential`) using a host-anchored 32-byte
+master key mounted as a Docker secret (`/run/secrets/datasource_master_key`,
+`DATASOURCE_MASTER_KEY_FILE`). Plaintext secret values are decrypted in memory only for
+connector execution and are never logged or returned by APIs.
+
 ## 3. System context
 
 ```

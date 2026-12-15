@@ -156,6 +156,9 @@ services:
       WORKER_HEARTBEAT_TIMEOUT_SECONDS: ${WORKER_HEARTBEAT_TIMEOUT_SECONDS:-60}
       SPOOL_PROCESSED_RETENTION_DAYS: ${SPOOL_PROCESSED_RETENTION_DAYS:-30}
       SPOOL_FAILED_RETENTION_DAYS: ${SPOOL_FAILED_RETENTION_DAYS:-90}
+      DATASOURCE_MASTER_KEY_FILE: /run/secrets/datasource_master_key
+    secrets:
+      - datasource_master_key
     volumes:
       - spool:/var/lib/transducer
     command: ["python", "-m", "transducer_ingest.service.worker"]
@@ -323,6 +326,10 @@ volumes:
   dashboard_state:
   caddy_data:
   caddy_config:
+
+secrets:
+  datasource_master_key:
+    file: ${DATASOURCE_MASTER_KEY_HOST_FILE:-./certs/datasource_master.key}
 
 networks:
   # Internal: no route to the host or the internet. PostgreSQL and the

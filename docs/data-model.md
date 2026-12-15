@@ -274,6 +274,14 @@ ORDER BY v.ts;
 
 ## 10. Dashboard state (not SQL)
 
+### 10.1 Datasource credential store (ticket 012)
+
+`ingest.datasource_credential` stores **encrypted** datasource secret blobs (AES-256-GCM,
+app-side) plus non-secret metadata (`credential_id`, name/kind/provider/scope, status,
+version, timestamps). Plaintext secret payloads are never stored; decryption requires the
+host-anchored master key (`DATASOURCE_MASTER_KEY_FILE` / Docker secret). Runtime resolution
+is by `cred:<credential_id>[:<field>]`.
+
 The dashboard deliberately adds no tables and no database role. Its layout state is a
 single JSON document on the `dashboard_state` Docker volume, owned by the dashboard
 service:

@@ -16,12 +16,12 @@ from .transforms.mace_webcomm import MaceWebcommTransform
 from .transforms.soap_datatable import SoapDataTableTransform
 
 
-def _connector_for(source: SourceConfig):
+def _connector_for(source: SourceConfig, *, resolver=None):
     ctype = source.endpoint.connector.type
     if ctype == "http_pull":
-        return HttpPullConnector()
+        return HttpPullConnector(resolver=resolver)
     if ctype == "soap_wsdl":
-        return SoapWsdlConnector()
+        return SoapWsdlConnector(resolver=resolver)
     raise ConfigError(
         f"connector runtime not implemented: {ctype}", field="endpoint.connector.type"
     )
@@ -42,9 +42,11 @@ def _save_artifact(batch: RawBatch, artifacts_dir: str | Path) -> str:
     return str(save_http_artifact(batch, artifacts_dir))
 
 
-def test_connection(config_path: Path, *, runtime: dict[str, Any] | None = None) -> dict[str, Any]:
+def test_connection(
+    config_path: Path, *, runtime: dict[str, Any] | None = None, resolver=None
+) -> dict[str, Any]:
     source = load_source_config(config_path)
-    connector = _connector_for(source)
+    connector = _connector_for(source, resolver=resolver)
     result = connector.test_connection(source, runtime=runtime)
     result["config_path"] = str(config_path)
     return result
@@ -56,9 +58,10 @@ def dry_run_source(
     runtime: dict[str, Any] | None = None,
     save_artifact: bool = True,
     artifacts_dir: str | Path | None = None,
+    resolver=None,
 ) -> dict[str, Any]:
     source = load_source_config(config_path)
-    connector = _connector_for(source)
+    connector = _connector_for(source, resolver=resolver)
     transform = _transform_for(source)
 
     batch: RawBatch = connector.fetch(source, runtime=runtime)
@@ -108,6 +111,7 @@ def load_source(
     runtime: dict[str, Any] | None = None,
     save_artifact: bool = True,
     artifacts_dir: str | Path | None = None,
+    resolver=None,
 ) -> dict[str, Any]:
     """Fetch + transform + load a datasource into observation.* (idempotent).
 
@@ -115,21 +119,27 @@ def load_source(
     """
     import psycopg  # local import by design
 
+    from .credential_store import DatasourceCredentialStore
     from .loaders.observation import load_canonical_batch
+    from .secrets import SecretResolver
 
     source = load_source_config(config_path)
-    connector = _connector_for(source)
-    transform = _transform_for(source)
-
-    batch: RawBatch = connector.fetch(source, runtime=runtime)
-    artifact_path = None
-    if save_artifact:
-        base = artifacts_dir or (Path(config_path).parent / ".artifacts")
-        artifact_path = _save_artifact(batch, base)
-
-    canonical: CanonicalBatch = transform.apply(source, batch, runtime=runtime)
 
     with psycopg.connect(dsn) as conn:
+        # Build resolver with DB-backed cred store by default for cred: refs.
+        if resolver is None:
+            resolver = SecretResolver(credential_store=DatasourceCredentialStore(conn))
+        connector = _connector_for(source, resolver=resolver)
+        transform = _transform_for(source)
+
+        batch: RawBatch = connector.fetch(source, runtime=runtime)
+        artifact_path = None
+        if save_artifact:
+            base = artifacts_dir or (Path(config_path).parent / ".artifacts")
+            artifact_path = _save_artifact(batch, base)
+
+        canonical: CanonicalBatch = transform.apply(source, batch, runtime=runtime)
+
         with conn.transaction():
             result = load_canonical_batch(
                 conn,

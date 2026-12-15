@@ -102,6 +102,10 @@ What is **not** in the backup:
   files can be uploaded again.
 - `.env` and TLS material. Back them up through your secrets process, not this
   script.
+- Datasource credential master key file (`DATASOURCE_MASTER_KEY_HOST_FILE`, mounted as
+  `/run/secrets/datasource_master_key`). The encrypted credential blobs in
+  `ingest.datasource_credential` are useless without this key; back the key up separately
+  and never store it in git or the DB dump.
 
 Retention defaults to 30 daily runs and 12 monthly copies. Override with
 `BACKUP_RETENTION_DAYS` and `BACKUP_MONTHLY_RETENTION`. Set `BACKUP_REMOTE` to
@@ -111,6 +115,34 @@ promoting it.
 
 Targets: RPO 24 hours with the nightly timer, RTO about one hour for a database
 restore on the same VM.
+
+### Datasource credential master key (host secure-system anchor)
+
+External datasource API credentials (ticket 012) use a host-anchored 32-byte master key
+plus an encrypted DB-backed store (`ingest.datasource_credential`). Plaintext secrets are
+never written to git/config/logs/API responses; they are decrypted in memory only.
+
+Provision (VM, root-only):
+
+```bash
+sudo install -d -m 0700 /etc/transducer/secrets
+python -c "import os,pathlib; p=pathlib.Path('/etc/transducer/secrets/datasource_master.key'); p.write_bytes(os.urandom(32)); os.chmod(p,0o600)"
+sudo chown root:root /etc/transducer/secrets/datasource_master.key
+```
+
+Set in `.env` (host path only; file contents are the secret):
+
+```bash
+DATASOURCE_MASTER_KEY_HOST_FILE=/etc/transducer/secrets/datasource_master.key
+```
+
+Compose mounts it as Docker secret `/run/secrets/datasource_master_key` and sets
+`DATASOURCE_MASTER_KEY_FILE` for services that resolve `cred:` references.
+
+Rotation (manual, v1): generate a new key, run a controlled re-encrypt/migration job that
+decrypts with old key and re-writes blobs with new key, then swap the host file and restart
+affected services. If the key is lost, encrypted credentials cannot be recovered; re-enter
+credentials (metadata/audit rows may remain but secrets must be re-saved).
 
 ## 4. Restore
 

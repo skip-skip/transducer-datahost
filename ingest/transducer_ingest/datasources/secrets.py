@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from .crypto import CredentialStoreError
 from .errors import SecretResolutionError
 from .models import SecretRef
 
@@ -130,6 +131,80 @@ class DockerSecretProvider:
         self.resolve(ref)
 
 
+@dataclass(frozen=True)
+class CredentialStoreSecretProvider:
+    """Resolve `cred:<credential_id>` (or `cred:<id>:<field>`) from encrypted store."""
+
+    name: str = "cred"
+    store: Any = None
+
+    def _parts(self, ref: SecretRef) -> tuple[str, str | None]:
+        raw = _clean_name(ref)
+        cred_id, _, field = raw.partition(":")
+        cred_id = cred_id.strip()
+        field = field.strip() or None
+        if not cred_id:
+            raise SecretResolutionError(ref.provider, ref.name, "credential id is empty")
+        return cred_id, field
+
+    def _store(self):
+        if self.store is None:
+            raise SecretResolutionError(
+                "cred",
+                "credential_store",
+                "credential store is not configured for this runtime",
+            )
+        return self.store
+
+    def resolve(self, ref: SecretRef) -> str:
+        cred_id, field = self._parts(ref)
+        store = self._store()
+        try:
+            payload = store.resolve_secret(cred_id)
+        except CredentialStoreError as exc:
+            # redact; do not include underlying details that may mention key material
+            raise SecretResolutionError(ref.provider, cred_id, str(exc)) from exc
+        if field is None:
+            # common cases: {"value": "..."} or {"password": "..."} or single key
+            if "value" in payload and isinstance(payload["value"], str):
+                return payload["value"]
+            if len(payload) == 1:
+                only = next(iter(payload.values()))
+                if isinstance(only, str):
+                    return only
+            raise SecretResolutionError(
+                ref.provider,
+                cred_id,
+                "credential payload has multiple fields; use cred:<id>:<field>",
+            )
+        if field not in payload or not isinstance(payload[field], str):
+            raise SecretResolutionError(
+                ref.provider, f"{cred_id}:{field}", "credential field not found"
+            )
+        return payload[field]
+
+    def describe(self, ref: SecretRef) -> dict[str, str]:
+        cred_id, field = self._parts(ref)
+        configured = "unknown"
+        store = self.store
+        if store is not None:
+            try:
+                meta = store.get_metadata(cred_id)
+                configured = str(meta is not None and meta.status == "active")
+            except Exception:
+                configured = "unknown"
+        name = f"{cred_id}:{field}" if field else cred_id
+        return {
+            "provider": self.name,
+            "name": name,
+            "ref": f"{self.name}:{name}",
+            "configured": configured,
+        }
+
+    def test_resolve(self, ref: SecretRef) -> None:
+        self.resolve(ref)
+
+
 class SecretResolver:
     """Resolve secret references using registered read-only providers.
 
@@ -138,13 +213,18 @@ class SecretResolver:
     """
 
     def __init__(
-        self, providers: dict[str, SecretProvider] | None = None, *, base_dir: Path | None = None
+        self,
+        providers: dict[str, SecretProvider] | None = None,
+        *,
+        base_dir: Path | None = None,
+        credential_store: Any | None = None,
     ):
         base = base_dir or Path.cwd()
         self.providers = providers or {
             "env": EnvSecretProvider(),
             "file": FileSecretProvider(base_dir=base),
             "docker_secret": DockerSecretProvider(),
+            "cred": CredentialStoreSecretProvider(store=credential_store),
         }
 
     def provider_for(self, ref: SecretRef) -> SecretProvider:
