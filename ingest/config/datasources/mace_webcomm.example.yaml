@@ -1,0 +1,72 @@
+version: 1
+source:
+  id: mace-example
+  name: MACE WebComm Example
+  enabled: true
+  description: Example pull config for MACE WebComm download endpoint (no secrets).
+
+endpoint:
+  connector:
+    type: http_pull
+    engine: python_httpx
+    base_url: https://data.macemeters.com
+    path: /download
+    method: GET
+    timeout_s: 60
+    retry:
+      max_attempts: 3
+      backoff_s: 5
+      retry_on: [429, 500, 502, 503, 504]
+  auth:
+    type: basic
+    username: env:MACE_USERNAME
+    password: env:MACE_SITE_DOWNLOAD_KEY
+  request:
+    params:
+      start-date: "{cursor.last_observed_at}"
+      end-date: "{runtime.now}"
+  response:
+    format: csv
+    expect:
+      success_status: 200
+      empty_status: 204
+  cursor:
+    type: timestamp
+    key: mace-example
+    field: observed_at
+  provenance:
+    source_type: instrument_continuous
+    location_code: SC-2560
+    default_timezone: America/New_York
+
+transform:
+  type: mace_webcomm_csv
+  input:
+    format: csv
+    header_prefix: "!"
+    note_marker: "*Note"
+    timestamp:
+      columns: ["DateTime"]
+      format: "%Y/%m/%d %H:%M:%S"
+      timezone: America/New_York
+  identity:
+    source_event_key: "mace:{source.id}:{window.start}:{window.end}"
+    source_record_key: "{source.id}:{row.timestamp}:{row.channel}"
+    observation_key: "mace:{location_code}:{parameter}:{row.timestamp_utc}"
+  target:
+    kind: observation_result
+    defaults:
+      method_code: logger_download
+  fields:
+    - target: observed_at
+      from: { column: DateTime }
+      parse: datetime
+    - target: parameter
+      const: LEVEL
+    - target: unit
+      const: m
+    - target: value
+      from: { column: Level }
+      parse: float
+    - target: location_code
+      const: SC-2560

@@ -15,20 +15,13 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from rich.console import Console
-from rich.table import Table
-
-from .report import scan
-from .validate import EXPECTED
+# rich is optional for datasource config commands; imported lazily for ingest summary rendering.
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="transducer-ingest",
-        description=(
-            "Parse Solinst .xle exports and load uncompensated readings into "
-            "PostgreSQL."
-        ),
+        description=("Parse Solinst .xle exports and load uncompensated readings into PostgreSQL."),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -159,6 +152,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show every file result",
     )
 
+    source = subparsers.add_parser(
+        "source",
+        help="Manage datasource endpoint/transform configs (standalone, no network/DB)",
+    )
+    source_sub = source.add_subparsers(dest="source_command", required=True)
+
+    source_list = source_sub.add_parser("list", help="List datasource config files")
+    source_list.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="Config file or directory containing datasource configs (.json/.yaml/.yml)",
+    )
+    source_list.add_argument("--json", action="store_true", help="Emit JSON")
+
+    source_validate = source_sub.add_parser("validate", help="Validate datasource config files")
+    source_validate.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="Config file or directory containing datasource configs (.json/.yaml/.yml)",
+    )
+    source_validate.add_argument(
+        "--resolve-secrets",
+        action="store_true",
+        help="Also verify secret references can be resolved (values are never printed)",
+    )
+    source_validate.add_argument("--json", action="store_true", help="Emit JSON")
+
     return parser
 
 
@@ -179,6 +201,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "upload":
         return _run_upload(args)
+
+    if args.command == "source":
+        return _run_source(args)
 
     return _run_ingest(args)
 
@@ -242,6 +267,7 @@ def _run_ingest(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
+    from .report import scan
 
     prepared = prepare_files(scan(args.source), since=since)
 
@@ -265,12 +291,18 @@ def _run_ingest(args: argparse.Namespace) -> int:
         json.dump(asdict(summary), sys.stdout, indent=2, default=str)
         sys.stdout.write("\n")
     else:
+        from rich.console import Console
+
         _render_summary(summary, Console(), show_all=args.all, since=since)
 
     return 0
 
 
-def _render_summary(summary, console: Console, *, show_all: bool, since) -> None:
+def _render_summary(summary, console, *, show_all: bool, since) -> None:
+    from rich.table import Table
+
+    from .validate import EXPECTED
+
     title = "Ingest dry run" if summary.dry_run else "Ingest complete"
     console.print(f"[bold]{title}[/bold]")
     console.print(
@@ -331,6 +363,41 @@ def _render_summary(summary, console: Console, *, show_all: bool, since) -> None
             f"{EXPECTED['unique_samples']:,} unique samples, "
             f"{EXPECTED['compensated_files']:,} compensated files"
         )
+
+
+def _run_source(args) -> int:
+    from .datasources.cli import format_json, list_sources, render_sources_table, validate_sources
+
+    if args.source_command == "list":
+        rows = list_sources(args.config)
+        if args.json:
+            print(format_json({"ok": True, "sources": rows, "count": len(rows)}))
+        else:
+            print(render_sources_table(rows))
+        return 0
+
+    if args.source_command == "validate":
+        result = validate_sources(args.config, resolve_secrets=args.resolve_secrets)
+        if args.json:
+            print(format_json(result))
+        else:
+            for item in result["results"]:
+                status = "OK" if item["ok"] else "ERROR"
+                print(f"[{status}] {item['path']}")
+                if not item["ok"]:
+                    print(f"  - {item['error']}")
+                elif args.resolve_secrets:
+                    for secret in item.get("secrets", []):
+                        mark = "ok" if secret.get("ok") else "missing"
+                        ref = secret.get("ref", "(unknown)")
+                        print(f"  - secret {secret['field']}: {mark} ({ref})")
+            print(
+                f"Validated {result['count']} config(s): {'ok' if result['ok'] else 'errors found'}"
+            )
+        return 0 if result["ok"] else 1
+
+    print(f"unknown source command: {args.source_command}", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

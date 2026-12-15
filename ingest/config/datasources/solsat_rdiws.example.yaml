@@ -1,0 +1,76 @@
+version: 1
+source:
+  id: solsat-example
+  name: SolSat 5 / ROM RDIws Example
+  enabled: false
+  description: Example SOAP config for SolSat RDIws (no secrets). Uses idempotent GetUnitData by default.
+
+endpoint:
+  connector:
+    type: soap_wsdl
+    engine: python_zeep
+    base_url: https://www.romcomm.net/romrdi/ROMws.asmx
+    timeout_s: 60
+    retry:
+      max_attempts: 2
+      backoff_s: 10
+      retry_on: [500, 502, 503, 504]
+  auth:
+    type: soap_args
+    args:
+      UserID: env:SOLINST_USER_ID
+      Password: env:SOLINST_PASSWORD
+  request:
+    operation: GetUnitData
+    args:
+      UnitIdent: "EXAMPLE_UNIT"
+      StartDate: "{cursor.start}"
+      EndDate: "{runtime.now}"
+  response:
+    format: soap_datatable
+    expect:
+      success: true
+  cursor:
+    type: timestamp
+    key: solsat-example
+    field: UTC_Date
+  provenance:
+    source_type: instrument_continuous
+    location_code: SOLSAT-EXAMPLE
+    default_timezone: UTC
+
+transform:
+  type: soap_datatable
+  input:
+    format: xml_datatable
+    record_path: DataTable.diffgram.DocumentElement.CurrentData
+    timestamp:
+      field: UTC_Date
+      format: "%Y-%m-%d %H:%M:%S"
+      timezone: UTC
+  identity:
+    source_event_key: "solsat:{source.id}:{request.operation}:{row.UTC_Date}"
+    source_record_key: "solsat:{row.UnitIdent}:{row.UTC_Date}"
+    observation_key: "solsat:{row.UnitIdent}:position:{row.UTC_Date}"
+  target:
+    kind: observation_result
+    defaults:
+      method_code: api_pull
+  fields:
+    - target: observed_at
+      from: { field: UTC_Date }
+      parse: datetime
+    - target: location_code
+      from: { field: UnitIdent }
+    - target: latitude
+      from: { field: lat }
+      parse: float
+    - target: longitude
+      from: { field: long }
+      parse: float
+    - target: velocity
+      from: { field: velocity }
+      parse: float
+    - target: heading
+      from: { field: heading }
+      parse: float
