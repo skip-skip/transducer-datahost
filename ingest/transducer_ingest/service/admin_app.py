@@ -395,6 +395,41 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
         items = [r.to_api_dict() for r in store.list()]
         return {"items": items, "count": len(items)}
 
+    @app.get("/admin/v1/dataset-demands/status")
+    def list_dataset_demand_status(_identity=Depends(require_admin), conn=Depends(get_conn)):
+        # Read-only visibility: demand + last datasource run/state + latest cache window.
+        sql = (
+            "SELECT d.dataset_id, d.name, d.enabled, d.target_source_id, d.target_capability_id, "
+            "d.refresh_interval_hours, d.aggregation_method, d.aggregation_window, d.filter_definition, "
+            "s.last_success_at, s.last_error_at, s.last_error, s.last_run_at, "
+            "w.last_refreshed_at, w.window_start, w.window_end, w.stale, w.retired_at, w.active_ref "
+            "FROM ingest.dataset_demand d "
+            "LEFT JOIN ingest.datasource_state s ON s.config_id = d.target_source_id "
+            "LEFT JOIN LATERAL (SELECT cw.last_refreshed_at, cw.window_start, cw.window_end, cw.stale, cw.retired_at, cw.active_ref "
+            "FROM cache.dataset_window cw WHERE cw.dataset_id = d.dataset_id ORDER BY cw.updated_at DESC LIMIT 1) w ON true "
+            "ORDER BY d.dataset_id"
+        )
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            rows = cur.fetchall()
+        items = []
+        for r in rows:
+            items.append({
+                "dataset_id": r[0], "name": r[1], "enabled": r[2], "target_source_id": r[3], "target_capability_id": r[4],
+                "refresh_interval_hours": r[5], "aggregation_method": r[6], "aggregation_window": r[7], "filter_definition": r[8],
+                "last_success_at": r[9].isoformat() if r[9] else None,
+                "last_error_at": r[10].isoformat() if r[10] else None,
+                "last_error": r[11],
+                "last_run_at": r[12].isoformat() if r[12] else None,
+                "last_materialized_at": r[13].isoformat() if r[13] else None,
+                "last_window_start": r[14].isoformat() if r[14] else None,
+                "last_window_end": r[15].isoformat() if r[15] else None,
+                "stale": r[16],
+                "retired_at": r[17].isoformat() if r[17] else None,
+                "active_ref": r[18],
+            })
+        return {"items": items, "count": len(items)}
+
     @app.post("/admin/v1/dataset-demands", status_code=201)
     def create_dataset_demand(
         body: DatasetDemandIn, _identity=Depends(require_admin), conn=Depends(get_conn)

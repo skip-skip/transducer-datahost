@@ -127,3 +127,26 @@ class AdminClient:
     def delete_credential(self, credential_id: str) -> dict[str, Any]:
         payload = self._request("DELETE", f"/admin/v1/credentials/{credential_id}")
         return payload if isinstance(payload, dict) else {}
+
+    # Dataset demands (DB-backed scheduler demand declarations)
+    def list_dataset_demands(self) -> list[dict[str, Any]]:
+        payload = self._request("GET", "/admin/v1/dataset-demands")
+        items = payload.get("items") if isinstance(payload, dict) else None
+        return items if isinstance(items, list) else []
+
+    def list_dataset_demand_status(self) -> list[dict[str, Any]]:
+        payload = self._request("GET", "/admin/v1/dataset-demands/status")
+        items = payload.get("items") if isinstance(payload, dict) else None
+        return items if isinstance(items, list) else []
+
+    def create_dataset_demand(self, body: dict[str, Any]) -> dict[str, Any]:
+        payload = self._request("POST", "/admin/v1/dataset-demands", json=body)
+        return payload if isinstance(payload, dict) else {}
+
+    def update_dataset_demand(self, dataset_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        payload = self._request("PUT", f"/admin/v1/dataset-demands/{dataset_id}", json=body)
+        return payload if isinstance(payload, dict) else {}
+
+    def delete_dataset_demand(self, dataset_id: str) -> dict[str, Any]:
+        payload = self._request("DELETE", f"/admin/v1/dataset-demands/{dataset_id}")
+        return payload if isinstance(payload, dict) else {}

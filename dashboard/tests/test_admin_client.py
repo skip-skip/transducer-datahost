@@ -36,3 +36,22 @@ def test_admin_client_surfaces_error() -> None:
             raise AssertionError("expected AdminApiError")
     finally:
         client.close()
+
+def test_admin_client_lists_dataset_demands() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer tok"
+        if request.url.path == "/admin/v1/dataset-demands":
+            return httpx.Response(200, json={"items": [{"dataset_id": "ds1"}], "count": 1})
+        if request.url.path == "/admin/v1/dataset-demands/status":
+            return httpx.Response(200, json={"items": [{"dataset_id": "ds1", "stale": False}], "count": 1})
+        return httpx.Response(404, json={"error": {"message": "no"}})
+
+    transport = httpx.MockTransport(handler)
+    client = AdminClient("http://admin", "tok")
+    client._client = httpx.Client(base_url="http://admin", transport=transport)
+    try:
+        assert client.list_dataset_demands()[0]["dataset_id"] == "ds1"
+        assert client.list_dataset_demand_status()[0]["stale"] is False
+    finally:
+        client.close()
+
