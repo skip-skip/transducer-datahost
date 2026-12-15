@@ -275,7 +275,7 @@ services:
         condition: service_healthy
       datasource-admin:
         condition: service_healthy
-      postgres:
+      db:
         condition: service_healthy
     environment:
       READ_API_URL: http://read-api:8080
@@ -289,7 +289,7 @@ services:
       DASHBOARD_MAX_POINTS: ${DASHBOARD_MAX_POINTS:-2000}
       DASHBOARD_MAX_RANGE_DAYS: ${DASHBOARD_MAX_RANGE_DAYS:-430}
       DASHBOARD_COOKIE_SECURE: ${DASHBOARD_COOKIE_SECURE:-true}
-      POSTGRES_HOST: postgres
+      POSTGRES_HOST: db
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-transducer}
       DASHBOARD_DB_USER: ${DASHBOARD_DB_USER:-transducer_dashboard}
