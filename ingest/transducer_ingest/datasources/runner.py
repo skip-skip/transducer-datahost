@@ -99,3 +99,60 @@ def dry_run_source(
         "records_preview": preview,
         "records_preview_count": len(preview),
     }
+
+
+def load_source(
+    config_path: Path,
+    *,
+    dsn: str,
+    runtime: dict[str, Any] | None = None,
+    save_artifact: bool = True,
+    artifacts_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Fetch + transform + load a datasource into observation.* (idempotent).
+
+    Requires psycopg and DB access; imported lazily so non-DB datasource commands still work.
+    """
+    import psycopg  # local import by design
+
+    from .loaders.observation import load_canonical_batch
+
+    source = load_source_config(config_path)
+    connector = _connector_for(source)
+    transform = _transform_for(source)
+
+    batch: RawBatch = connector.fetch(source, runtime=runtime)
+    artifact_path = None
+    if save_artifact:
+        base = artifacts_dir or (Path(config_path).parent / ".artifacts")
+        artifact_path = _save_artifact(batch, base)
+
+    canonical: CanonicalBatch = transform.apply(source, batch, runtime=runtime)
+
+    with psycopg.connect(dsn) as conn:
+        with conn.transaction():
+            result = load_canonical_batch(
+                conn,
+                source=source,
+                raw_batch=batch,
+                canonical=canonical,
+                artifact_path=artifact_path,
+                runtime=runtime,
+            )
+
+    return {
+        "ok": True,
+        "source": source.summary(),
+        "config_path": str(config_path),
+        "fetch": {
+            "status_code": batch.status_code,
+            "sha256": batch.metadata.get("sha256"),
+            "artifact_path": artifact_path,
+            "byte_size": batch.metadata.get("byte_size"),
+        },
+        "transform": {
+            "record_count": len(canonical.records),
+            "warning_count": len(canonical.warnings),
+        },
+        "load": result,
+    }

@@ -119,6 +119,72 @@ def dry_run(
         }
 
 
+def load_source(
+    config_path: Path,
+    *,
+    window_start: str | None = None,
+    window_end: str | None = None,
+    save_artifact: bool = True,
+    artifacts_dir: str | None = None,
+    dsn: str | None = None,
+    state_dir: str | None = None,
+) -> dict:
+    from .runner import load_source as _load
+    from .state import default_state_path, load_state, save_state
+
+    runtime = _runtime_from_window(window_start, window_end)
+    state_path = None
+    if state_dir:
+        cfg = load_source_config(config_path)
+        state_path = default_state_path(state_dir, cfg.id)
+        state = load_state(state_path)
+        if state and isinstance(state.get("cursor"), dict):
+            runtime.setdefault("cursor", {}).update(state["cursor"])
+            # keep explicit window args precedence
+            if window_start:
+                runtime["cursor"]["last_observed_at"] = window_start
+                runtime["cursor"]["start"] = window_start
+            if window_end:
+                runtime["cursor"]["end"] = window_end
+    try:
+        result = _load(
+            config_path,
+            dsn=_resolve_dsn(dsn),
+            runtime=runtime,
+            save_artifact=save_artifact,
+            artifacts_dir=artifacts_dir,
+        )
+        # persist cursor after successful load
+        if state_path is not None:
+            cursor = dict(runtime.get("cursor") or {})
+            max_observed = (
+                (result.get("load") or {}).get("max_observed_at")
+                or window_end
+                or runtime.get("cursor", {}).get("last_observed_at")
+            )
+            if max_observed:
+                cursor["last_observed_at"] = max_observed
+            save_state(state_path, source_id=result["source"]["id"], cursor=cursor)
+            result["state_path"] = str(state_path)
+        return {"ok": True, "result": result}
+    except DatasourceError as exc:
+        return {"ok": False, "error": str(exc), "path": str(config_path)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"{exc.__class__.__name__}: {exc}",
+            "path": str(config_path),
+        }
+
+
+def _resolve_dsn(dsn: str | None) -> str:
+    if dsn:
+        return dsn
+    from ..db import DatabaseConfig
+
+    return DatabaseConfig.from_env().dsn()
+
+
 def _runtime_from_window(window_start: str | None, window_end: str | None) -> dict[str, Any]:
     runtime: dict[str, Any] = {"cursor": {}, "window": {}}
     if window_start:

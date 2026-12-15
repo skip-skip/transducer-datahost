@@ -210,6 +210,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     source_dry.add_argument("--json", action="store_true", help="Emit JSON")
 
+    source_load = source_sub.add_parser(
+        "load",
+        help="Fetch, transform, and load a datasource into observation.* (idempotent)",
+    )
+    source_load.add_argument("--config", type=Path, required=True, help="Datasource config file")
+    source_load.add_argument("--start", default=None, help="Optional window start (ISO 8601)")
+    source_load.add_argument("--end", default=None, help="Optional window end (ISO 8601)")
+    source_load.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=None,
+        help="Directory for raw artifacts (default: <config-dir>/.artifacts)",
+    )
+    source_load.add_argument(
+        "--no-save-artifact",
+        action="store_true",
+        help="Do not persist raw payload artifact",
+    )
+    source_load.add_argument("--dsn", default=None, help="PostgreSQL DSN (default: INGEST_* env)")
+    source_load.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="Directory for datasource cursor/state JSON (default: <config-dir>/.state)",
+    )
+    source_load.add_argument("--json", action="store_true", help="Emit JSON")
+
     return parser
 
 
@@ -472,6 +499,41 @@ def _run_source(args) -> int:
             print(f"  artifact: {f.get('artifact_path')}")
             for w in t.get("warnings", [])[:10]:
                 print(f"  - warning: {w}")
+        else:
+            print(f"[ERROR] {result.get('path')}")
+            print(f"  - {result['error']}")
+        return 0 if result["ok"] else 1
+
+    if args.source_command == "load":
+        from .datasources.cli import load_source
+
+        state_dir = args.state_dir or (args.config.parent / ".state")
+        result = load_source(
+            args.config,
+            window_start=args.start,
+            window_end=args.end,
+            save_artifact=not args.no_save_artifact,
+            artifacts_dir=str(args.artifacts_dir) if args.artifacts_dir else None,
+            dsn=args.dsn,
+            state_dir=str(state_dir),
+        )
+        if args.json:
+            print(format_json(result))
+        elif result["ok"]:
+            r = result["result"]
+            load_result = r["load"]
+            print(
+                "[OK] "
+                f"{r['source']['id']} fetched={r['fetch']['status_code']} "
+                f"records={r['transform']['record_count']} "
+                f"created={load_result.get('created_results', 0)} "
+                f"skipped={load_result.get('skipped_results', 0)} "
+                f"dup_payload={load_result.get('duplicate_payload')}"
+            )
+            print(f"  source_file_id: {load_result.get('source_file_id')}")
+            print(f"  artifact: {r['fetch'].get('artifact_path')}")
+            if r.get("state_path"):
+                print(f"  state: {r['state_path']}")
         else:
             print(f"[ERROR] {result.get('path')}")
             print(f"  - {result['error']}")
