@@ -132,10 +132,11 @@ values.
     `credential_schema`). Templates are validated as definitions, can be cloned,
     and carry no runtime status or secret values. Search and `key=value` tag
     filters apply to the template list.
-  - **Instances**: runnable configs. "Start from template" stores only the
-    `template_id`, `instance_bindings`, and scoped `instance_overrides` — the
-    template JSON is shown read-only and is not copied. Existing/migrated
-    instance-style configs appear here with `template_id=null`.
+  - **Instances**: a compact list of configured instances. Each row opens the
+    instance modal; adding or editing still stores only `template_id`,
+    `instance_bindings`, and scoped `instance_overrides` — template JSON is
+    never copied. Existing/migrated instance-style configs are shown with
+    `template_id=null` and remain editable.
 - Structured editors cover name/id/enabled/api name/owner/description/tags/
   protocol/connector/auth/capabilities/transform/metadata plus an **Advanced
   JSON** escape hatch. Unknown config keys are preserved when editing either
@@ -147,41 +148,47 @@ values.
   New credentials are create/rotated through write-only payloads; values are
   never displayed or returned. Missing required bindings are called out in the
   instance editor and fail validation with a redacted error.
-- Status/actions: templates validate with definition-only checks; instances
-  support validate (resolved config), test saved connection, test unsaved
-  config (one-time secrets are not persisted or displayed), safe status/recent
-  runs, enable/disable, and delete. Runs/status attach to the instance ID.
-  Errors are shown as escaped summaries.
+- Status/actions: templates validate with definition-only checks. Instance rows
+  show only the latest connection attempt from the admin status summary
+  (`last_test_at` / `last_test_ok`) as healthy, failed, or not checked; they do
+  not query recent runs or expose per-row action buttons. Errors are shown as
+  escaped, redacted summaries.
 - Dataset-demand pull scheduling controls remain on the Datasets page (ticket 019);
   this page manages endpoint templates, instances, credentials, and status.
 
-#### Adding an instance from a template (Instances section)
+#### Adding and editing instances (Instances section)
 
-The **Instances** view lists available datasource templates (including the seeded
-`MACE WebComm` / `tpl-mace-webcomm` and `SolSat 5 / ROM RDIws` /
-`tpl-solsat-rdiws` rows) with an **Add instance** action. Templates are reusable
-endpoint contracts; instances supply credential refs and site bindings and are
-the runnable, status-tracked units.
+The **Instances** section is deliberately minimal: a searchable template
+selector (autocomplete), an **Add instance** button, and one clickable row per
+configured instance. Instance filters, template cards, the advanced JSON editor,
+credential listing, one-time test secrets, and per-row action buttons are no
+longer shown here.
 
-Clicking **Add instance** opens a `pn.Modal` form rendered from the template's
-`metadata.instance_form` (ticket 025). Every declared required field is a normal
-form control:
+Select a template (including the seeded `MACE WebComm` / `tpl-mace-webcomm` and
+`SolSat 5 / ROM RDIws` / `tpl-solsat-rdiws` templates) and click **Add instance**
+to open the `pn.Modal` form rendered from the template's
+`metadata.instance_form` (ticket 025). No instance is persisted until the modal
+save succeeds; the new row appears after save. Clicking an existing instance row
+opens the same modal prefilled from that instance, preserving unknown keys and
+scoped overrides. Standalone/migrated rows without a template id are edited via
+a derived form and keep `template_id=null`.
 
-- identity/settings: instance ID, name, enabled, tags;
-- credential fields: write-only ref inputs (`cred:<id>:<field>`) plus an existing
-  credential picker, and an optional create/rotate credential sub-form whose
-  payload is never displayed or stored in the instance;
-- connection/site fields: scoped `instance_overrides` targets such as MACE
-  `endpoint.provenance.location_code` and SolSat
-  `endpoint.request.args.UnitIdent`.
+Each row shows the instance name, resolved template name (or template id /
+"standalone"), the last attempted connection time (`last_test_at`, else
+"never"), and connection check status (`healthy`, `failed`, or `not checked`
+from `last_test_ok`). Missing required credential bindings appear as redacted
+text inside the row. Detailed run history is not queried per row.
 
-Required fields are checked in the browser before save and again by the admin
-API on save/test; errors list field labels only and are redacted. Saving creates
-an instance that references `template_id` and stores only bindings/overrides/
-name/tags/enabled — no template JSON is copied. **Edit in form** reopens the same
-modal prefilled from an instance and preserves unknown keys and advanced
-overrides. The modal has no frequency/cadence control: update frequency is
-Dataset Demand policy on the Datasets page.
+The modal still shows the template-declared required fields: identity/settings
+(instance ID, name, enabled, tags), write-only credential ref inputs with an
+existing-credential picker and optional create/rotate form, and scoped
+`instance_overrides` targets such as MACE `endpoint.provenance.location_code`
+and SolSat `endpoint.request.args.UnitIdent`. Required fields are checked in
+the browser before save and again by the admin API; errors list field labels
+only and are redacted. Saving stores only bindings/overrides/name/tags/enabled
+plus the template reference — no template JSON is copied. The modal has no
+frequency/cadence control: update frequency is Dataset Demand policy on the
+Datasets page.
 
 ```json
 {

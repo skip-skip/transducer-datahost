@@ -3492,7 +3492,7 @@ def test_api_endpoints_page_shows_templates_and_instances_to_owner_only(tmp_path
     owner._render()
     html = _all_text(owner.view)
     assert "Templates" in html
-    assert "Instances (runnable" in html
+    assert "Configured instances" in html
     owner._ds_view = "templates"
     owner._render()
     assert "Templates (reusable definitions" in _all_text(owner.view)
@@ -3508,7 +3508,7 @@ def test_api_endpoints_page_shows_templates_and_instances_to_owner_only(tmp_path
     editor._render()
     html = _all_text(editor.view)
     assert "Templates (reusable definitions" not in html
-    assert "Instances (runnable" not in html
+    assert "Configured instances" not in html
 
 
 def test_template_create_preserves_unknown_keys_and_drops_secrets(tmp_path) -> None:
@@ -3638,16 +3638,77 @@ def _set_modal_values(obj: Any, values: dict[str, Any]) -> None:
         _find_modal_widget(obj, label).value = value
 
 
-def test_instances_section_lists_templates_with_add_instance_for_owner_only(tmp_path) -> None:
-    shell = _owner_shell(tmp_path, FakeAdminClient())
+def _find_view_widget(obj: Any, name: str) -> Any:
+    for child in getattr(obj, "objects", []) or []:
+        if str(getattr(child, "name", "") or "") == name:
+            return child
+        found = _find_view_widget(child, name)
+        if found is not None:
+            return found
+    return None
+
+
+def _all_view_widgets(obj: Any) -> list[Any]:
+    found: list[Any] = []
+    for child in getattr(obj, "objects", []) or []:
+        found.append(child)
+        found.extend(_all_view_widgets(child))
+    return found
+
+
+def _instance_rows(obj: Any) -> list[Any]:
+    return [
+        w for w in _all_view_widgets(obj)
+        if isinstance(w, pn.widgets.Button) and "template:" in str(getattr(w, "name", "") or "")
+    ]
+
+
+def test_instances_section_is_minimal_and_owner_only(tmp_path) -> None:
+    admin = FakeAdminClient()
+    admin.items["tpl-instance-a"] = {
+        "config_id": "tpl-instance-a",
+        "name": "Site A",
+        "enabled": True,
+        "version": 1,
+        "kind": "instance",
+        "template_id": "tpl-mace",
+        "endpoint_config": {},
+        "transform_config": {},
+        "metadata": {},
+        "instance_bindings": {
+            "username": "cred:mace-basic:username",
+            "password": "cred:mace-basic:password",
+        },
+        "instance_overrides": {},
+        "status": {"last_test_ok": True, "last_test_at": "2026-02-02T00:00:00+00:00"},
+    }
+    run_calls: list[str] = []
+    admin.datasource_runs = lambda cid, limit=10: run_calls.append(cid) or []
+    shell = _owner_shell(tmp_path, admin)
     shell._selected_page = "datasources"
     shell._render()
     html = _all_text(shell.view)
-    assert "Available templates (add instance)" in html
-    assert "MACE template" in html
-    assert "SolSat 5 / ROM RDIws" in html
-    assert html.count("Add instance") >= 2
-    # Cadence/frequency belongs to Datasets; this section only points there.
+    assert "Configured instances" in html
+    assert "Site A" in html
+    assert "template: MACE template" in html
+    assert "MACE A" in html
+    assert "template: standalone" in html
+
+    selector = _find_view_widget(shell.view, "Template search")
+    assert isinstance(selector, pn.widgets.AutocompleteInput)
+    assert set(selector.options.values()) == {"tpl-mace", "tpl-solsat-rdiws"}
+    assert _find_view_widget(shell.view, "Add instance") is not None
+    assert len(_instance_rows(shell.view)) == 2
+    assert run_calls == []
+
+    names = [str(getattr(w, "name", "") or "") for w in _all_view_widgets(shell.view)]
+    for removed in (
+        "Search instances", "Tag filter (key=value)", "Start from template",
+        "Config ID", "Create/Rotate credential", "Payload JSON (write-only)",
+        "One-time test secrets JSON (optional; not saved)", "Edit in form",
+        "Load/Edit", "Validate", "Test", "Status/Runs", "Enable/Disable", "Delete",
+    ):
+        assert removed not in names
     assert "Update frequency is controlled by Dataset Demand (Datasets)" in html
 
     editor = DashboardShell(
@@ -3659,7 +3720,104 @@ def test_instances_section_lists_templates_with_add_instance_for_owner_only(tmp_
     )
     editor._selected_page = "datasources"
     editor._render()
-    assert "Available templates (add instance)" not in _all_text(editor.view)
+    assert "Configured instances" not in _all_text(editor.view)
+
+
+def test_add_instance_from_selected_template_creates_row(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._selected_page = "datasources"
+    shell._render()
+    selector = _find_view_widget(shell.view, "Template search")
+    selector.value = "tpl-solsat-rdiws"
+    _find_view_widget(shell.view, "Add instance").clicks += 1
+    modal = shell._ds_add_modal
+    assert modal is not None
+    assert shell._ds_add_template_id == "tpl-solsat-rdiws"
+    _set_modal_values(modal, {
+        "Instance ID": "sol-new",
+        "Instance name": "New SolSat site",
+        "SolSat UserID": "cred:sol:UserID",
+        "SolSat Password": "cred:sol:Password",
+        "UnitIdent": "unit-7",
+    })
+    _find_modal_widget(modal, "Create instance").clicks += 1
+    assert len(admin.created) == 1
+    assert admin.created[0]["name"] == "New SolSat site"
+    assert admin.created[0]["template_id"] == "tpl-solsat-rdiws"
+    assert "New SolSat site" in _all_text(shell.view)
+
+
+def test_instance_row_click_opens_modal_prefilled(tmp_path) -> None:
+    admin = FakeAdminClient()
+    admin.items["site-a"] = {
+        "config_id": "site-a",
+        "name": "Site A",
+        "enabled": True,
+        "version": 1,
+        "kind": "instance",
+        "template_id": "tpl-mace",
+        "endpoint_config": {},
+        "transform_config": {},
+        "metadata": {},
+        "instance_bindings": {
+            "username": "cred:mace-basic:username",
+            "password": "cred:mace-basic:password",
+        },
+        "instance_overrides": {"endpoint": {"provenance": {"location_code": "alpha"}}},
+    }
+    shell = _owner_shell(tmp_path, admin)
+    shell._selected_page = "datasources"
+    shell._render()
+    row = next(r for r in _instance_rows(shell.view) if "Site A" in r.name)
+    row.clicks += 1
+    modal = shell._ds_add_modal
+    assert modal is not None
+    assert shell._ds_add_instance_id == "site-a"
+    assert _find_modal_widget(modal, "Instance name").value == "Site A"
+    assert _find_modal_widget(modal, "Location code").value == "alpha"
+
+
+def test_instance_row_summary_shows_connection_status(tmp_path) -> None:
+    admin = FakeAdminClient()
+    for cid, name, status in (
+        ("ok", "Healthy site", {"last_test_ok": True, "last_test_at": "2026-02-02T00:00:00+00:00"}),
+        ("bad", "Failed site", {"last_test_ok": False, "last_test_at": "2026-02-03T00:00:00+00:00"}),
+        ("unknown", "Unchecked site", {}),
+    ):
+        admin.items[cid] = {
+            "config_id": cid, "name": name, "enabled": True, "version": 1,
+            "kind": "instance", "template_id": "tpl-mace",
+            "endpoint_config": {}, "transform_config": {}, "metadata": {},
+            "instance_bindings": {}, "instance_overrides": {}, "status": status,
+        }
+    shell = _owner_shell(tmp_path, admin)
+    shell._selected_page = "datasources"
+    shell._render()
+    labels = {r.name.split("  |")[0]: r.name for r in _instance_rows(shell.view)}
+    assert "last attempted: 2026-02-02T00:00:00+00:00" in labels["Healthy site"]
+    assert "connection: healthy" in labels["Healthy site"]
+    assert "last attempted: 2026-02-03T00:00:00+00:00" in labels["Failed site"]
+    assert "connection: failed" in labels["Failed site"]
+    assert "last attempted: never" in labels["Unchecked site"]
+    assert "connection: not checked" in labels["Unchecked site"]
+
+
+def test_standalone_instance_row_editable_via_modal(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._selected_page = "datasources"
+    shell._render()
+    row = next(r for r in _instance_rows(shell.view) if "MACE A" in r.name)
+    row.clicks += 1
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _find_modal_widget(modal, "Instance name").value = "MACE A renamed"
+    _find_modal_widget(modal, "Save instance").clicks += 1
+    saved = admin.updated[-1]
+    assert saved["config_id"] == "mace-a"
+    assert saved["name"] == "MACE A renamed"
+    assert saved["template_id"] is None
 
 
 def test_add_instance_modal_renders_declared_required_fields(tmp_path) -> None:

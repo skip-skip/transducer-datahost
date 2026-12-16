@@ -1931,7 +1931,6 @@ class DashboardShell:
         notice = getattr(self, "_ds_notice", "")
         try:
             items = self.admin_client.list_datasources()
-            creds = self.admin_client.list_credentials()
         except Exception as exc:
             return pn.Column(
                 pn.pane.HTML(
@@ -1977,7 +1976,7 @@ class DashboardShell:
         if self._ds_view == "templates":
             body = self._render_template_views(templates, notice)
         else:
-            body = self._render_instance_views(instances, templates, creds, notice)
+            body = self._render_instance_views(instances, templates)
         return pn.Column(
             header,
             pn.Row(inst_btn, tpl_btn, sizing_mode="stretch_width"),
@@ -1986,341 +1985,82 @@ class DashboardShell:
             styles={"padding": "1rem", "max-width": "1200px"},
         )
 
-    def _render_instance_views(self, items, templates, creds, notice) -> pn.Column:
-        search = pn.widgets.TextInput(name="Search instances", placeholder="name / id / api", width=220)
-        tag_filter = pn.widgets.TextInput(name="Tag filter (key=value)", width=200)
-
-        def _matches(ds: dict[str, Any]) -> bool:
-            text = " ".join(str(ds.get(k) or "") for k in ("config_id", "name")).lower()
-            endpoint = ds.get("endpoint_config") if isinstance(ds.get("endpoint_config"), dict) else {}
-            meta = ds.get("metadata") if isinstance(ds.get("metadata"), dict) else {}
-            source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
-            text += " " + str(source.get("api_name") or endpoint.get("api_name") or "").lower()
-            term = (search.value or "").strip().lower()
-            if term and term not in text:
-                return False
-            wanted = _tags_from_text(tag_filter.value or "")
-            tags = source.get("tags") if isinstance(source.get("tags"), dict) else {}
-            return all(str(tags.get(k, "")) == str(v) for k, v in wanted.items())
-
-        rows = []
-        for ds in items:
-            if not _matches(ds):
-                continue
-            cid = str(ds.get("config_id"))
-            status = ds.get("status") or {}
-            last_test = status.get("last_test_summary") or {}
-            last_test_at = status.get("last_test_at")
-            last_test_ok = status.get("last_test_ok")
-            last_run = None
-            try:
-                runs = self.admin_client.datasource_runs(cid, limit=1)
-                last_run = runs[0] if runs else None
-            except Exception:
-                last_run = None
-            meta = ds.get("metadata") if isinstance(ds.get("metadata"), dict) else {}
-            source_meta = meta.get("source") if isinstance(meta.get("source"), dict) else {}
-            tags = source_meta.get("tags") if isinstance(source_meta.get("tags"), dict) else {}
-            tag_text = ", ".join([f"{k}={v}" for k,v in tags.items()]) or "(none)"
-            api_name = source_meta.get("api_name") or (((ds.get("endpoint_config") or {}).get("api_name")) if isinstance(ds.get("endpoint_config"), dict) else None) or "(unset)"
-            protocol = ((ds.get("endpoint_config") or {}).get("protocol")) if isinstance(ds.get("endpoint_config"), dict) else None
-            caps = ((ds.get("endpoint_config") or {}).get("capabilities")) if isinstance(ds.get("endpoint_config"), dict) else []
-            cap_count = len(caps) if isinstance(caps, list) else 0
-            tpl_rec = next(
-                (t for t in templates if str(t.get("config_id")) == str(ds.get("template_id"))),
-                None,
-            )
-            bound = ds.get("instance_bindings") if isinstance(ds.get("instance_bindings"), dict) else {}
-            missing_row = [
-                f for f in self._ds_required_credential_fields(tpl_rec)
-                if not str(bound.get(f) or "").strip()
-            ] if tpl_rec else []
-            body = pn.Column(
-                pn.pane.HTML(
-                    f"<div style='font-weight:600'>{html.escape(str(ds.get('name') or cid))}</div>"
-                    f"<div class='td-muted'>id={html.escape(cid)} · enabled={bool(ds.get('enabled'))} · v={ds.get('version')} · api={html.escape(str(api_name))} · protocol={html.escape(str(protocol or '(unset)'))} · capabilities={cap_count}</div>"
-                    f"<div class='td-muted'>tags: {html.escape(tag_text)}</div>"
-                    f"<div class='td-muted'>last test: ok={html.escape(str(last_test_ok))} at={html.escape(str(last_test_at or 'never'))} msg={html.escape(str((last_test or {}).get('error') or (last_test or {}).get('summary') or ''))[:180]}</div>"
-                    f"<div class='td-muted'>last run: {html.escape(str((last_run or {}).get('status') or 'never'))} at={html.escape(str((last_run or {}).get('finished_at') or ''))} rows={html.escape(str((last_run or {}).get('rows_fetched') or ''))} records={html.escape(str((last_run or {}).get('records_loaded') or ''))}</div>"
-                    + (
-                        "<div class='td-status td-status-error'>Missing required credential bindings: "
-                        + html.escape(", ".join(missing_row))
-                        + "</div>"
-                        if missing_row else ""
-                    )
-                ),
-                sizing_mode="stretch_width",
-            )
-            btn_row = pn.Row(sizing_mode="stretch_width")
-            for label, action in (
-                ("Edit in form", lambda e, d=ds: self._ds_open_instance_modal(
-                    str(d.get("template_id") or ""), existing=d
-                )),
-                ("Load/Edit", lambda e, c=cid: self._ds_load(c)),
-                ("Validate", lambda e, c=cid: self._ds_validate(c)),
-                ("Test", lambda e, c=cid: self._ds_test(c)),
-                ("Status/Runs", lambda e, c=cid: self._ds_status(c)),
-                ("Enable/Disable", lambda e, c=cid: self._ds_toggle_enabled(c)),
-                ("Delete", lambda e, c=cid: self._ds_delete(c)),
-            ):
-                b = pn.widgets.Button(name=label, width=110)
-                b.on_click(action)
-                btn_row.append(b)
-            rows.append(pn.Column(body, btn_row, pn.layout.Divider(), sizing_mode="stretch_width"))
-
-        # Structured + advanced JSON editor
-        selected = None
-        for it in items:
-            if str(it.get("config_id")) == str(self._ds_selected_id):
-                selected = it
-                break
-        if selected is None and self._ds_loaded_raw is not None:
-            selected = self._ds_loaded_raw
-        form = self._ds_form_from_record(selected or self._ds_default_body())
-
-        # Template picker: starting from a template stores only the reference,
-        # bindings, and scoped overrides -- never a copy of the template JSON.
-        tpl_options: dict[str, str] = {"(none / standalone)": ""}
+    def _render_instance_views(
+        self, items: list[dict[str, Any]], templates: list[dict[str, Any]]
+    ) -> pn.Column:
+        """Minimal Instances view: a template picker, Add, and one row per instance."""
+        tpl_options: dict[str, str] = {}
         for tpl in templates:
             tid = str(tpl.get("config_id") or "")
-            tpl_options[f"{tpl.get('name') or tid} ({tid})"] = tid
-        current_tpl_id = str(
-            (selected or {}).get("template_id") or self._ds_instance_from_template or ""
+            if tid and bool(tpl.get("enabled", True)):
+                tpl_options[f"{tpl.get('name') or tid} ({tid})"] = tid
+        template_select = pn.widgets.AutocompleteInput(
+            name="Template search",
+            options=tpl_options or {"(no templates available)": ""},
+            value=next(iter(tpl_options.values()), ""),
+            placeholder="Search templates...",
+            width=340,
         )
-        tpl_label = next(
-            (label for label, tid in tpl_options.items() if tid == current_tpl_id),
-            "(none / standalone)",
-        )
-        template_picker = pn.widgets.Select(
-            name="Template", options=tpl_options, value=tpl_label, width=260
-        )
-        template_start = pn.widgets.Button(name="Start from template", width=150)
+        add_btn = pn.widgets.Button(name="Add instance", button_type="primary", width=130)
 
-        def _start_from_template(_event):
-            tid = tpl_options.get(template_picker.value, "")
+        def _add_instance(_event: Any) -> None:
+            tid = str(template_select.value or "").strip()
             if not tid:
                 self._ds_notice = "Select a template first."
                 self._render()
                 return
-            tpl = next((t for t in templates if str(t.get("config_id")) == tid), None)
-            if tpl is None:
-                self._ds_notice = f"Template {tid} was not found."
-                self._render()
-                return
-            self._ds_instance_from_template = tid
-            self._ds_loaded_raw = self._ds_instance_starter(tpl)
-            self._ds_selected_id = None
-            self._ds_notice = f"Started instance from template {tid} (definition inherited, not copied)."
-            self._render()
+            self._ds_open_instance_modal(tid)
 
-        template_start.on_click(_start_from_template)
-        template_rec = next(
-            (t for t in templates if str(t.get("config_id")) == current_tpl_id), None
-        )
-        required_fields = self._ds_required_credential_fields(template_rec)
-        base_bindings = (selected or {}).get("instance_bindings") if isinstance(selected, dict) else {}
-        if not isinstance(base_bindings, dict):
-            base_bindings = {}
-        binding_refs: dict[str, Any] = {}
-        binding_rows: list[Any] = []
-        cred_options: dict[str, str] = {"(none)": ""}
-        for c in creds:
-            cid = str(c.get("credential_id") or "")
-            cred_options[f"{c.get('name') or cid} ({cid})"] = cid
-        for field in required_fields:
-            ref = pn.widgets.TextInput(
-                name=f"{field} ref", value=str(base_bindings.get(field) or ""), width=240
+        add_btn.on_click(_add_instance)
+
+        rows: list[Any] = []
+        for ds in items:
+            cid = str(ds.get("config_id") or "")
+            status = ds.get("status") if isinstance(ds.get("status"), dict) else {}
+            last_attempt = str(status.get("last_test_at") or "never")
+            last_ok = status.get("last_test_ok")
+            check = (
+                "healthy" if last_ok is True
+                else "failed" if last_ok is False
+                else "not checked"
             )
-            cred_sel = pn.widgets.Select(name=f"{field} credential", options=cred_options, width=220)
-            use_btn = pn.widgets.Button(name="Use ref", width=90)
-
-            def _use_credential(_event, f=field, selector=cred_sel, target=ref):
-                cid = selector.value
-                if cid:
-                    target.value = f"cred:{cid}:{f}"
-
-            use_btn.on_click(_use_credential)
-            binding_refs[field] = ref
-            binding_rows.append(pn.Row(ref, cred_sel, use_btn, sizing_mode="stretch_width"))
-        missing_bindings = [f for f in required_fields if not str(base_bindings.get(f) or "").strip()]
-        inherited = self._ds_inherited_summary(template_rec) if template_rec else None
-
-        config_id = pn.widgets.TextInput(name="Config ID", value=str(form["config_id"]), width=220)
-        name = pn.widgets.TextInput(name="Name", value=str(form["name"]), width=260)
-        enabled = pn.widgets.Checkbox(name="Enabled", value=bool(form["enabled"]))
-        version = pn.widgets.IntInput(name="Version (for update)", value=int(form["version"]), start=1, width=140)
-        api_name = pn.widgets.TextInput(name="API name", value=str(form["api_name"]), width=220)
-        owner = pn.widgets.TextInput(name="Owner", value=str(form["owner"]), width=180)
-        protocol = pn.widgets.TextInput(name="Protocol (http/soap/etc)", value=str(form["protocol"]), width=160)
-        description = pn.widgets.TextAreaInput(name="Description", value=str(form["description"]), height=60, sizing_mode="stretch_width")
-        tags_text = pn.widgets.TextAreaInput(name="Tags (one per line, key=value)", value=str(form["tags_text"]), height=90, sizing_mode="stretch_width")
-
-        connector_json = pn.widgets.TextAreaInput(name="Connector JSON", value=str(form["connector_json"]), height=140, sizing_mode="stretch_width")
-        auth_json = pn.widgets.TextAreaInput(name="Auth JSON (use secret refs like cred:...; no plaintext secrets)", value=str(form["auth_json"]), height=120, sizing_mode="stretch_width")
-        request_json = pn.widgets.TextAreaInput(name="Request JSON", value=str(form["request_json"]), height=100, sizing_mode="stretch_width")
-        response_json = pn.widgets.TextAreaInput(name="Response JSON", value=str(form["response_json"]), height=90, sizing_mode="stretch_width")
-        provenance_json = pn.widgets.TextAreaInput(name="Provenance JSON", value=str(form["provenance_json"]), height=100, sizing_mode="stretch_width")
-        capabilities_json = pn.widgets.TextAreaInput(name="Capabilities JSON (list; include id/kind/operation/params_schema/cadence/side_effects)", value=str(form["capabilities_json"]), height=170, sizing_mode="stretch_width")
-        credential_schema_json = pn.widgets.TextAreaInput(name="Credential schema JSON (required fields metadata; no secret values)", value=str(form["credential_schema_json"]), height=90, sizing_mode="stretch_width")
-        transform_json = pn.widgets.TextAreaInput(name="Transform JSON (type/mappings/input/identity/target/options)", value=str(form["transform_json"]), height=180, sizing_mode="stretch_width")
-        metadata_json = pn.widgets.TextAreaInput(name="Metadata JSON (advanced; unknown keys preserved)", value=str(form["metadata_json"]), height=120, sizing_mode="stretch_width")
-        overrides_json = pn.widgets.TextAreaInput(
-            name="Instance overrides JSON (endpoint/transform/metadata; template inherits the rest)",
-            value=_json_dumps((selected or {}).get("instance_overrides") or {}),
-            height=100,
-            sizing_mode="stretch_width",
-        )
-
-        def _collect_body():
-            base = self._ds_loaded_raw or self._ds_default_body()
-            body = self._ds_merge_structured(
-                base,
-                config_id=config_id.value, name=name.value, enabled=enabled.value, api_name=api_name.value,
-                owner=owner.value, description=description.value, tags_text=tags_text.value, protocol=protocol.value,
-                connector_json=connector_json.value, auth_json=auth_json.value, request_json=request_json.value,
-                response_json=response_json.value, provenance_json=provenance_json.value,
-                capabilities_json=capabilities_json.value, credential_schema_json=credential_schema_json.value,
-                transform_json=transform_json.value, metadata_json=metadata_json.value, version=version.value,
+            btn_type = (
+                "success" if last_ok is True
+                else "danger" if last_ok is False
+                else "default"
             )
-            overrides = self._ds_parse_json("Instance overrides JSON", overrides_json.value, {})
-            if not isinstance(overrides, dict):
-                raise ValueError("Instance overrides JSON must be an object")
-            body["kind"] = "instance"
-            body["template_id"] = current_tpl_id or None
-            body["instance_overrides"] = overrides
-            body["instance_bindings"] = {
-                field: str(target.value).strip()
-                for field, target in binding_refs.items()
-                if str(target.value or "").strip()
-            }
-            body.pop("runnable", None)
-            body.pop("status", None)
-            return body
-
-        def _load_existing(_e):
-            cid = config_id.value.strip()
-            if cid:
-                self._ds_load(cid)
-        def _create(_e):
-            self._ds_save(False, _collect_body)
-        def _update(_e):
-            self._ds_save(True, _collect_body)
-        def _validate_unsaved(_e):
-            self._ds_validate_unsaved(_collect_body)
-        def _test_unsaved(_e):
-            self._ds_test_unsaved_body(_collect_body, test_secrets.value)
-
-        save_new = pn.widgets.Button(name="Create", button_type="primary", width=110)
-        save_upd = pn.widgets.Button(name="Update", button_type="default", width=110)
-        load_btn = pn.widgets.Button(name="Load by ID", width=110)
-        validate_btn = pn.widgets.Button(name="Validate unsaved", width=130)
-        load_btn.on_click(_load_existing); save_new.on_click(_create); save_upd.on_click(_update); validate_btn.on_click(_validate_unsaved)
-
-        # Credential write-only form
-        cred_id = pn.widgets.TextInput(name="Credential ID", width=220)
-        cred_name = pn.widgets.TextInput(name="Credential name", width=220)
-        cred_kind = pn.widgets.Select(name="Kind", options=["generic","basic","bearer","soap","header_api_key","query_api_key"], value="generic", width=160)
-        cred_payload = pn.widgets.TextAreaInput(name="Payload JSON (write-only; never shown after save)", placeholder='{"username":"...","password":"..."} or {"token":"..."}', height=120, sizing_mode="stretch_width")
-        cred_create = pn.widgets.Button(name="Create/Rotate credential", button_type="primary", width=180)
-        def _save_cred(_e):
-            self._ds_save_credential(cred_id.value, cred_name.value, cred_kind.value, cred_payload.value)
-            cred_payload.value = ""
-        cred_create.on_click(_save_cred)
-        cred_rows = [pn.pane.HTML("<p class='td-muted'>Stored secrets are never displayed. Endpoint auth should reference <code>cred:&lt;id&gt;:&lt;field&gt;</code> (or supported secret refs). One-time test secrets are not persisted.</p>")]
-        for c in creds:
-            cred_rows.append(pn.pane.HTML(
-                f"<div><strong>{html.escape(str(c.get('name') or c.get('credential_id')))}</strong> "
-                f"<span class='td-muted'>id={html.escape(str(c.get('credential_id')))} kind={html.escape(str(c.get('kind')))} provider={html.escape(str(c.get('provider') or ''))} status={html.escape(str(c.get('status', c.get('is_active', ''))))} updated={html.escape(str(c.get('updated_at') or ''))} rotated={html.escape(str(c.get('last_rotated_at') or c.get('rotated_at') or ''))}</span></div>"
-            ))
-
-        test_secrets = pn.widgets.TextAreaInput(name="One-time test secrets JSON (optional; not saved)", value="{}", height=90, sizing_mode="stretch_width")
-        test_unsaved = pn.widgets.Button(name="Test unsaved config", width=170)
-        test_unsaved.on_click(_test_unsaved)
-
-        missing_html = ""
-        if missing_bindings:
-            missing_html = (
-                "<p class='td-status td-status-error'>Missing required credential bindings: "
-                + html.escape(", ".join(missing_bindings))
-                + "</p>"
+            tpl_rec = next(
+                (t for t in templates if str(t.get("config_id")) == str(ds.get("template_id"))),
+                None,
             )
-
-        # Available templates are anchored here (the Instances section) so the
-        # primary workflow is "pick a template -> fill its required fields ->
-        # get a runnable instance". Definitions stay editable in Templates.
-        tpl_rows = []
-        for tpl in templates:
-            tid = str(tpl.get("config_id") or "")
-            endpoint = tpl.get("endpoint_config") if isinstance(tpl.get("endpoint_config"), dict) else {}
-            meta = tpl.get("metadata") if isinstance(tpl.get("metadata"), dict) else {}
-            source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
-            caps = endpoint.get("capabilities") if isinstance(endpoint.get("capabilities"), list) else []
-            required = self._ds_instance_form_fields(tpl)
-            required_labels = ", ".join(
-                str(f.get("label") or f.get("key") or "")
-                for f in required
-                if f.get("required", True)
-            ) or "(none)"
-            info = pn.pane.HTML(
-                f"<div style='font-weight:600'>{html.escape(str(tpl.get('name') or tid))}</div>"
-                f"<div class='td-muted'>id={html.escape(tid)} · enabled={bool(tpl.get('enabled'))} · "
-                f"api={html.escape(str(source.get('api_name') or endpoint.get('api_name') or '(unset)'))} · "
-                f"protocol={html.escape(str(endpoint.get('protocol') or '(unset)'))} · capabilities={len(caps)}</div>"
-                f"<div class='td-muted'>required fields: {html.escape(required_labels)}</div>"
+            tpl_label = str((tpl_rec or {}).get("name") or ds.get("template_id") or "standalone")
+            bound = ds.get("instance_bindings") if isinstance(ds.get("instance_bindings"), dict) else {}
+            missing = [
+                f for f in self._ds_required_credential_fields(tpl_rec)
+                if not str(bound.get(f) or "").strip()
+            ]
+            label = (
+                f"{ds.get('name') or cid}  |  template: {tpl_label}  |  "
+                f"last attempted: {last_attempt}  |  connection: {check}"
+                + (
+                    f"  |  Missing required credential bindings: {', '.join(missing)}"
+                    if missing else ""
+                )
             )
-            add_btn = pn.widgets.Button(name="Add instance", button_type="primary", width=120)
-            add_btn.on_click(lambda e, t=tid: self._ds_open_instance_modal(t))
-            tpl_rows.append(pn.Row(info, add_btn, sizing_mode="stretch_width"))
+            row = pn.widgets.Button(name=label, button_type=btn_type, sizing_mode="stretch_width")
+            row.on_click(lambda _event, record=ds: self._ds_open_instance_row(record))
+            rows.append(row)
 
-        return pn.Column(
-            pn.Card(
-                pn.Row(search, tag_filter, sizing_mode="stretch_width"),
-                *(rows or [pn.pane.HTML("<p class='td-muted'>No instance configs.</p>")]),
-                title="Instances (runnable, safe status)",
-                sizing_mode="stretch_width",
+        return pn.Card(
+            pn.pane.HTML(
+                "<p class='td-muted' style='margin:0.25rem 0;'>Templates define reusable "
+                "endpoint contracts; instances supply credential/site bindings and are the "
+                "runnable units. Update frequency is controlled by Dataset Demand (Datasets), "
+                "not here.</p>"
             ),
-            pn.Card(
-                pn.pane.HTML(
-                    "<p class='td-muted' style='margin:0.25rem 0;'>Templates define reusable endpoint contracts; "
-                    "instances supply credential refs and site bindings and are the runnable, status-tracked units. "
-                    "Update frequency is controlled by Dataset Demand (Datasets), not here.</p>"
-                ),
-                *(tpl_rows or [pn.pane.HTML("<p class='td-muted'>No templates available.</p>")]),
-                title="Available templates (add instance)",
-                sizing_mode="stretch_width",
-            ),
-            pn.Card(
-                pn.Row(template_picker, template_start, sizing_mode="stretch_width"),
-                *( [inherited] if inherited is not None else [] ),
-                *( [pn.pane.HTML(missing_html)] if missing_html else [] ),
-                pn.Row(config_id, name, enabled, version, sizing_mode="stretch_width"),
-                pn.Row(api_name, owner, protocol, sizing_mode="stretch_width"),
-                description,
-                tags_text,
-                *( [pn.pane.HTML("<p class='td-muted' style='margin:0.25rem 0;'>Required credential bindings (refs only, never secret values):</p>"), *binding_rows] if binding_rows else [] ),
-                overrides_json,
-                pn.pane.HTML("<p class='td-muted' style='margin:0.25rem 0;'>Inherited definition fields are read-only below; scoped overrides and unknown keys are preserved when editing an existing instance.</p>"),
-                connector_json,
-                auth_json,
-                pn.Row(request_json, response_json, sizing_mode="stretch_width"),
-                provenance_json,
-                capabilities_json,
-                credential_schema_json,
-                transform_json,
-                metadata_json,
-                test_secrets,
-                pn.Row(load_btn, save_new, save_upd, validate_btn, test_unsaved, sizing_mode="stretch_width"),
-                title="Create / edit instance (template + bindings + advanced JSON)",
-                sizing_mode="stretch_width",
-            ),
-            pn.Card(
-                pn.Row(cred_id, cred_name, cred_kind, sizing_mode="stretch_width"),
-                cred_payload,
-                pn.Row(cred_create),
-                *cred_rows,
-                title="Credentials (write-only metadata/listing)",
-                sizing_mode="stretch_width",
-            ),
+            pn.Row(template_select, add_btn, sizing_mode="stretch_width"),
+            *(rows or [pn.pane.HTML("<p class='td-muted'>No configured instances.</p>")]),
+            title="Configured instances",
             sizing_mode="stretch_width",
         )
 
@@ -2564,6 +2304,10 @@ class DashboardShell:
         self._ds_add_template_id = None
         self._ds_add_instance_id = None
 
+    def _ds_open_instance_row(self, record: dict[str, Any]) -> None:
+        """Open the modal for a configured instance, standalone rows included."""
+        self._ds_open_instance_modal(str(record.get("template_id") or ""), existing=record)
+
     def _ds_open_instance_modal(
         self, template_id: str, existing: dict[str, Any] | None = None
     ) -> None:
@@ -2571,24 +2315,46 @@ class DashboardShell:
             self._ds_notice = "Not authorized."
             self._render()
             return
-        if not template_id:
-            self._ds_notice = (
-                "This instance does not reference a template; use the advanced editor to edit it."
-            )
+        if not template_id and not existing:
+            self._ds_notice = "Select a template first."
             self._render()
             return
+
+        tpl: dict[str, Any] | None = None
+        if template_id:
+            try:
+                candidate = self.admin_client.get_datasource(template_id)
+            except Exception:
+                candidate = None
+            if isinstance(candidate, dict) and str(candidate.get("kind") or "instance") == "template":
+                tpl = candidate
+            elif existing is None:
+                self._ds_notice = f"{template_id} is not a template."
+                self._render()
+                return
+
+        if tpl is None:
+            # Legacy/standalone instances stay editable now that the advanced
+            # editor is gone: derive a form from the instance's own config.
+            record = existing or {}
+            endpoint = (
+                record.get("endpoint_config")
+                if isinstance(record.get("endpoint_config"), dict) else {}
+            )
+            tpl = {
+                "config_id": "",
+                "name": str(record.get("name") or "standalone"),
+                "endpoint_config": endpoint,
+                "metadata": {},
+            }
+
         try:
-            tpl = self.admin_client.get_datasource(template_id)
             creds = self.admin_client.list_credentials()
         except Exception as exc:
             self._ds_notice = f"Could not open instance form: {exc}"
             self._render()
             return
-        if str(tpl.get("kind") or "instance") != "template":
-            self._ds_notice = f"{template_id} is not a template."
-            self._render()
-            return
-        self._ds_add_template_id = template_id
+        self._ds_add_template_id = template_id or None
         self._ds_add_instance_id = str((existing or {}).get("config_id") or "") or None
         self._ds_add_modal = self._ds_build_instance_modal(tpl, existing or {}, creds)
         self._ds_add_modal.open = True
@@ -2645,7 +2411,9 @@ class DashboardShell:
         body["instance_bindings"] = bindings
         body["instance_overrides"] = overrides
         body["kind"] = "instance"
-        body["template_id"] = str(tpl.get("config_id") or "")
+        # A standalone/migrated instance has no template; keep its null ref
+        # rather than writing an empty string into the saved config.
+        body["template_id"] = str(tpl["config_id"]) if tpl.get("config_id") else None
         body.pop("runnable", None)
         body.pop("status", None)
         return body
