@@ -155,6 +155,34 @@ values.
 - Dataset-demand pull scheduling controls remain on the Datasets page (ticket 019);
   this page manages endpoint templates, instances, credentials, and status.
 
+#### Adding an instance from a template (Instances section)
+
+The **Instances** view lists available datasource templates (including the seeded
+`MACE WebComm` / `tpl-mace-webcomm` and `SolSat 5 / ROM RDIws` /
+`tpl-solsat-rdiws` rows) with an **Add instance** action. Templates are reusable
+endpoint contracts; instances supply credential refs and site bindings and are
+the runnable, status-tracked units.
+
+Clicking **Add instance** opens a `pn.Modal` form rendered from the template's
+`metadata.instance_form` (ticket 025). Every declared required field is a normal
+form control:
+
+- identity/settings: instance ID, name, enabled, tags;
+- credential fields: write-only ref inputs (`cred:<id>:<field>`) plus an existing
+  credential picker, and an optional create/rotate credential sub-form whose
+  payload is never displayed or stored in the instance;
+- connection/site fields: scoped `instance_overrides` targets such as MACE
+  `endpoint.provenance.location_code` and SolSat
+  `endpoint.request.args.UnitIdent`.
+
+Required fields are checked in the browser before save and again by the admin
+API on save/test; errors list field labels only and are redacted. Saving creates
+an instance that references `template_id` and stores only bindings/overrides/
+name/tags/enabled — no template JSON is copied. **Edit in form** reopens the same
+modal prefilled from an instance and preserves unknown keys and advanced
+overrides. The modal has no frequency/cadence control: update frequency is
+Dataset Demand policy on the Datasets page.
+
 ```json
 {
   "version": 5,

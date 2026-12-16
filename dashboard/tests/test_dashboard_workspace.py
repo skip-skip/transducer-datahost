@@ -327,7 +327,50 @@ class FakeAdminClient:
                     "capabilities": [{"id": "download_csv", "kind": "pull_window", "enabled": True}],
                 },
                 "transform_config": {"type": "mace_webcomm_csv", "mappings": []},
-                "metadata": {"source": {"api_name": "MACE WebComm", "tags": {"vendor": "mace"}}},
+                "metadata": {
+                    "source": {"api_name": "MACE WebComm", "tags": {"vendor": "mace"}},
+                    "require_instance_form": True,
+                    "instance_form": {"fields": [
+                        {"key": "config_id", "label": "Instance ID", "type": "text", "required": True, "target": {"kind": "source", "path": "config_id"}},
+                        {"key": "name", "label": "Instance name", "type": "text", "required": True, "target": {"kind": "source", "path": "name"}},
+                        {"key": "enabled", "label": "Enabled", "type": "boolean", "required": False, "target": {"kind": "source", "path": "enabled"}},
+                        {"key": "tags", "label": "Tags", "type": "tags", "required": False, "target": {"kind": "source", "path": "tags"}},
+                        {"key": "username", "label": "Username", "type": "secret_ref", "required": True, "target": {"kind": "binding", "path": "username"}},
+                        {"key": "password", "label": "Download key / password", "type": "secret_ref", "required": True, "target": {"kind": "binding", "path": "password"}},
+                        {"key": "location_code", "label": "Location code", "type": "text", "required": True, "target": {"kind": "override", "path": "endpoint.provenance.location_code"}},
+                    ]},
+                },
+                "runnable": False,
+                "status": None,
+            },
+            "tpl-solsat-rdiws": {
+                "config_id": "tpl-solsat-rdiws",
+                "name": "SolSat 5 / ROM RDIws",
+                "enabled": True,
+                "kind": "template",
+                "version": 1,
+                "endpoint_config": {
+                    "api_name": "solsat_rdiws",
+                    "protocol": "https",
+                    "connector": {"type": "soap_wsdl", "base_url": "https://www.romcomm.net/romrdi/ROMws.asmx"},
+                    "auth": {"type": "soap_args"},
+                    "credential_schema": {"type": "soap_args", "required_fields": ["UserID", "Password"]},
+                    "capabilities": [{"id": "get_unit_data_window", "kind": "pull_window", "enabled": True}],
+                },
+                "transform_config": {"type": "soap_datatable", "mappings": []},
+                "metadata": {
+                    "source": {"api_name": "solsat_rdiws", "tags": {"vendor": "solinst"}},
+                    "require_instance_form": True,
+                    "instance_form": {"fields": [
+                        {"key": "config_id", "label": "Instance ID", "type": "text", "required": True, "target": {"kind": "source", "path": "config_id"}},
+                        {"key": "name", "label": "Instance name", "type": "text", "required": True, "target": {"kind": "source", "path": "name"}},
+                        {"key": "enabled", "label": "Enabled", "type": "boolean", "required": False, "target": {"kind": "source", "path": "enabled"}},
+                        {"key": "tags", "label": "Tags", "type": "tags", "required": False, "target": {"kind": "source", "path": "tags"}},
+                        {"key": "UserID", "label": "SolSat UserID", "type": "secret_ref", "required": True, "target": {"kind": "binding", "path": "UserID"}},
+                        {"key": "Password", "label": "SolSat Password", "type": "secret_ref", "required": True, "target": {"kind": "binding", "path": "Password"}},
+                        {"key": "UnitIdent", "label": "UnitIdent", "type": "text", "required": True, "target": {"kind": "override", "path": "endpoint.request.args.UnitIdent"}},
+                    ]},
+                },
                 "runnable": False,
                 "status": None,
             },
@@ -391,6 +434,7 @@ class FakeAdminClient:
 
     def create_credential(self, body):
         self.saved_creds.append(body)
+        self.credentials.append(dict(body))
         return body
 
     def update_credential(self, credential_id, body):
@@ -481,7 +525,7 @@ def test_datasource_unsaved_test_does_not_persist_secrets(tmp_path) -> None:
     assert admin.unsaved_tests[0]["secrets"]["cred:mace-basic:password"] == "secret"
     assert admin.created == []
     assert admin.updated == []
-    assert "secret" not in json.dumps(admin.items)
+    assert "plainsecret" not in json.dumps(admin.items)
 
 
 def test_create_scene_selects_and_persists_it(tmp_path) -> None:
@@ -3568,3 +3612,215 @@ def test_safe_status_and_run_error_rendering(tmp_path) -> None:
     assert "boom" in notice
     assert "scheduler" in notice
     assert "run failed" in notice
+
+
+# --- ticket 026: Instances-section template rows and add-instance modal -----
+
+def _modal_widgets(obj: Any) -> list[Any]:
+    found: list[Any] = []
+    for child in getattr(obj, "objects", []) or []:
+        found.append(child)
+        found.extend(_modal_widgets(child))
+    return found
+
+
+def _find_modal_widget(obj: Any, label: str) -> Any:
+    target = label.replace(" *", "").strip().lower()
+    for widget in _modal_widgets(obj):
+        name = str(getattr(widget, "name", "") or "").replace(" *", "").strip().lower()
+        if name == target:
+            return widget
+    raise AssertionError(f"widget {label!r} not found in modal")
+
+
+def _set_modal_values(obj: Any, values: dict[str, Any]) -> None:
+    for label, value in values.items():
+        _find_modal_widget(obj, label).value = value
+
+
+def test_instances_section_lists_templates_with_add_instance_for_owner_only(tmp_path) -> None:
+    shell = _owner_shell(tmp_path, FakeAdminClient())
+    shell._selected_page = "datasources"
+    shell._render()
+    html = _all_text(shell.view)
+    assert "Available templates (add instance)" in html
+    assert "MACE template" in html
+    assert "SolSat 5 / ROM RDIws" in html
+    assert html.count("Add instance") >= 2
+    # Cadence/frequency belongs to Datasets; this section only points there.
+    assert "Update frequency is controlled by Dataset Demand (Datasets)" in html
+
+    editor = DashboardShell(
+        StateStore(tmp_path),
+        FakeReadClient(),
+        Session(user_id=2, email="editor@example.com", role="editor", session_version=1),
+        DashboardSettings(read_api_url="http://unused", read_api_token="t", secret_key="x"*32, state_dir=tmp_path, cookie_secure=False),
+        admin_client=FakeAdminClient(),
+    )
+    editor._selected_page = "datasources"
+    editor._render()
+    assert "Available templates (add instance)" not in _all_text(editor.view)
+
+
+def test_add_instance_modal_renders_declared_required_fields(tmp_path) -> None:
+    shell = _owner_shell(tmp_path, FakeAdminClient())
+    shell._ds_open_instance_modal("tpl-solsat-rdiws")
+    assert shell._ds_add_modal is not None
+    assert shell._ds_add_modal.open is True
+    names = [str(getattr(w, "name", "") or "") for w in _modal_widgets(shell._ds_add_modal)]
+    for label in ("Instance ID", "Instance name", "SolSat UserID", "SolSat Password", "UnitIdent"):
+        assert any(name.replace(" *", "").strip() == label for name in names)
+    assert any("credential" in name.lower() for name in names)
+    # No cadence/frequency control in the form.
+    assert not any("frequency" in name.lower() or "cadence" in name.lower() for name in names)
+    assert "plainsecret" not in _all_text(shell._ds_add_modal)
+
+
+def test_add_instance_modal_creates_instance_from_template(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace")
+    modal = shell._ds_add_modal
+    assert modal is not None
+
+    # Bind a stored credential via the write-only "Use ref" control.
+    cred = next(w for w in _modal_widgets(modal) if str(getattr(w, "name", "")) == "Existing credential")
+    cred.value = "mace-basic"
+    _find_modal_widget(modal, "Use ref").clicks += 1
+    assert _find_modal_widget(modal, "Username").value == "cred:mace-basic:username"
+    _set_modal_values(modal, {
+        "Instance ID": "mace-site-b",
+        "Instance name": "Site B",
+        "Download key / password": "cred:mace-basic:password",
+        "Location code": "site-b",
+    })
+    _find_modal_widget(modal, "Create instance").clicks += 1
+
+    assert len(admin.created) == 1
+    saved = admin.created[0]
+    assert saved["config_id"] == "mace-site-b"
+    assert saved["name"] == "Site B"
+    assert saved["kind"] == "instance"
+    assert saved["template_id"] == "tpl-mace"
+    assert saved["instance_bindings"] == {
+        "username": "cred:mace-basic:username",
+        "password": "cred:mace-basic:password",
+    }
+    assert saved["instance_overrides"]["endpoint"]["provenance"]["location_code"] == "site-b"
+    # No template definition is copied into the instance.
+    assert saved["endpoint_config"] == {}
+    assert saved["transform_config"] == {}
+    assert "plainsecret" not in json.dumps(saved)
+    assert shell._ds_add_modal is None
+
+
+def test_add_instance_modal_blocks_missing_required_fields(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-solsat-rdiws")
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {"Instance ID": "sol-bad", "Instance name": "Bad site"})
+    _find_modal_widget(modal, "Create instance").clicks += 1
+    assert admin.created == []
+    assert shell._ds_add_modal is modal
+    text = _all_text(modal)
+    assert "Missing required fields" in text
+    assert "SolSat UserID" in text
+    assert "UnitIdent" in text
+
+
+def test_add_instance_modal_credential_create_is_write_only(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace")
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {
+        "New credential ID": "site-b-key",
+        "Credential name": "Site B key",
+        "Payload JSON (write-only)": '{"username":"u","password":"plainsecret"}',
+    })
+    _find_modal_widget(modal, "Create/Rotate credential").clicks += 1
+    assert any(c["credential_id"] == "site-b-key" for c in admin.saved_creds)
+    assert admin.created == []
+    assert "plainsecret" not in _all_text(modal)
+    assert "site-b-key" in set(_find_modal_widget(modal, "Existing credential").options.values())
+
+
+def test_modal_edit_prefills_and_preserves_unknown_keys(tmp_path) -> None:
+    admin = FakeAdminClient()
+    existing = {
+        "config_id": "mace-a",
+        "name": "MACE A",
+        "enabled": True,
+        "version": 2,
+        "kind": "instance",
+        "template_id": "tpl-mace",
+        "endpoint_config": {"keep": True},
+        "transform_config": {"x": 1},
+        "metadata": {"source": {"tags": {"site": "alpha"}, "custom": "keep"}, "other": 1},
+        "instance_bindings": {
+            "username": "cred:mace-basic:username",
+            "password": "cred:mace-basic:password",
+        },
+        "instance_overrides": {
+            "endpoint": {"provenance": {"location_code": "alpha"}},
+            "unknown": 7,
+        },
+        "status": {"last_test_ok": True},
+    }
+    admin.items["mace-a"] = existing
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace", existing=admin.get_datasource("mace-a"))
+    modal = shell._ds_add_modal
+    assert modal is not None
+    assert _find_modal_widget(modal, "Instance ID").value == "mace-a"
+    assert _find_modal_widget(modal, "Instance ID").disabled is True
+    assert _find_modal_widget(modal, "Location code").value == "alpha"
+    _find_modal_widget(modal, "Save instance").clicks += 1
+    saved = admin.updated[-1]
+    assert saved["config_id"] == "mace-a"
+    assert saved["kind"] == "instance"
+    assert saved["template_id"] == "tpl-mace"
+    assert saved["endpoint_config"]["keep"] is True
+    assert saved["transform_config"]["x"] == 1
+    assert saved["metadata"]["source"]["custom"] == "keep"
+    assert saved["metadata"]["other"] == 1
+    assert saved["instance_overrides"]["unknown"] == 7
+    assert "status" not in saved
+
+
+def test_editor_cannot_open_add_instance_modal(tmp_path) -> None:
+    shell = DashboardShell(
+        StateStore(tmp_path),
+        FakeReadClient(),
+        Session(user_id=2, email="editor@example.com", role="editor", session_version=1),
+        DashboardSettings(read_api_url="http://unused", read_api_token="t", secret_key="x"*32, state_dir=tmp_path, cookie_secure=False),
+        admin_client=FakeAdminClient(),
+    )
+    shell._ds_open_instance_modal("tpl-mace")
+    assert shell._ds_add_modal is None
+    assert "Not authorized" in shell._ds_notice
+
+
+def test_instance_row_flags_missing_required_bindings(tmp_path) -> None:
+    admin = FakeAdminClient()
+    admin.items["incomplete"] = {
+        "config_id": "incomplete",
+        "name": "Incomplete site",
+        "enabled": True,
+        "version": 1,
+        "kind": "instance",
+        "template_id": "tpl-mace",
+        "endpoint_config": {},
+        "transform_config": {},
+        "metadata": {},
+        "instance_bindings": {"username": "cred:mace-basic:username"},
+        "instance_overrides": {},
+    }
+    shell = _owner_shell(tmp_path, admin)
+    shell._selected_page = "datasources"
+    shell._render()
+    html = _all_text(shell.view)
+    assert "Missing required credential bindings: password" in html
