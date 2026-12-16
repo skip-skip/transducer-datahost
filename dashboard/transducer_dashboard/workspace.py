@@ -24,6 +24,8 @@ import html
 import logging
 import io
 import json
+import re
+import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -2284,15 +2286,6 @@ class DashboardShell:
             cur = nxt
         cur[parts[-1]] = value
 
-    @staticmethod
-    def _ds_credential_options(creds: list[dict[str, Any]] | None) -> dict[str, str]:
-        options: dict[str, str] = {"(none)": ""}
-        for c in creds or []:
-            cid = str(c.get("credential_id") or "")
-            if cid:
-                options[f"{c.get('name') or cid} ({cid})"] = cid
-        return options
-
     def _ds_close_instance_modal(self) -> None:
         if self._ds_add_modal is not None:
             try:
@@ -2348,22 +2341,20 @@ class DashboardShell:
                 "metadata": {},
             }
 
-        try:
-            creds = self.admin_client.list_credentials()
-        except Exception as exc:
-            self._ds_notice = f"Could not open instance form: {exc}"
-            self._render()
-            return
         self._ds_add_template_id = template_id or None
         self._ds_add_instance_id = str((existing or {}).get("config_id") or "") or None
-        self._ds_add_modal = self._ds_build_instance_modal(tpl, existing or {}, creds)
+        self._ds_add_modal = self._ds_build_instance_modal(tpl, existing or {})
         self._ds_add_modal.open = True
         self._render()
 
     def _ds_collect_instance_modal_body(
         self, tpl: dict[str, Any], existing: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Build an instance body from modal widgets without copying template JSON."""
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Build an instance body plus pending secret values from modal widgets.
+
+        Secret values are returned separately so they are only ever sent as
+        write-only credential payloads; they never enter the stored config.
+        """
         if isinstance(existing, dict) and existing.get("config_id"):
             body = deepcopy(existing)
         else:
@@ -2372,6 +2363,7 @@ class DashboardShell:
         overrides = deepcopy(body.get("instance_overrides")) if isinstance(body.get("instance_overrides"), dict) else {}
         meta = deepcopy(body.get("metadata")) if isinstance(body.get("metadata"), dict) else {}
         source = deepcopy(meta.get("source")) if isinstance(meta.get("source"), dict) else {}
+        pending: dict[str, str] = {}
 
         for key, info in self._ds_add_widgets.items():
             widget = info["widget"]
@@ -2382,19 +2374,19 @@ class DashboardShell:
             value = widget.value
 
             if tkind == "binding":
-                ref = str(value or "").strip()
-                if ref:
-                    bindings[tpath] = ref
-                else:
-                    bindings.pop(tpath, None)
+                secret = str(value or "").strip()
+                if secret:
+                    pending[tpath] = secret
+                # Blank means keep the existing binding ref; never store values.
+                continue
+            if tpath in ("config_id", "enabled") and tkind == "source":
+                # Generated on save / always enabled; not user-controlled.
                 continue
             if tkind == "override":
                 self._ds_set_path(overrides, tpath, value)
                 continue
-            if tpath in ("config_id", "name"):
+            if tpath == "name":
                 body[tpath] = str(value or "").strip()
-            elif tpath == "enabled":
-                body["enabled"] = bool(value)
             elif tpath == "tags":
                 source["tags"] = _tags_from_text(str(value or ""))
             elif tpath in ("api_name", "owner", "description"):
@@ -2411,16 +2403,20 @@ class DashboardShell:
         body["instance_bindings"] = bindings
         body["instance_overrides"] = overrides
         body["kind"] = "instance"
-        # A standalone/migrated instance has no template; keep its null ref
-        # rather than writing an empty string into the saved config.
+        body["enabled"] = True
+        # A standalone/migrated instance has no template; keep a null ref rather
+        # than writing an empty string into the saved config.
         body["template_id"] = str(tpl["config_id"]) if tpl.get("config_id") else None
         body.pop("runnable", None)
         body.pop("status", None)
-        return body
+        return body, pending
 
-    def _ds_instance_modal_missing(self, body: dict[str, Any]) -> list[str]:
+    def _ds_instance_modal_missing(
+        self, body: dict[str, Any], pending: dict[str, str], is_edit: bool
+    ) -> list[str]:
         """Client-side required check. Returns redacted labels only (no values)."""
         missing: list[str] = []
+        bindings = body.get("instance_bindings") if isinstance(body.get("instance_bindings"), dict) else {}
         for key, info in self._ds_add_widgets.items():
             field = info["field"]
             if not field.get("required", True):
@@ -2429,18 +2425,23 @@ class DashboardShell:
             tkind = str(target.get("kind") or "source")
             tpath = str(target.get("path") or key)
             label = str(field.get("label") or key)
+            if tpath in ("config_id", "enabled") and tkind == "source":
+                continue
             if tkind == "binding":
-                value = self._ds_get_path(body.get("instance_bindings") or {}, tpath, "")
-            elif tkind == "override":
+                value = pending.get(tpath, "")
+                if not value and is_edit:
+                    value = bindings.get(tpath, "")
+                if not str(value or "").strip():
+                    missing.append(label)
+                continue
+            if tkind == "override":
                 value = self._ds_get_path(body.get("instance_overrides") or {}, tpath, "")
-            elif tpath in ("config_id", "name"):
-                value = body.get(tpath, "")
-            elif tpath == "enabled":
-                value = body.get("enabled", True)
+            elif tpath == "name":
+                value = body.get("name", "")
             elif tpath == "tags":
                 value = self._ds_get_path(body.get("metadata") or {}, "source.tags", {})
             else:
-                value = body.get(tpath, "")
+                value = self._ds_get_path(body, tpath, "")
             if isinstance(value, bool):
                 continue
             if isinstance(value, dict):
@@ -2450,19 +2451,95 @@ class DashboardShell:
                 missing.append(label)
         return missing
 
-    def _ds_build_instance_modal(
+    @staticmethod
+    def _ds_is_secret_field(label: str, key: str) -> bool:
+        text = f"{label} {key}".lower()
+        markers = ("password", "passwd", "token", "secret", "key", "credential", "authorization")
+        return any(marker in text for marker in markers)
+
+    @staticmethod
+    def _ds_generated_instance_id(name: str) -> str:
+        slug = re.sub(r"[^a-z0-9]+", "-", str(name or "").strip().lower()).strip("-")
+        return f"{slug or 'instance'}-{secrets.token_hex(3)}"
+
+    @staticmethod
+    def _ds_credential_id_for_field(config_id: str, field: str) -> str:
+        clean = re.sub(r"[^a-z0-9]+", "-", str(field or "").strip().lower()).strip("-")
+        return f"cred-{config_id}-{clean or 'credential'}"
+
+    @staticmethod
+    def _ds_existing_credential_id(ref: str) -> str:
+        parts = str(ref or "").split(":", 2)
+        if len(parts) == 3 and parts[0] == "cred" and parts[1]:
+            return parts[1]
+        return ""
+
+    def _ds_instance_records(self) -> list[dict[str, Any]]:
+        if self.admin_client is None:
+            return []
+        rows = self.admin_client.list_datasources(kind="instance")
+        return [r for r in rows if isinstance(r, dict)]
+
+    def _ds_apply_instance_credentials(
         self,
         tpl: dict[str, Any],
-        existing: dict[str, Any],
-        creds: list[dict[str, Any]],
+        body: dict[str, Any],
+        pending: dict[str, str],
+        existing_bindings: dict[str, Any],
+    ) -> list[str]:
+        """Create/rotate write-only credentials; return created ids for cleanup."""
+        created: list[str] = []
+        if not pending:
+            return created
+        endpoint = tpl.get("endpoint_config") if isinstance(tpl.get("endpoint_config"), dict) else {}
+        schema = endpoint.get("credential_schema") if isinstance(endpoint.get("credential_schema"), dict) else {}
+        kind = str(schema.get("type") or "generic") or "generic"
+        config_id = str(body.get("config_id") or "")
+        name = str(body.get("name") or config_id)
+        bindings = body.get("instance_bindings") if isinstance(body.get("instance_bindings"), dict) else {}
+        body["instance_bindings"] = bindings
+
+        for field, value in pending.items():
+            old_ref = str(existing_bindings.get(field) or "")
+            legacy_id = self._ds_existing_credential_id(old_ref)
+            cred_id = legacy_id or self._ds_credential_id_for_field(config_id, field)
+            cred_body = {
+                "credential_id": cred_id,
+                "name": f"{name} ({field})",
+                "kind": kind,
+                "provider": "manual",
+                "scope": None,
+                "payload": {field: value},
+            }
+            try:
+                if legacy_id:
+                    self.admin_client.rotate_credential(cred_id, cred_body)
+                else:
+                    self.admin_client.create_credential(cred_body)
+                    created.append(cred_id)
+            except Exception:
+                # Admin errors may mention payloads; surface a redacted message.
+                raise ValueError(f"Could not save credential field {field}; value not shown.") from None
+            bindings[field] = f"cred:{cred_id}:{field}"
+        return created
+
+    def _ds_cleanup_created_credentials(self, credential_ids: list[str]) -> None:
+        if self.admin_client is None:
+            return
+        for cred_id in credential_ids:
+            try:
+                self.admin_client.delete_credential(cred_id)
+            except Exception:
+                pass
+
+    def _ds_build_instance_modal(
+        self, tpl: dict[str, Any], existing: dict[str, Any]
     ) -> pn.Modal:
-        """Build the Instances-section form from template-declared required fields."""
+        """Build the Instances-section form from template-declared fields."""
         tid = str(tpl.get("config_id") or "")
         is_edit = bool(self._ds_add_instance_id)
         widgets: dict[str, Any] = {}
         rows: list[Any] = []
-        cred_selectors: list[Any] = []
-        cred_options = self._ds_credential_options(creds)
         status = pn.pane.HTML("", sizing_mode="stretch_width")
 
         for field in self._ds_instance_form_fields(tpl):
@@ -2475,25 +2552,17 @@ class DashboardShell:
             tpath = str(target.get("path") or key)
             shown = f"{label}{' *' if required else ''}"
 
+            if tkind == "source" and tpath in ("config_id", "enabled"):
+                continue
+
             if tkind == "binding":
-                value = self._ds_get_path(existing.get("instance_bindings") or {}, tpath, "")
-                ref = pn.widgets.TextInput(name=shown, value=str(value or ""), width=300)
-                selector = pn.widgets.Select(name="Existing credential", options=cred_options, width=220)
-                use_btn = pn.widgets.Button(name="Use ref", width=85)
-
-                def _use(_event, f=key, sel=selector, dst=ref):
-                    cid = sel.value
-                    if cid:
-                        dst.value = f"cred:{cid}:{f}"
-                        status.object = (
-                            "<p class='td-muted'>Credential ref filled in (value hidden). "
-                            "Save to persist the reference.</p>"
-                        )
-
-                use_btn.on_click(_use)
-                cred_selectors.append(selector)
-                widgets[key] = {"widget": ref, "field": field}
-                rows.append(pn.Row(ref, selector, use_btn, sizing_mode="stretch_width"))
+                # Direct secret value input; stored refs/values are never shown.
+                if self._ds_is_secret_field(label, key):
+                    widget = pn.widgets.PasswordInput(name=shown, width=300)
+                else:
+                    widget = pn.widgets.TextInput(name=shown, width=300)
+                widgets[key] = {"widget": widget, "field": field}
+                rows.append(pn.Row(widget, sizing_mode="stretch_width"))
                 continue
 
             if tkind == "override":
@@ -2510,15 +2579,16 @@ class DashboardShell:
 
             meta = existing.get("metadata") if isinstance(existing.get("metadata"), dict) else {}
             source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
-            if tpath in ("config_id", "name", "api_name", "owner", "description"):
-                value = source.get(tpath, "") if tpath not in ("config_id", "name") else existing.get(tpath, "")
+            if tpath == "name":
+                value = existing.get("name", "")
                 widget = pn.widgets.TextInput(
                     name=shown, value="" if value is None else str(value), width=320
                 )
-                if tpath == "config_id" and is_edit:
-                    widget.disabled = True
-            elif tpath == "enabled":
-                widget = pn.widgets.Checkbox(name=shown, value=bool(existing.get("enabled", True)))
+            elif tpath in ("api_name", "owner", "description"):
+                value = source.get(tpath, "")
+                widget = pn.widgets.TextInput(
+                    name=shown, value="" if value is None else str(value), width=320
+                )
             elif tpath == "tags":
                 tags = source.get("tags") if isinstance(source.get("tags"), dict) else {}
                 widget = pn.widgets.TextAreaInput(
@@ -2535,56 +2605,6 @@ class DashboardShell:
 
         self._ds_add_widgets = widgets
 
-        # Optional write-only credential create/rotate. Payloads never render.
-        cred_id = pn.widgets.TextInput(name="New credential ID", width=220)
-        cred_name = pn.widgets.TextInput(name="Credential name", width=220)
-        cred_kind = pn.widgets.Select(
-            name="Kind",
-            options=["generic", "basic", "bearer", "soap", "header_api_key", "query_api_key"],
-            value="generic",
-            width=160,
-        )
-        cred_payload = pn.widgets.TextAreaInput(
-            name="Payload JSON (write-only)",
-            placeholder='{"username":"...","password":"..."}',
-            height=90,
-            sizing_mode="stretch_width",
-        )
-
-        def _on_create_credential(_event):
-            try:
-                cid = cred_id.value.strip()
-                if not cid:
-                    raise ValueError("Credential ID is required")
-                payload = self._ds_parse_json("Credential payload", cred_payload.value, {})
-                if not isinstance(payload, dict) or not payload:
-                    raise ValueError("Credential payload must be a non-empty JSON object")
-                body = {
-                    "credential_id": cid,
-                    "name": cred_name.value.strip() or cid,
-                    "kind": cred_kind.value,
-                    "provider": "manual",
-                    "scope": None,
-                    "payload": payload,
-                }
-                try:
-                    self.admin_client.create_credential(body)
-                except Exception:
-                    self.admin_client.rotate_credential(cid, body)
-                self._audit("dashboard.credential.upsert", credential_id=cid, kind=body["kind"])
-                for selector in cred_selectors:
-                    selector.options = self._ds_credential_options(self.admin_client.list_credentials())
-                cred_payload.value = ""
-                status.object = (
-                    f"<p class='td-status'>Saved credential {html.escape(cid)} (value not shown); "
-                    "select it above to bind a ref.</p>"
-                )
-            except Exception as exc:
-                status.object = f"<p class='td-status td-status-error'>{html.escape(str(exc))}</p>"
-
-        cred_btn = pn.widgets.Button(name="Create/Rotate credential", width=180)
-        cred_btn.on_click(_on_create_credential)
-
         save_btn = pn.widgets.Button(
             name="Save instance" if is_edit else "Create instance",
             button_type="primary",
@@ -2592,17 +2612,47 @@ class DashboardShell:
         )
         cancel_btn = pn.widgets.Button(name="Cancel", width=90)
 
-        def _on_cancel(_event):
+        def _on_cancel(_event: Any) -> None:
             self._ds_close_instance_modal()
             self._render()
 
-        def _on_save(_event):
+        def _on_save(_event: Any) -> None:
+            created: list[str] = []
             try:
-                body = self._ds_collect_instance_modal_body(tpl, existing)
-                missing = self._ds_instance_modal_missing(body)
+                body, pending = self._ds_collect_instance_modal_body(tpl, existing)
+                name = str(body.get("name") or "").strip()
+                if not name:
+                    raise ValueError("Missing required fields: Instance name")
+                records = self._ds_instance_records()
+                used_ids = {str(r.get("config_id")) for r in records if r.get("config_id")}
+                current_id = str(self._ds_add_instance_id or "")
+                used_names = {
+                    str(r.get("name") or "").strip().casefold()
+                    for r in records
+                    if str(r.get("config_id") or "") != current_id
+                }
+                if name.casefold() in used_names:
+                    raise ValueError("Instance name must be unique.")
+                if is_edit:
+                    body["config_id"] = current_id
+                else:
+                    generated = ""
+                    for _ in range(20):
+                        candidate = self._ds_generated_instance_id(name)
+                        if candidate not in used_ids:
+                            generated = candidate
+                            break
+                    if not generated:
+                        raise ValueError("Could not generate a unique instance id.")
+                    body["config_id"] = generated
+
+                missing = self._ds_instance_modal_missing(body, pending, is_edit)
                 if missing:
                     raise ValueError("Missing required fields: " + ", ".join(missing))
-                if self._ds_add_instance_id:
+
+                old_bindings = existing.get("instance_bindings") if isinstance(existing.get("instance_bindings"), dict) else {}
+                created = self._ds_apply_instance_credentials(tpl, body, pending, old_bindings)
+                if is_edit:
                     self.admin_client.update_datasource(body["config_id"], body)
                     self._audit("dashboard.datasource.update", config_id=body["config_id"])
                     verb = "Updated"
@@ -2610,14 +2660,22 @@ class DashboardShell:
                     self.admin_client.create_datasource(body)
                     self._audit("dashboard.datasource.create", config_id=body["config_id"])
                     verb = "Created"
-                self._ds_notice = f"{verb} {body['config_id']} from template {tid}."
+                self._ds_notice = f"{verb} {body['config_id']} from template {tid or 'standalone'}."
                 self._ds_selected_id = body["config_id"]
                 self._ds_loaded_raw = body
                 self._ds_close_instance_modal()
                 self._render()
-            except Exception as exc:
-                # Admin API errors are redacted server-side; never render payloads.
+            except ValueError as exc:
+                # Our own validation messages contain labels only, never values.
+                self._ds_cleanup_created_credentials(created)
                 status.object = f"<p class='td-status td-status-error'>{html.escape(str(exc))}</p>"
+            except Exception:
+                # Admin errors may echo payloads; surface a redacted message.
+                self._ds_cleanup_created_credentials(created)
+                status.object = (
+                    "<p class='td-status td-status-error'>Could not save instance; "
+                    "no values were stored.</p>"
+                )
 
         save_btn.on_click(_on_save)
         cancel_btn.on_click(_on_cancel)
@@ -2625,26 +2683,19 @@ class DashboardShell:
         title = (
             f"Edit instance {self._ds_add_instance_id}"
             if is_edit
-            else f"Add instance from {tpl.get('name') or tid}"
+            else f"Add instance from {tpl.get('name') or tid or 'standalone'}"
         )
         return pn.Modal(
             pn.pane.HTML(f"<h3>{html.escape(title)}</h3>"),
             pn.pane.HTML(
-                "<p class='td-muted'>All required fields declared by the template are shown. "
-                "Credential fields accept only refs (<code>cred:&lt;id&gt;:&lt;field&gt;</code>); "
-                "secret values are never displayed or stored in the instance. "
+                "<p class='td-muted'>Required fields are declared by the template. "
+                "Credential values are written once through the admin API and only "
+                "reference strings are stored in the instance; leave a credential "
+                "blank while editing to keep its current value. "
                 "Refresh cadence is controlled by Dataset Demand, not here.</p>"
             ),
             status,
             *rows,
-            pn.layout.Divider(),
-            pn.pane.HTML(
-                "<p class='td-muted' style='margin:0.25rem 0;'>"
-                "Optional: create or rotate a credential (write-only), then use it above.</p>"
-            ),
-            pn.Row(cred_id, cred_name, cred_kind, sizing_mode="stretch_width"),
-            cred_payload,
-            pn.Row(cred_btn, sizing_mode="stretch_width"),
             pn.Row(cancel_btn, save_btn, sizing_mode="stretch_width"),
             width=620,
             show_close_button=True,

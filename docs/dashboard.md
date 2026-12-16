@@ -137,17 +137,20 @@ values.
     `instance_bindings`, and scoped `instance_overrides` — template JSON is
     never copied. Existing/migrated instance-style configs are shown with
     `template_id=null` and remain editable.
-- Structured editors cover name/id/enabled/api name/owner/description/tags/
-  protocol/connector/auth/capabilities/transform/metadata plus an **Advanced
-  JSON** escape hatch. Unknown config keys are preserved when editing either
-  templates or instances. Template auth definitions strip runtime refs; only
-  `credential_schema` field names/metadata are stored on templates.
-- Credential binding is write-only: for each `credential_schema.required_fields`
-  entry the instance editor accepts a ref (for example `cred:<id>:<field>`) or
-  lets the owner pick an existing credential and fill the ref automatically.
-  New credentials are create/rotated through write-only payloads; values are
-  never displayed or returned. Missing required bindings are called out in the
-  instance editor and fail validation with a redacted error.
+- The Templates view has structured editors for name/id/enabled/api name/owner/
+  description/tags/protocol/connector/auth/capabilities/transform/metadata plus
+  an **Advanced JSON** escape hatch. Unknown config keys are preserved when
+  editing templates; the instance modal preserves unknown keys on edit. Template
+  auth definitions strip runtime refs; only `credential_schema` field
+  names/metadata are stored on templates.
+- Credential binding is write-only: the instance modal renders each
+  `credential_schema.required_fields` entry as a direct value input (masked for
+  password/token/key/secret-like fields). On save, one credential per field is
+  created or rotated through the admin API and only `cred:<id>:<field>` refs are
+  stored in the instance. Entered values are never displayed or returned. On
+  edit, a blank field keeps its current binding; on create all required values
+  are mandatory. Missing fields and duplicate names fail validation with
+  redacted errors.
 - Status/actions: templates validate with definition-only checks. Instance rows
   show only the latest connection attempt from the admin status summary
   (`last_test_at` / `last_test_ok`) as healthy, failed, or not checked; they do
@@ -179,14 +182,23 @@ Each row shows the instance name, resolved template name (or template id /
 from `last_test_ok`). Missing required credential bindings appear as redacted
 text inside the row. Detailed run history is not queried per row.
 
-The modal still shows the template-declared required fields: identity/settings
-(instance ID, name, enabled, tags), write-only credential ref inputs with an
-existing-credential picker and optional create/rotate form, and scoped
-`instance_overrides` targets such as MACE `endpoint.provenance.location_code`
-and SolSat `endpoint.request.args.UnitIdent`. Required fields are checked in
-the browser before save and again by the admin API; errors list field labels
-only and are redacted. Saving stores only bindings/overrides/name/tags/enabled
-plus the template reference — no template JSON is copied. The modal has no
+The modal shows only a unique instance **name**, optional tags, scoped
+`instance_overrides` targets (such as MACE `endpoint.provenance.location_code`
+and SolSat `endpoint.request.args.UnitIdent`), and direct write-only value
+inputs for the required credential fields. There is no Instance ID field, no
+Enabled checkbox, no existing-credential picker, and no optional payload form.
+The ID is generated from the name as a slug plus a short random suffix; all
+instances are saved as enabled.
+
+On save, each entered credential value becomes a separate write-only credential
+(`cred-<instance-id>-<field>`, kind from the template credential schema) and the
+instance stores only its `cred:<credential-id>:<field>` ref. Blank credential
+inputs on edit keep the current ref; on create all required inputs are checked.
+Names are required and unique among instances (case-insensitive). Required
+fields, uniqueness, and admin validation produce redacted errors that list
+field labels only. Saving stores only bindings/overrides/name/tags/enabled plus
+the template reference — no template JSON is copied. If instance creation fails
+after credentials were written, those new credentials are deleted. There is no
 frequency/cadence control: update frequency is Dataset Demand policy on the
 Datasets page.
 

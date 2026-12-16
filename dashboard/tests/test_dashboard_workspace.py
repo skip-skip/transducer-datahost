@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 from datetime import date, datetime
 from typing import Any
 
@@ -444,6 +445,10 @@ class FakeAdminClient:
     def rotate_credential(self, credential_id, body):
         self.saved_creds.append(body)
         return body
+
+    def delete_credential(self, credential_id):
+        self.credentials = [c for c in self.credentials if c.get("credential_id") != credential_id]
+        return {"ok": True}
 
     def list_dataset_demands(self): return []
     def get_dataset_demand_status(self): return {"items": []}
@@ -3735,10 +3740,9 @@ def test_add_instance_from_selected_template_creates_row(tmp_path) -> None:
     assert modal is not None
     assert shell._ds_add_template_id == "tpl-solsat-rdiws"
     _set_modal_values(modal, {
-        "Instance ID": "sol-new",
         "Instance name": "New SolSat site",
-        "SolSat UserID": "cred:sol:UserID",
-        "SolSat Password": "cred:sol:Password",
+        "SolSat UserID": "sol-user",
+        "SolSat Password": "sol-pass",
         "UnitIdent": "unit-7",
     })
     _find_modal_widget(modal, "Create instance").clicks += 1
@@ -3820,18 +3824,38 @@ def test_standalone_instance_row_editable_via_modal(tmp_path) -> None:
     assert saved["template_id"] is None
 
 
+def _display_text(obj: Any) -> str:
+    """Text a user can see (widget labels/HTML), excluding widget values."""
+    parts: list[str] = []
+    for attr in ("object", "text", "title", "name"):
+        v = getattr(obj, attr, None)
+        if isinstance(v, str):
+            parts.append(v)
+    for child in getattr(obj, "objects", []) or []:
+        parts.append(_display_text(child))
+    return " ".join(parts)
+
+
 def test_add_instance_modal_renders_declared_required_fields(tmp_path) -> None:
     shell = _owner_shell(tmp_path, FakeAdminClient())
     shell._ds_open_instance_modal("tpl-solsat-rdiws")
-    assert shell._ds_add_modal is not None
-    assert shell._ds_add_modal.open is True
-    names = [str(getattr(w, "name", "") or "") for w in _modal_widgets(shell._ds_add_modal)]
-    for label in ("Instance ID", "Instance name", "SolSat UserID", "SolSat Password", "UnitIdent"):
-        assert any(name.replace(" *", "").strip() == label for name in names)
-    assert any("credential" in name.lower() for name in names)
-    # No cadence/frequency control in the form.
-    assert not any("frequency" in name.lower() or "cadence" in name.lower() for name in names)
-    assert "plainsecret" not in _all_text(shell._ds_add_modal)
+    modal = shell._ds_add_modal
+    assert modal is not None
+    assert modal.open is True
+    names = [str(getattr(w, "name", "") or "") for w in _modal_widgets(modal)]
+    normalized = {n.replace(" *", "").strip() for n in names}
+    for label in ("Instance name", "SolSat UserID", "SolSat Password", "UnitIdent"):
+        assert label in normalized
+    for removed in (
+        "Instance ID", "Enabled", "Existing credential", "Use ref",
+        "New credential ID", "Credential name", "Kind", "Payload JSON (write-only)",
+        "Create/Rotate credential",
+    ):
+        assert removed not in normalized
+    assert not any("frequency" in n.lower() or "cadence" in n.lower() for n in names)
+    assert isinstance(_find_modal_widget(modal, "SolSat Password"), pn.widgets.PasswordInput)
+    assert isinstance(_find_modal_widget(modal, "SolSat UserID"), pn.widgets.TextInput)
+    assert "plainsecret" not in _display_text(modal)
 
 
 def test_add_instance_modal_creates_instance_from_template(tmp_path) -> None:
@@ -3840,35 +3864,42 @@ def test_add_instance_modal_creates_instance_from_template(tmp_path) -> None:
     shell._ds_open_instance_modal("tpl-mace")
     modal = shell._ds_add_modal
     assert modal is not None
-
-    # Bind a stored credential via the write-only "Use ref" control.
-    cred = next(w for w in _modal_widgets(modal) if str(getattr(w, "name", "")) == "Existing credential")
-    cred.value = "mace-basic"
-    _find_modal_widget(modal, "Use ref").clicks += 1
-    assert _find_modal_widget(modal, "Username").value == "cred:mace-basic:username"
     _set_modal_values(modal, {
-        "Instance ID": "mace-site-b",
         "Instance name": "Site B",
-        "Download key / password": "cred:mace-basic:password",
+        "Username": "u123",
+        "Download key / password": "plainsecret",
         "Location code": "site-b",
     })
     _find_modal_widget(modal, "Create instance").clicks += 1
 
     assert len(admin.created) == 1
     saved = admin.created[0]
-    assert saved["config_id"] == "mace-site-b"
+    cid = saved["config_id"]
+    assert re.fullmatch(r"site-b-[0-9a-f]{6}", cid)
     assert saved["name"] == "Site B"
+    assert saved["enabled"] is True
     assert saved["kind"] == "instance"
     assert saved["template_id"] == "tpl-mace"
     assert saved["instance_bindings"] == {
-        "username": "cred:mace-basic:username",
-        "password": "cred:mace-basic:password",
+        "username": f"cred:cred-{cid}-username:username",
+        "password": f"cred:cred-{cid}-password:password",
     }
     assert saved["instance_overrides"]["endpoint"]["provenance"]["location_code"] == "site-b"
-    # No template definition is copied into the instance.
     assert saved["endpoint_config"] == {}
     assert saved["transform_config"] == {}
     assert "plainsecret" not in json.dumps(saved)
+    assert "plainsecret" not in shell._ds_notice
+    assert "plainsecret" not in _display_text(shell.view)
+
+    ids = {c["credential_id"] for c in admin.saved_creds}
+    assert ids == {f"cred-{cid}-username", f"cred-{cid}-password"}
+    for cred in admin.saved_creds:
+        assert cred["kind"] == "basic"
+        assert cred["provider"] == "manual"
+        assert len(cred["payload"]) == 1
+    payloads = {c["credential_id"]: c["payload"] for c in admin.saved_creds}
+    assert payloads[f"cred-{cid}-username"] == {"username": "u123"}
+    assert payloads[f"cred-{cid}-password"] == {"password": "plainsecret"}
     assert shell._ds_add_modal is None
 
 
@@ -3878,32 +3909,84 @@ def test_add_instance_modal_blocks_missing_required_fields(tmp_path) -> None:
     shell._ds_open_instance_modal("tpl-solsat-rdiws")
     modal = shell._ds_add_modal
     assert modal is not None
-    _set_modal_values(modal, {"Instance ID": "sol-bad", "Instance name": "Bad site"})
+    _set_modal_values(modal, {"Instance name": "Bad site"})
     _find_modal_widget(modal, "Create instance").clicks += 1
     assert admin.created == []
+    assert admin.saved_creds == []
     assert shell._ds_add_modal is modal
-    text = _all_text(modal)
+    text = _display_text(modal)
     assert "Missing required fields" in text
     assert "SolSat UserID" in text
+    assert "SolSat Password" in text
     assert "UnitIdent" in text
 
 
-def test_add_instance_modal_credential_create_is_write_only(tmp_path) -> None:
+def test_add_instance_modal_secrets_are_write_only(tmp_path) -> None:
     admin = FakeAdminClient()
     shell = _owner_shell(tmp_path, admin)
     shell._ds_open_instance_modal("tpl-mace")
     modal = shell._ds_add_modal
     assert modal is not None
     _set_modal_values(modal, {
-        "New credential ID": "site-b-key",
-        "Credential name": "Site B key",
-        "Payload JSON (write-only)": '{"username":"u","password":"plainsecret"}',
+        "Instance name": "Write-only site",
+        "Username": "u",
+        "Download key / password": "plainsecret",
+        "Location code": "site-c",
     })
-    _find_modal_widget(modal, "Create/Rotate credential").clicks += 1
-    assert any(c["credential_id"] == "site-b-key" for c in admin.saved_creds)
+    assert "written once through the admin API" in _display_text(modal)
+    assert "plainsecret" not in _display_text(modal)
+    _find_modal_widget(modal, "Create instance").clicks += 1
+    assert "plainsecret" not in json.dumps(admin.created)
+    assert "plainsecret" not in shell._ds_notice
+    assert "plainsecret" not in _display_text(shell.view)
+    assert any(c["payload"].get("password") == "plainsecret" for c in admin.saved_creds)
+
+
+def test_instance_name_must_be_unique(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace")
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {
+        "Instance name": "mace a",
+        "Username": "u",
+        "Download key / password": "p",
+        "Location code": "x",
+    })
+    _find_modal_widget(modal, "Create instance").clicks += 1
     assert admin.created == []
-    assert "plainsecret" not in _all_text(modal)
-    assert "site-b-key" in set(_find_modal_widget(modal, "Existing credential").options.values())
+    assert admin.saved_creds == []
+    text = _display_text(modal)
+    assert "Instance name must be unique." in text
+    assert "mace a" not in text
+
+
+def test_generated_id_retries_on_collision(tmp_path, monkeypatch) -> None:
+    admin = FakeAdminClient()
+    admin.items["site-b-aaaaaa"] = {
+        "config_id": "site-b-aaaaaa", "name": "Other site", "enabled": True,
+        "version": 1, "kind": "instance", "template_id": "tpl-mace",
+        "endpoint_config": {}, "transform_config": {}, "metadata": {},
+        "instance_bindings": {}, "instance_overrides": {},
+    }
+    tokens = iter(["aaaaaa", "bbbbbb"])
+    monkeypatch.setattr(
+        "transducer_dashboard.workspace.secrets.token_hex", lambda _n: next(tokens)
+    )
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace")
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {
+        "Instance name": "Site B",
+        "Username": "u",
+        "Download key / password": "p",
+        "Location code": "x",
+    })
+    _find_modal_widget(modal, "Create instance").clicks += 1
+    assert len(admin.created) == 1
+    assert admin.created[0]["config_id"] == "site-b-bbbbbb"
 
 
 def test_modal_edit_prefills_and_preserves_unknown_keys(tmp_path) -> None:
@@ -3911,7 +3994,7 @@ def test_modal_edit_prefills_and_preserves_unknown_keys(tmp_path) -> None:
     existing = {
         "config_id": "mace-a",
         "name": "MACE A",
-        "enabled": True,
+        "enabled": False,
         "version": 2,
         "kind": "instance",
         "template_id": "tpl-mace",
@@ -3933,20 +4016,88 @@ def test_modal_edit_prefills_and_preserves_unknown_keys(tmp_path) -> None:
     shell._ds_open_instance_modal("tpl-mace", existing=admin.get_datasource("mace-a"))
     modal = shell._ds_add_modal
     assert modal is not None
-    assert _find_modal_widget(modal, "Instance ID").value == "mace-a"
-    assert _find_modal_widget(modal, "Instance ID").disabled is True
+    names = {str(getattr(w, "name", "") or "").replace(" *", "").strip()
+             for w in _modal_widgets(modal)}
+    assert "Instance ID" not in names and "Enabled" not in names
+    assert "Existing credential" not in names
+    assert _find_modal_widget(modal, "Instance name").value == "MACE A"
     assert _find_modal_widget(modal, "Location code").value == "alpha"
+    assert _find_modal_widget(modal, "Username").value == ""
+    assert _find_modal_widget(modal, "Download key / password").value == ""
     _find_modal_widget(modal, "Save instance").clicks += 1
     saved = admin.updated[-1]
     assert saved["config_id"] == "mace-a"
+    assert saved["enabled"] is True
     assert saved["kind"] == "instance"
     assert saved["template_id"] == "tpl-mace"
+    assert saved["instance_bindings"] == existing["instance_bindings"]
+    assert admin.saved_creds == []
     assert saved["endpoint_config"]["keep"] is True
     assert saved["transform_config"]["x"] == 1
     assert saved["metadata"]["source"]["custom"] == "keep"
     assert saved["metadata"]["other"] == 1
     assert saved["instance_overrides"]["unknown"] == 7
     assert "status" not in saved
+
+
+def test_modal_edit_rotates_only_changed_credentials(tmp_path) -> None:
+    admin = FakeAdminClient()
+    existing = {
+        "config_id": "mace-a",
+        "name": "MACE A",
+        "enabled": True,
+        "version": 2,
+        "kind": "instance",
+        "template_id": "tpl-mace",
+        "endpoint_config": {},
+        "transform_config": {},
+        "metadata": {},
+        "instance_bindings": {
+            "username": "cred:mace-basic:username",
+            "password": "cred:mace-basic:password",
+        },
+        "instance_overrides": {"endpoint": {"provenance": {"location_code": "alpha"}}},
+    }
+    admin.items["mace-a"] = existing
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace", existing=admin.get_datasource("mace-a"))
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _find_modal_widget(modal, "Download key / password").value = "newpass"
+    _find_modal_widget(modal, "Save instance").clicks += 1
+    assert len(admin.saved_creds) == 1
+    cred = admin.saved_creds[0]
+    assert cred["credential_id"] == "mace-basic"
+    assert cred["payload"] == {"password": "newpass"}
+    saved = admin.updated[-1]
+    assert saved["instance_bindings"] == existing["instance_bindings"]
+    assert "newpass" not in json.dumps(saved)
+    assert "newpass" not in shell._ds_notice
+
+
+def test_failed_instance_save_cleans_up_created_credentials(tmp_path) -> None:
+    admin = FakeAdminClient()
+
+    def _fail(_body: Any) -> None:
+        raise RuntimeError("save failed with secret payload")
+
+    admin.create_datasource = _fail
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace")
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {
+        "Instance name": "Fail site",
+        "Username": "u",
+        "Download key / password": "plainsecret",
+        "Location code": "x",
+    })
+    _find_modal_widget(modal, "Create instance").clicks += 1
+    assert admin.created == []
+    assert not [c for c in admin.credentials if str(c.get("credential_id") or "").startswith("cred-")]
+    assert "plainsecret" not in _display_text(modal)
+    assert "plainsecret" not in shell._ds_notice
+    assert "Could not save instance" in _display_text(modal)
 
 
 def test_editor_cannot_open_add_instance_modal(tmp_path) -> None:
