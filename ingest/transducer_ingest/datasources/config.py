@@ -250,7 +250,7 @@ def _parse_credential_ref(value: Any, *, path: str, field: str) -> CredentialRef
     return CredentialRef(kind=kind, ref=single_ref, refs=refs)
 
 
-def _parse_credential_schema(value: Any, *, path: str) -> CredentialSchema | None:
+def _parse_credential_schema(value: Any, *, path: str, require_non_empty: bool = False) -> CredentialSchema | None:
     if value is None:
         return None
     raw = _expect_dict(value, path=path, field="endpoint.credential_schema")
@@ -259,9 +259,12 @@ def _parse_credential_schema(value: Any, *, path: str) -> CredentialSchema | Non
     required_list = _expect_list(required_raw, path=path, field="endpoint.credential_schema.required_fields")
     required: list[str] = []
     for i, item in enumerate(required_list):
-        required.append(
-            _expect_str(item, path=path, field=f"endpoint.credential_schema.required_fields[{i}]")
-        )
+        name = _expect_str(item, path=path, field=f"endpoint.credential_schema.required_fields[{i}]")
+        if name in required:
+            raise ConfigError(f"duplicate required field {name!r}", path=path, field="endpoint.credential_schema.required_fields")
+        required.append(name)
+    if require_non_empty and not required:
+        raise ConfigError("must declare at least one required field", path=path, field="endpoint.credential_schema.required_fields")
     allow_secret_refs = _expect_bool(
         raw.get("allow_secret_refs", True),
         path=path,
@@ -359,6 +362,12 @@ def _parse_auth(raw: dict[str, Any], *, path: str, credential_schema: Credential
                 "template datasource requires endpoint.credential_schema for non-none auth (or use auth.type='none')",
                 path=path,
                 field="endpoint.credential_schema",
+            )
+        if credential_schema is not None and atype != "none" and not credential_schema.required_fields:
+            raise ConfigError(
+                "template datasource credential_schema.required_fields must declare at least one field for non-none auth",
+                path=path,
+                field="endpoint.credential_schema.required_fields",
             )
 
     return AuthConfig(
@@ -503,10 +512,186 @@ def _parse_provenance(raw: dict[str, Any], *, path: str) -> ProvenanceConfig:
     )
 
 
+
+INSTANCE_FORM_FIELD_TYPES = frozenset({"text", "textarea", "select", "boolean", "tags", "secret_ref", "integer", "number"})
+INSTANCE_FORM_TARGET_KINDS = frozenset({"source", "binding", "override", "metadata"})
+
+
+def _parse_instance_form(raw: Any, *, path: str, kind: str, auth: AuthConfig | None, credential_schema: CredentialSchema | None, require_for_template: bool = False) -> dict[str, Any] | None:
+    """Validate machine-readable template instance-form schema.
+
+    Stored under source.metadata.instance_form (or top-level metadata.instance_form)
+    so it is carried by existing config store/API without schema migration.
+    """
+    if raw is None:
+        if kind == "template" and require_for_template:
+            raise ConfigError(
+                "template datasource must declare metadata.instance_form required fields for instance creation",
+                path=path,
+                field="source.metadata.instance_form",
+            )
+        return None
+    form = _expect_dict(raw, path=path, field="source.metadata.instance_form")
+    fields_raw = _expect_list(form.get("fields"), path=path, field="source.metadata.instance_form.fields")
+    if not fields_raw:
+        raise ConfigError("must declare at least one field", path=path, field="source.metadata.instance_form.fields")
+    seen: set[str] = set()
+    binding_fields: set[str] = set()
+    required_targets: set[tuple[str, str]] = set()
+    for i, item in enumerate(fields_raw):
+        fpath = f"source.metadata.instance_form.fields[{i}]"
+        item_raw = _expect_dict(item, path=path, field=fpath)
+        key = _expect_str(item_raw.get("key"), path=path, field=f"{fpath}.key")
+        if key in seen:
+            raise ConfigError(f"duplicate instance form field key {key!r}", path=path, field=f"{fpath}.key")
+        seen.add(key)
+        _expect_str(item_raw.get("label", key), path=path, field=f"{fpath}.label")
+        required = _expect_bool(item_raw.get("required", True), path=path, field=f"{fpath}.required")
+        ftype = _expect_str(item_raw.get("type", "text"), path=path, field=f"{fpath}.type")
+        if ftype not in INSTANCE_FORM_FIELD_TYPES:
+            raise ConfigError(
+                f"unknown instance form field type {ftype!r}; expected one of {sorted(INSTANCE_FORM_FIELD_TYPES)}",
+                path=path,
+                field=f"{fpath}.type",
+            )
+        target = _expect_dict(item_raw.get("target"), path=path, field=f"{fpath}.target")
+        tkind = _expect_str(target.get("kind"), path=path, field=f"{fpath}.target.kind")
+        if tkind not in INSTANCE_FORM_TARGET_KINDS:
+            raise ConfigError(
+                f"unknown instance form target kind {tkind!r}; expected one of {sorted(INSTANCE_FORM_TARGET_KINDS)}",
+                path=path,
+                field=f"{fpath}.target.kind",
+            )
+        tpath = _expect_str(target.get("path"), path=path, field=f"{fpath}.target.path")
+        if tkind == "binding":
+            if not tpath.strip():
+                raise ConfigError("binding target.path must not be empty", path=path, field=f"{fpath}.target.path")
+            binding_fields.add(tpath)
+            if ftype != "secret_ref":
+                raise ConfigError("credential binding fields must use type 'secret_ref'", path=path, field=f"{fpath}.type")
+        if tkind == "override":
+            # Keep overrides scoped to safe mutable areas; prevents template replacement via form.
+            allowed_prefixes = ("endpoint.connector.base_url", "endpoint.connector.path", "endpoint.request.", "endpoint.provenance.", "endpoint.cursor.", "transform.options.", "metadata.")
+            if not any(tpath == pfx.rstrip('.') or tpath.startswith(pfx) for pfx in allowed_prefixes):
+                raise ConfigError(
+                    "override target.path must be within endpoint.connector.base_url/path, endpoint.request/provenance/cursor, transform.options, or metadata",
+                    path=path,
+                    field=f"{fpath}.target.path",
+                )
+        if tkind == "source":
+            allowed_source = {"config_id", "name", "enabled", "tags", "description", "owner"}
+            if tpath not in allowed_source:
+                raise ConfigError(
+                    f"unsupported source target.path {tpath!r}; expected one of {sorted(allowed_source)}",
+                    path=path,
+                    field=f"{fpath}.target.path",
+                )
+        if required:
+            required_targets.add((tkind, tpath))
+
+    # Credential schema coverage.
+    if credential_schema is not None and auth is not None and auth.type != "none":
+        for req in credential_schema.required_fields:
+            if req not in binding_fields:
+                raise ConfigError(
+                    f"instance_form must include required credential binding field for credential_schema.required_fields[{req!r}]",
+                    path=path,
+                    field="source.metadata.instance_form.fields",
+                )
+        # no extra required undeclared credential fields; extras allowed only if not marked as schema-required.
+    # Ensure core identity fields are present for templates.
+    for required_key, aliases in (("config_id", {"config_id", "id"}), ("name", {"name"})):
+        if not any(
+            (f.get("target") or {}).get("kind") == "source"
+            and (f.get("target") or {}).get("path") in aliases
+            and f.get("required", True)
+            for f in form.get("fields", [])
+            if isinstance(f, dict)
+        ):
+            raise ConfigError(
+                f"instance_form must include required source field {required_key!r}",
+                path=path,
+                field="source.metadata.instance_form.fields",
+            )
+    return form
+
+
+def _validate_instance_required_fields(resolved_raw: dict[str, Any], *, path: str, template_raw: dict[str, Any]) -> None:
+    """Enforce template-declared required instance fields on resolved instance config."""
+    tpl_source = ((template_raw or {}).get("source") or {})
+    tpl_meta = tpl_source.get("metadata") if isinstance(tpl_source.get("metadata"), dict) else {}
+    form = tpl_meta.get("instance_form")
+    if not isinstance(form, dict):
+        return
+    fields = form.get("fields")
+    if not isinstance(fields, list):
+        return
+    src = (resolved_raw.get("source") or {}) if isinstance(resolved_raw.get("source"), dict) else {}
+    endpoint = (resolved_raw.get("endpoint") or {}) if isinstance(resolved_raw.get("endpoint"), dict) else {}
+    bindings = src.get("instance_bindings") if isinstance(src.get("instance_bindings"), dict) else {}
+    overrides = src.get("instance_overrides") if isinstance(src.get("instance_overrides"), dict) else {}
+
+    def has_override_path(root: dict[str, Any], dotted: str) -> bool:
+        cur: Any = root
+        for part in dotted.split('.'):
+            if not isinstance(cur, dict) or part not in cur:
+                return False
+            cur = cur[part]
+        if cur is None:
+            return False
+        if isinstance(cur, str) and not cur.strip():
+            return False
+        return True
+
+    for i, item in enumerate(fields):
+        if not isinstance(item, dict) or not item.get("required", True):
+            continue
+        key = str(item.get("key") or f"fields[{i}]")
+        target = item.get("target") if isinstance(item.get("target"), dict) else {}
+        tkind = str(target.get("kind") or "")
+        tpath = str(target.get("path") or "")
+        ok = True
+        if tkind == "source":
+            # Accept config_id as alias for source.id (API naming vs internal config naming).
+            lookup = "id" if tpath == "config_id" else tpath
+            val = src.get(lookup)
+            if val is None and tpath == "id":
+                val = src.get("config_id")
+            ok = val is not None and (not isinstance(val, str) or bool(val.strip()))
+            if tpath == "tags" and isinstance(val, dict):
+                ok = True  # tags may be empty only if not required; required handled by value check below
+        elif tkind == "binding":
+            val = bindings.get(tpath)
+            ok = isinstance(val, str) and bool(val.strip())
+        elif tkind == "override":
+            # check merged endpoint/transform/metadata depending on path root
+            root_name = tpath.split('.', 1)[0]
+            if root_name == 'endpoint':
+                ok = has_override_path({"endpoint": endpoint}, tpath)
+            elif root_name == 'transform':
+                ok = has_override_path({"transform": resolved_raw.get("transform") or {}}, tpath)
+            elif root_name == 'metadata':
+                ok = has_override_path({"metadata": resolved_raw.get("metadata") or {}}, tpath)
+            else:
+                ok = has_override_path(overrides, tpath)
+        elif tkind == "metadata":
+            meta = resolved_raw.get("metadata") if isinstance(resolved_raw.get("metadata"), dict) else {}
+            ok = has_override_path(meta, tpath)
+        else:
+            ok = False
+        if not ok:
+            raise ConfigError(
+                f"missing required instance field {key!r} (target {tkind}:{tpath}) declared by template",
+                path=path,
+                field=f"instance.{key}",
+            )
 def _parse_endpoint(raw: dict[str, Any], *, path: str, version: int, require_runtime_auth: bool = True) -> EndpointConfig:
     endpoint = _expect_dict(raw.get("endpoint"), path=path, field="endpoint")
     connector = _parse_connector(endpoint, path=path)
-    credential_schema = _parse_credential_schema(endpoint.get("credential_schema"), path=path)
+    is_template = not require_runtime_auth
+    credential_schema = _parse_credential_schema(
+        endpoint.get("credential_schema"), path=path, require_non_empty=(is_template and str(endpoint.get("auth", {}).get("type", "none")) != "none")
+    )
     auth = _parse_auth(endpoint, path=path, credential_schema=credential_schema, require_runtime=require_runtime_auth)
     request = _parse_request(endpoint, path=path)
     response = _parse_response(endpoint, path=path)
@@ -773,16 +958,28 @@ def resolve_source_config(raw: dict[str, Any], *, path: str = "<memory>", templa
     for k in ("credential_ref", "username", "password", "token"):
         if k in bindings and bindings[k] is not None:
             auth[k] = bindings[k]
+    # Explicit args map.
+    args0 = auth.get("args") if isinstance(auth.get("args"), dict) else {}
     if isinstance(bindings.get("args"), dict):
-        args0 = auth.get("args") if isinstance(auth.get("args"), dict) else {}
-        auth["args"] = _deep_merge(args0, bindings["args"])
+        args0 = _deep_merge(args0, bindings["args"])
+    # Convenience: top-level binding keys other than reserved names are treated as auth args
+    # (supports soap_args credential fields declared by credential_schema/instance_form).
+    reserved = {"auth", "args", "credential_ref", "username", "password", "token"}
+    for k, v in bindings.items():
+        if k in reserved or v is None:
+            continue
+        if isinstance(k, str) and k:
+            args0[k] = v
+    if args0:
+        auth["args"] = args0
     endpoint["auth"] = auth
     merged["endpoint"] = endpoint
     return _normalize_source_dict(merged, path=path)
 
 
 def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>", template: dict[str, Any] | None = None, require_runnable: bool = False) -> SourceConfig:
-    raw = resolve_source_config(raw, path=path, template=template)
+    resolved = resolve_source_config(raw, path=path, template=template)
+    raw = resolved
     version = raw.get("version", 1)
     version = _expect_int(version, path=path, field="version", min_value=1)
     if version not in {1, 2}:
@@ -807,6 +1004,27 @@ def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>", template
 
     endpoint = _parse_endpoint(raw, path=path, version=version, require_runtime_auth=(kind == "instance"))
     transform = _parse_transform(raw, path=path, version=version, require_runtime=(kind == "instance"))
+
+    # Template-driven required field schema for instance creation/binding UX.
+    require_instance_form = kind == "template" and (
+        bool((source.get("metadata") or {}).get("require_instance_form")) if isinstance(source.get("metadata"), dict) else False
+        or str(source.get("id") or "").startswith("tpl-")
+    )
+    instance_form = _parse_instance_form(
+        (source.get("metadata") or {}).get("instance_form") if isinstance(source.get("metadata"), dict) else None,
+        path=path,
+        kind=kind,
+        auth=endpoint.auth,
+        credential_schema=endpoint.credential_schema,
+        require_for_template=require_instance_form,
+    )
+    if instance_form is not None and isinstance(source.get("metadata"), dict):
+        source["metadata"]["instance_form"] = instance_form
+        metadata["instance_form"] = instance_form
+
+    # Enforce required fields for instances created from a template.
+    if kind == "instance" and template_id and template is not None:
+        _validate_instance_required_fields(resolved, path=path, template_raw=template)
 
     # Light cross-checks between endpoint and transform.
     if (

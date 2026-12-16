@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 
 import pytest
+
+import json
 
 from transducer_ingest.datasources.config import parse_source_config, resolve_source_config
 from transducer_ingest.datasources.errors import ConfigError
@@ -18,6 +21,19 @@ def _template() -> dict:
             "enabled": True,
             "api_name": "MACE WebComm",
             "tags": {"vendor": "mace"},
+            "metadata": {
+                "instance_form": {
+                    "fields": [
+                        {"key": "config_id", "label": "Instance ID", "type": "text", "required": True, "target": {"kind": "source", "path": "config_id"}},
+                        {"key": "name", "label": "Instance name", "type": "text", "required": True, "target": {"kind": "source", "path": "name"}},
+                        {"key": "enabled", "label": "Enabled", "type": "boolean", "required": False, "target": {"kind": "source", "path": "enabled"}},
+                        {"key": "tags", "label": "Tags", "type": "tags", "required": False, "target": {"kind": "source", "path": "tags"}},
+                        {"key": "username", "label": "Username", "type": "secret_ref", "required": True, "target": {"kind": "binding", "path": "username"}},
+                        {"key": "password", "label": "Password", "type": "secret_ref", "required": True, "target": {"kind": "binding", "path": "password"}},
+                        {"key": "location_code", "label": "Location code", "type": "text", "required": True, "target": {"kind": "override", "path": "endpoint.provenance.location_code"}},
+                    ]
+                }
+            },
         },
         "endpoint": {
             "api_name": "MACE WebComm",
@@ -85,7 +101,7 @@ def _instance() -> dict:
         "instance_overrides": {
             "endpoint": {
                 "request": {"params": {"start-date": "{cursor.last}", "site": "A"}},
-                "provenance": {"location_id": "site-a"},
+                "provenance": {"location_code": "site-a"},
             }
         },
     }
@@ -127,7 +143,7 @@ def test_instance_resolves_template_bindings_and_overrides(monkeypatch):
     assert cfg.endpoint.auth.username.name == "MACE_SITE_A_USERNAME"
     # override applied
     assert resolved["endpoint"]["request"]["params"]["site"] == "A"
-    assert resolved["endpoint"]["provenance"]["location_id"] == "site-a"
+    assert resolved["endpoint"]["provenance"]["location_code"] == "site-a"
     # template transform preserved
     assert cfg.transform.type == "mace_webcomm_csv"
 
@@ -206,3 +222,110 @@ def test_legacy_instance_config_still_parses():
     assert cfg.kind == "instance"
     assert cfg.template_id is None
     assert cfg.endpoint.auth.username.name == "U"
+
+
+def test_template_requires_instance_form_when_marked_required():
+    raw = _template()
+    raw["source"]["metadata"].pop("instance_form")
+    raw["source"]["metadata"]["require_instance_form"] = True
+    with pytest.raises(ConfigError) as exc:
+        parse_source_config(raw, path="tpl")
+    assert "instance_form" in str(exc.value)
+
+
+def test_template_instance_form_must_cover_credential_schema_fields():
+    raw = _template()
+    # remove password binding field
+    raw["source"]["metadata"]["instance_form"]["fields"] = [f for f in raw["source"]["metadata"]["instance_form"]["fields"] if f["key"] != "password"]
+    with pytest.raises(ConfigError) as exc:
+        parse_source_config(raw, path="tpl")
+    assert "password" in str(exc.value)
+
+
+def test_instance_missing_required_override_field_from_template_fails():
+    raw = _instance()
+    raw["instance_overrides"]["endpoint"]["provenance"].pop("location_code")
+    with pytest.raises(ConfigError) as exc:
+        parse_source_config(raw, path="inst", template=_template())
+    assert "location_code" in str(exc.value)
+
+
+def _extract_seed_json_blocks(sql_text: str) -> list[dict]:
+    import re
+    blocks = re.findall(r"\$json\$\s*(\{.*?\})\s*\$json\$::jsonb", sql_text, flags=re.S)
+    return [json.loads(b) for b in blocks]
+
+
+def _seed_records_from_sql(path: str):
+    sql = Path(path).read_text(encoding="utf-8")
+    blocks = _extract_seed_json_blocks(sql)
+    # values order per record: endpoint_config, transform_config, metadata
+    assert len(blocks) == 6
+    mace = {"endpoint": blocks[0], "transform": blocks[1], "metadata": blocks[2]}
+    sol = {"endpoint": blocks[3], "transform": blocks[4], "metadata": blocks[5]}
+    return mace, sol
+
+
+def test_seeded_builtin_templates_validate_and_require_connection_fields():
+    mace_raw, sol_raw = _seed_records_from_sql("db/migrations/0009_seed_datasource_templates.sql")
+
+    mace = {
+        "version": 2,
+        "source": {
+            "id": "tpl-mace-webcomm",
+            "name": "MACE WebComm",
+            "kind": "template",
+            "enabled": True,
+            "api_name": "mace_webcomm",
+            "metadata": mace_raw["metadata"],
+        },
+        "endpoint": mace_raw["endpoint"],
+        "transform": mace_raw["transform"],
+        "metadata": mace_raw["metadata"],
+    }
+    sol = {
+        "version": 2,
+        "source": {
+            "id": "tpl-solsat-rdiws",
+            "name": "SolSat 5 / ROM RDIws",
+            "kind": "template",
+            "enabled": True,
+            "api_name": "solsat_rdiws",
+            "metadata": sol_raw["metadata"],
+        },
+        "endpoint": sol_raw["endpoint"],
+        "transform": sol_raw["transform"],
+        "metadata": sol_raw["metadata"],
+    }
+
+    mace_cfg = parse_source_config(mace, path="seed:mace")
+    assert mace_cfg.kind == "template"
+    assert mace_cfg.endpoint.credential_schema is not None
+    assert mace_cfg.endpoint.credential_schema.required_fields == ("username", "password")
+    mace_form = (mace_cfg.metadata or {}).get("instance_form") or {}
+    mace_keys = {(f.get("target", {}).get("kind"), f.get("target", {}).get("path")) for f in mace_form.get("fields", [])}
+    assert ("binding", "username") in mace_keys
+    assert ("binding", "password") in mace_keys
+    assert ("override", "endpoint.provenance.location_code") in mace_keys
+
+    sol_cfg = parse_source_config(sol, path="seed:solsat")
+    assert sol_cfg.kind == "template"
+    assert sol_cfg.endpoint.credential_schema is not None
+    assert sol_cfg.endpoint.credential_schema.required_fields == ("UserID", "Password")
+    sol_form = (sol_cfg.metadata or {}).get("instance_form") or {}
+    sol_keys = {(f.get("target", {}).get("kind"), f.get("target", {}).get("path")) for f in sol_form.get("fields", [])}
+    assert ("binding", "UserID") in sol_keys
+    assert ("binding", "Password") in sol_keys
+    assert ("override", "endpoint.request.args.UnitIdent") in sol_keys
+    # side-effectful op must not be default-enabled
+    caps = {c.id: c for c in sol_cfg.endpoint.capabilities}
+    assert caps["get_queued_data"].enabled is False
+    assert caps["get_queued_data"].side_effects is True
+    assert caps["get_unit_data_window"].enabled is True
+
+
+def test_seed_sql_matches_fresh_init():
+    mig = Path("db/migrations/0009_seed_datasource_templates.sql").read_text(encoding="utf-8")
+    init = Path("db/init/12_seed_datasource_templates.sql").read_text(encoding="utf-8")
+    assert mig == init
+    assert "ON CONFLICT (config_id) DO NOTHING" in mig

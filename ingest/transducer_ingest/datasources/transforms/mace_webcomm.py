@@ -102,8 +102,8 @@ class MaceWebcommTransform:
                 consts[str(spec["target"])] = spec["const"]
 
         location_code = (
-            consts.get("location_code")
-            or source.endpoint.provenance.location_code
+            source.endpoint.provenance.location_code
+            or consts.get("location_code")
             or meta.get("Site")
             or meta.get("Site Name")
         )

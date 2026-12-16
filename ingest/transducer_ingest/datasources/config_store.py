@@ -48,6 +48,14 @@ class DatasourceConfigRecord:
                 source[k] = source_meta[k]
             elif k in meta and k != "source":
                 source[k] = meta[k]
+        # Carry template instance-form schema from top-level metadata when present.
+        source_meta_dict = source.get("metadata") if isinstance(source.get("metadata"), dict) else {}
+        carried = dict(source_meta_dict)
+        for k in ("instance_form", "require_instance_form"):
+            if k in meta and k not in carried:
+                carried[k] = meta[k]
+        if carried:
+            source["metadata"] = carried
         return {
             "version": int(self.version or 1),
             "source": source,

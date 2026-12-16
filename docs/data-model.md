@@ -41,6 +41,12 @@
   job completes. It lives in a separate `ingest` schema so the upload role never touches
   domain tables.
 
+## 1a. Datasource config templates/instances (implemented)
+
+`ingest.datasource_config` stores reusable endpoint templates and runnable instances (`kind`, `template_id`, `instance_bindings`, `instance_overrides`; migration `0008`, fresh init `08_datasource_config.sql`). Built-in templates are seeded idempotently (`0009` / `12_seed_datasource_templates.sql`): `tpl-mace-webcomm` and `tpl-solsat-rdiws`.
+
+Template records are secret-free definitions: they carry `endpoint.credential_schema` and a machine-readable `metadata.instance_form` declaring required instance fields (identity, write-only credential bindings, and required connection/site override targets). Instances reference a template and supply only bindings/overrides; runtime resolution merges `template + overrides + instance config + bindings` and enforces required declared fields. Update frequency is not stored on datasource instances; it remains Dataset Demand policy (`ingest.dataset_demand`).
+
 ## 2. Tables
 
 ### `transducer.logger`
