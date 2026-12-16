@@ -15,9 +15,13 @@ class DatasourceConfigIn(BaseModel):
     config_id: str
     name: str
     enabled: bool = True
-    endpoint_config: dict[str, Any]
-    transform_config: dict[str, Any]
+    kind: str = "instance"
+    template_id: str | None = None
+    endpoint_config: dict[str, Any] = Field(default_factory=dict)
+    transform_config: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    instance_bindings: dict[str, Any] = Field(default_factory=dict)
+    instance_overrides: dict[str, Any] = Field(default_factory=dict)
     version: int | None = None
 
 
@@ -82,32 +86,56 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/admin/v1/datasources")
-    def list_datasources(_identity=Depends(require_admin), conn=Depends(get_conn)):
+    def list_datasources(
+        kind: str | None = Query(None),
+        _identity=Depends(require_admin),
+        conn=Depends(get_conn),
+    ):
         from ..datasources.config_store import DbConfigStore
+        from ..datasources.errors import ConfigError
 
         store = DbConfigStore(conn)
-        rows = [r.to_api_dict() for r in store.list()]
-        for row in rows:
-            row["status"] = store.get_status(row["config_id"])
+        try:
+            records = store.list(kind=kind)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rows = []
+        for rec in records:
+            row = rec.to_api_dict()
+            if rec.kind == "instance":
+                row["status"] = store.get_status(row["config_id"])
+            else:
+                row["status"] = None
+                row["runnable"] = False
+            rows.append(row)
         return {"items": rows, "count": len(rows)}
+
+    def _record_from_body(body: DatasourceConfigIn, *, version: int) -> "DatasourceConfigRecord":
+        from ..datasources.config_store import DatasourceConfigRecord
+
+        return DatasourceConfigRecord(
+            config_id=body.config_id,
+            name=body.name,
+            enabled=body.enabled,
+            kind=body.kind or "instance",
+            template_id=body.template_id,
+            endpoint_config=body.endpoint_config,
+            transform_config=body.transform_config,
+            metadata=body.metadata,
+            instance_bindings=body.instance_bindings or {},
+            instance_overrides=body.instance_overrides or {},
+            version=version,
+        )
 
     @app.post("/admin/v1/datasources", status_code=201)
     def create_datasource(
         body: DatasourceConfigIn, _identity=Depends(require_admin), conn=Depends(get_conn)
     ):
-        from ..datasources.config_store import DatasourceConfigRecord, DbConfigStore
+        from ..datasources.config_store import DbConfigStore
         from ..datasources.errors import ConfigError
 
         store = DbConfigStore(conn)
-        rec = DatasourceConfigRecord(
-            config_id=body.config_id,
-            name=body.name,
-            enabled=body.enabled,
-            endpoint_config=body.endpoint_config,
-            transform_config=body.transform_config,
-            metadata=body.metadata,
-            version=1,
-        )
+        rec = _record_from_body(body, version=1)
         try:
             with conn.transaction():
                 created = store.create(rec, actor=_identity.label)
@@ -119,7 +147,10 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
                     status_code=409, detail="datasource config already exists"
                 ) from exc
             raise
-        return created.to_api_dict()
+        out = created.to_api_dict()
+        if created.kind == "template":
+            out["runnable"] = False
+        return out
 
     @app.get("/admin/v1/datasources/{config_id}")
     def get_datasource(config_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)):
@@ -130,7 +161,12 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
         if rec is None:
             raise HTTPException(status_code=404, detail="datasource config not found")
         out = rec.to_api_dict()
-        out["status"] = store.get_status(config_id)
+        if rec.kind == "instance":
+            out["status"] = store.get_status(config_id)
+            out["runnable"] = True
+        else:
+            out["status"] = None
+            out["runnable"] = False
         return out
 
     @app.put("/admin/v1/datasources/{config_id}")
@@ -140,21 +176,13 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
         _identity=Depends(require_admin),
         conn=Depends(get_conn),
     ):
-        from ..datasources.config_store import DatasourceConfigRecord, DbConfigStore
+        from ..datasources.config_store import DbConfigStore
         from ..datasources.errors import ConfigError
 
         if body.config_id != config_id:
             raise HTTPException(status_code=400, detail="config_id in path and body must match")
         store = DbConfigStore(conn)
-        rec = DatasourceConfigRecord(
-            config_id=config_id,
-            name=body.name,
-            enabled=body.enabled,
-            endpoint_config=body.endpoint_config,
-            transform_config=body.transform_config,
-            metadata=body.metadata,
-            version=body.version or 0,
-        )
+        rec = _record_from_body(body, version=body.version or 0)
         try:
             with conn.transaction():
                 updated = store.update(rec, actor=_identity.label, expected_version=body.version)
@@ -168,7 +196,9 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
                 else 400
             )
             raise HTTPException(status_code=status, detail=msg) from exc
-        return updated.to_api_dict()
+        out = updated.to_api_dict()
+        out["runnable"] = updated.kind == "instance"
+        return out
 
     @app.delete("/admin/v1/datasources/{config_id}")
     def delete_datasource(config_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)):
@@ -185,7 +215,6 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
     def validate_datasource(
         config_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)
     ):
-        from ..datasources.config import parse_source_config
         from ..datasources.config_store import DbConfigStore
         from ..datasources.errors import DatasourceError
 
@@ -194,10 +223,16 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
         if rec is None:
             raise HTTPException(status_code=404, detail="datasource config not found")
         try:
-            cfg = parse_source_config(rec.to_source_dict(), path=f"db:{config_id}")
-            return {"ok": True, "config_id": config_id, "source": cfg.summary()}
+            cfg = store.parse_record(rec, require_runnable=False)
+            return {
+                "ok": True,
+                "config_id": config_id,
+                "kind": rec.kind,
+                "runnable": rec.kind == "instance",
+                "source": cfg.summary(),
+            }
         except DatasourceError as exc:
-            return {"ok": False, "config_id": config_id, "error": str(exc)}
+            return {"ok": False, "config_id": config_id, "kind": rec.kind, "error": str(exc)}
 
     @app.post("/admin/v1/datasources/{config_id}/test-connection")
     def test_datasource_connection(
@@ -206,8 +241,7 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
         _identity=Depends(require_admin),
         conn=Depends(get_conn),
     ):
-        from ..datasources.config import parse_source_config
-        from ..datasources.config_store import DatasourceConfigRecord, DbConfigStore
+        from ..datasources.config_store import DbConfigStore
         from ..datasources.credential_store import DatasourceCredentialStore
         from ..datasources.errors import DatasourceError
         from ..datasources.runner import _connector_for
@@ -219,36 +253,29 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
         if body.config is not None:
             if body.config.config_id != config_id:
                 raise HTTPException(status_code=400, detail="config_id in path and body must match")
-            rec = DatasourceConfigRecord(
-                config_id=body.config.config_id,
-                name=body.config.name,
-                enabled=body.config.enabled,
-                endpoint_config=body.config.endpoint_config,
-                transform_config=body.config.transform_config,
-                metadata=body.config.metadata,
-                version=body.config.version or 1,
-            )
+            rec = _record_from_body(body, version=body.config.version or 1)
         if rec is None:
             raise HTTPException(status_code=404, detail="datasource config not found")
         base = SecretResolver(credential_store=DatasourceCredentialStore(conn))
         resolver = base.with_overrides(body.secrets) if body.secrets else base
         try:
-            source = parse_source_config(rec.to_source_dict(), path=f"db:{config_id}")
+            source = store.parse_record(rec, require_runnable=True)
             connector = _connector_for(source, resolver=resolver)
             result = connector.test_connection(source)
             summary = {
                 "ok": bool(result.get("ok")),
                 "checks": result.get("checks", []),
                 "source_id": source.id,
+                "kind": rec.kind,
             }
             # Persist status only for stored-config tests (not unsaved/one-time-secret tests).
-            if body.config is None and not body.secrets:
+            if body.config is None and not body.secrets and rec.kind == "instance":
                 with conn.transaction():
                     store.record_test(config_id, ok=summary["ok"], summary=summary)
             return summary
         except DatasourceError as exc:
-            summary = {"ok": False, "error": str(exc), "source_id": config_id}
-            if body.config is None and not body.secrets and store.get(config_id) is not None:
+            summary = {"ok": False, "error": str(exc), "source_id": config_id, "kind": rec.kind}
+            if body.config is None and not body.secrets and rec.kind == "instance" and store.get(config_id) is not None:
                 with conn.transaction():
                     store.record_test(config_id, ok=False, summary=summary)
             return summary
@@ -258,8 +285,7 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
         body: TestConnectionIn, _identity=Depends(require_admin), conn=Depends(get_conn)
     ):
         """Test unsaved config (test-before-save). One-time secrets are never persisted."""
-        from ..datasources.config import parse_source_config
-        from ..datasources.config_store import DatasourceConfigRecord
+        from ..datasources.config_store import DbConfigStore
         from ..datasources.credential_store import DatasourceCredentialStore
         from ..datasources.errors import DatasourceError
         from ..datasources.runner import _connector_for
@@ -267,37 +293,34 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
 
         if body.config is None:
             raise HTTPException(status_code=400, detail="config is required")
-        rec = DatasourceConfigRecord(
-            config_id=body.config.config_id,
-            name=body.config.name,
-            enabled=body.config.enabled,
-            endpoint_config=body.config.endpoint_config,
-            transform_config=body.config.transform_config,
-            metadata=body.config.metadata,
-            version=body.config.version or 1,
-        )
+        store = DbConfigStore(conn)
+        rec = _record_from_body(body.config, version=body.config.version or 1)
         base = SecretResolver(credential_store=DatasourceCredentialStore(conn))
         resolver = base.with_overrides(body.secrets) if body.secrets else base
         try:
-            source = parse_source_config(rec.to_source_dict(), path=f"db:{rec.config_id}")
+            source = store.parse_record(rec, require_runnable=True)
             connector = _connector_for(source, resolver=resolver)
             result = connector.test_connection(source)
             return {
                 "ok": bool(result.get("ok")),
                 "checks": result.get("checks", []),
                 "source_id": source.id,
+                "kind": rec.kind,
             }
         except DatasourceError as exc:
-            return {"ok": False, "error": str(exc), "source_id": rec.config_id}
+            return {"ok": False, "error": str(exc), "source_id": rec.config_id, "kind": rec.kind}
 
     @app.get("/admin/v1/datasources/{config_id}/status")
     def datasource_status(config_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)):
         from ..datasources.config_store import DbConfigStore
 
         store = DbConfigStore(conn)
-        if store.get(config_id) is None:
+        rec = store.get(config_id)
+        if rec is None:
             raise HTTPException(status_code=404, detail="datasource config not found")
-        return {"config_id": config_id, "status": store.get_status(config_id)}
+        if rec.kind == "template":
+            return {"config_id": config_id, "kind": "template", "runnable": False, "status": None}
+        return {"config_id": config_id, "kind": rec.kind, "runnable": True, "status": store.get_status(config_id)}
 
     @app.get("/admin/v1/datasources/{config_id}/runs")
     def datasource_runs(
@@ -309,9 +332,12 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
         from ..datasources.config_store import DbConfigStore
 
         store = DbConfigStore(conn)
-        if store.get(config_id) is None:
+        rec = store.get(config_id)
+        if rec is None:
             raise HTTPException(status_code=404, detail="datasource config not found")
-        return {"config_id": config_id, "items": store.list_runs(config_id, limit=limit)}
+        if rec.kind == "template":
+            return {"config_id": config_id, "kind": "template", "runnable": False, "items": []}
+        return {"config_id": config_id, "kind": rec.kind, "runnable": True, "items": store.list_runs(config_id, limit=limit)}
 
     @app.get("/admin/v1/credentials")
     def list_credentials(_identity=Depends(require_admin), conn=Depends(get_conn)):

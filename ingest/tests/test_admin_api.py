@@ -52,15 +52,40 @@ class FakeStore:
         self.conn = conn
         self._items = self.__class__.shared_items
 
-    def list(self):
-        return list(self._items.values())
+    def list(self, *, kind=None):
+        items = list(self._items.values())
+        if kind:
+            items = [r for r in items if r.kind == kind]
+        return items
 
     def get(self, config_id):
         return self._items.get(config_id)
 
+    def _template_for(self, record):
+        if (record.kind or "instance") != "instance" or not record.template_id:
+            return None
+        tpl = self.get(record.template_id)
+        if tpl is None:
+            from transducer_ingest.datasources.errors import ConfigError
+            raise ConfigError(f"template_id {record.template_id!r} was not found")
+        if tpl.kind != "template":
+            from transducer_ingest.datasources.errors import ConfigError
+            raise ConfigError("template_id must reference a config with kind='template'")
+        return tpl.to_source_dict()
+
+    def parse_record(self, record, *, require_runnable=False):
+        from transducer_ingest.datasources.config import parse_source_config
+        return parse_source_config(
+            record.to_source_dict(),
+            path=f"db:{record.config_id}",
+            template=self._template_for(record),
+            require_runnable=require_runnable,
+        )
+
     def create(self, record, *, actor=None):
         if record.config_id in self._items:
             raise Exception("duplicate key")
+        self.parse_record(record, require_runnable=False)
         record.created_at = "2026-01-01T00:00:00+00:00"
         record.updated_at = record.created_at
         record.updated_by = actor
@@ -80,11 +105,16 @@ class FakeStore:
                 "version conflict for "
                 f"{record.config_id}: expected {expected_version}, current {existing.version}"
             )
+        self.parse_record(record, require_runnable=False)
         existing.name = record.name
         existing.enabled = record.enabled
+        existing.kind = record.kind
+        existing.template_id = record.template_id
         existing.endpoint_config = record.endpoint_config
         existing.transform_config = record.transform_config
         existing.metadata = record.metadata
+        existing.instance_bindings = record.instance_bindings
+        existing.instance_overrides = record.instance_overrides
         existing.version = existing.version + 1
         existing.updated_by = actor
         return existing
@@ -249,3 +279,114 @@ def test_credential_endpoints_redact_payload(monkeypatch):
 
     r = client.delete("/admin/v1/credentials/exists", headers=AUTH)
     assert r.status_code == 200
+
+def _template_body():
+    return {
+        "config_id": "tpl1",
+        "name": "Template 1",
+        "enabled": False,
+        "kind": "template",
+        "endpoint_config": {
+            "api_name": "MACE WebComm",
+            "protocol": "http",
+            "connector": {"type": "http_pull", "engine": "python_httpx", "base_url": "https://example.test", "path": "/download", "method": "GET"},
+            "auth": {"type": "basic"},
+            "credential_schema": {"type": "basic", "required_fields": ["username", "password"]},
+            "request": {"params": {"start-date": "{cursor.last}"}},
+            "response": {"format": "csv", "expect": {"success_status": 200}},
+            "cursor": {"type": "timestamp", "field": "timestamp_iso"},
+            "provenance": {"source_type": "vendor_cloud", "default_timezone": "UTC"},
+            "capabilities": [{"id": "download_csv", "kind": "pull_window", "enabled": True}],
+        },
+        "transform_config": {
+            "type": "mace_webcomm_csv",
+            "input_schema": "mace_csv_v1",
+            "input": {"format": "csv"},
+            "target": {"kind": "observation_result"},
+            "identity": {
+                "observation_key_template": "{source_id}:{location_code}:{parameter}:{observed_at}",
+                "source_record_key_template": "{source_id}:{location_code}:{observed_at}:{parameter}",
+            },
+            "mappings": [
+                {"source": {"field": "Date/Time"}, "target": "observed_at", "transform": "timestamp", "required": True},
+                {"source": {"field": "Value"}, "target": "value", "transform": "float", "required": True},
+                {"const": "water_level", "target": "parameter"},
+                {"const": "m", "target": "unit"},
+                {"const": "loc1", "target": "location_code"},
+            ],
+        },
+        "metadata": {"tags": {"vendor": "mace"}},
+    }
+
+
+def _instance_body():
+    return {
+        "config_id": "inst1",
+        "name": "Instance 1",
+        "enabled": True,
+        "kind": "instance",
+        "template_id": "tpl1",
+        "endpoint_config": {},
+        "transform_config": {},
+        "instance_bindings": {"username": "env:MACE_USER", "password": "env:MACE_PASS"},
+        "instance_overrides": {"endpoint": {"request": {"params": {"start-date": "{cursor.last}", "site": "A"}}}},
+        "metadata": {"tags": {"site": "A"}},
+    }
+
+
+def test_template_instance_crud_and_validation(monkeypatch):
+    client = _client(monkeypatch)
+
+    r = client.post("/admin/v1/datasources", json=_template_body(), headers=AUTH)
+    assert r.status_code == 201
+    tpl = r.json()
+    assert tpl["kind"] == "template"
+    assert tpl["runnable"] is False
+
+    # template validates without runtime secret refs
+    r = client.post("/admin/v1/datasources/tpl1/validate", headers=AUTH)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["kind"] == "template"
+    assert body["runnable"] is False
+
+    # template is not runnable for connection test
+    r = client.post("/admin/v1/datasources/tpl1/test-connection", headers=AUTH)
+    assert r.status_code == 200
+    assert r.json()["ok"] is False
+    assert "not runnable" in r.json()["error"].lower()
+
+    # instance missing bindings fails validation clearly
+    bad = _instance_body()
+    bad["instance_bindings"] = {"username": "env:MACE_USER"}
+    r = client.post("/admin/v1/datasources", json=bad, headers=AUTH)
+    assert r.status_code == 400
+    assert "password" in r.json()["error"]["message"].lower()
+
+    # valid instance-from-template works without copying template config
+    r = client.post("/admin/v1/datasources", json=_instance_body(), headers=AUTH)
+    assert r.status_code == 201
+    inst = r.json()
+    assert inst["kind"] == "instance"
+    assert inst["template_id"] == "tpl1"
+    assert inst["instance_bindings"]["username"] == "env:MACE_USER"
+
+    r = client.get("/admin/v1/datasources?kind=template", headers=AUTH)
+    assert r.status_code == 200
+    assert r.json()["count"] == 1
+    assert r.json()["items"][0]["config_id"] == "tpl1"
+
+    r = client.get("/admin/v1/datasources?kind=instance", headers=AUTH)
+    assert r.status_code == 200
+    assert r.json()["count"] == 1
+    assert r.json()["items"][0]["config_id"] == "inst1"
+
+    r = client.get("/admin/v1/datasources/inst1/status", headers=AUTH)
+    assert r.status_code == 200
+    assert r.json()["runnable"] is True
+
+    r = client.get("/admin/v1/datasources/tpl1/status", headers=AUTH)
+    assert r.status_code == 200
+    assert r.json()["runnable"] is False
+    assert r.json()["status"] is None

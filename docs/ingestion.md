@@ -513,4 +513,4 @@ optional `template_id` (instance -> template), and JSONB `instance_bindings` / `
 - Existing configs migrate/backfill as instances with `template_id=null` and unchanged behavior.
 
 DB migration: `db/migrations/0008_datasource_template_instance.sql` (fresh init: `db/init/08_datasource_config.sql`).
-Admin API/UI/runtime selection semantics for templates vs instances are completed in tickets 022-024.
+Admin API template/instance CRUD/filtering/validation semantics are implemented in ticket 022 (this change); runtime/scheduler enforcement and dashboard UI follow in tickets 023-024.
