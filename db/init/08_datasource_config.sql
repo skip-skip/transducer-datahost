@@ -3,19 +3,28 @@
 BEGIN;
 
 CREATE TABLE IF NOT EXISTS ingest.datasource_config (
-    config_id        text PRIMARY KEY,
-    name             text NOT NULL,
-    enabled          boolean NOT NULL DEFAULT true,
-    endpoint_config  jsonb NOT NULL,
-    transform_config jsonb NOT NULL,
-    metadata         jsonb NOT NULL DEFAULT '{}'::jsonb,
-    version          integer NOT NULL DEFAULT 1,
-    created_at       timestamptz NOT NULL DEFAULT now(),
-    updated_at       timestamptz NOT NULL DEFAULT now(),
-    updated_by       text,
+    config_id         text PRIMARY KEY,
+    name              text NOT NULL,
+    enabled           boolean NOT NULL DEFAULT true,
+    kind              text NOT NULL DEFAULT 'instance',
+    template_id       text REFERENCES ingest.datasource_config (config_id) ON DELETE RESTRICT,
+    endpoint_config   jsonb NOT NULL,
+    transform_config  jsonb NOT NULL,
+    metadata          jsonb NOT NULL DEFAULT '{}'::jsonb,
+    instance_bindings jsonb NOT NULL DEFAULT '{}'::jsonb,
+    instance_overrides jsonb NOT NULL DEFAULT '{}'::jsonb,
+    version           integer NOT NULL DEFAULT 1,
+    created_at        timestamptz NOT NULL DEFAULT now(),
+    updated_at        timestamptz NOT NULL DEFAULT now(),
+    updated_by        text,
     CONSTRAINT datasource_config_id_not_blank CHECK (btrim(config_id) <> ''),
     CONSTRAINT datasource_config_name_not_blank CHECK (btrim(name) <> ''),
-    CONSTRAINT datasource_config_version_positive CHECK (version >= 1)
+    CONSTRAINT datasource_config_version_positive CHECK (version >= 1),
+    CONSTRAINT datasource_config_kind_valid CHECK (kind IN ('template', 'instance')),
+    CONSTRAINT datasource_config_template_shape_valid CHECK ((kind = 'template' AND template_id IS NULL) OR (kind = 'instance')),
+    CONSTRAINT datasource_config_instance_bindings_object CHECK (jsonb_typeof(instance_bindings) = 'object'),
+    CONSTRAINT datasource_config_instance_overrides_object CHECK (jsonb_typeof(instance_overrides) = 'object'),
+    CONSTRAINT datasource_config_template_id_not_self CHECK (template_id IS NULL OR template_id <> config_id)
 );
 
 CREATE TABLE IF NOT EXISTS ingest.datasource_state (
@@ -56,6 +65,12 @@ CREATE TABLE IF NOT EXISTS ingest.datasource_run (
 
 CREATE INDEX IF NOT EXISTS datasource_run_config_idx
     ON ingest.datasource_run (config_id, started_at DESC);
+
+CREATE INDEX IF NOT EXISTS datasource_config_kind_idx
+    ON ingest.datasource_config (kind, config_id);
+CREATE INDEX IF NOT EXISTS datasource_config_template_id_idx
+    ON ingest.datasource_config (template_id)
+    WHERE template_id IS NOT NULL;
 
 REVOKE ALL ON TABLE ingest.datasource_config FROM PUBLIC;
 REVOKE ALL ON TABLE ingest.datasource_state FROM PUBLIC;

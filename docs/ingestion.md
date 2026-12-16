@@ -497,3 +497,20 @@ nondetect results default to `detection_flag = "not_detected"`, and lab results 
 
 The read-side query surface for these results is documented in
 [`../api/README.md`](../api/README.md) under `GET /results/points`.
+
+## Datasource template/instance model (ticket 021 foundation)
+
+`ingest.datasource_config` rows now have `kind` (`template` or `instance`, default `instance`),
+optional `template_id` (instance -> template), and JSONB `instance_bindings` / `instance_overrides`.
+
+- **Template** (`kind=template`): reusable endpoint/transform definition. It carries connector/request/
+  response/capabilities/transform/mappings/provenance defaults and `endpoint.credential_schema`.
+  Templates can be validated without runtime secret refs, but are not runnable.
+- **Instance** (`kind=instance`): runnable datasource config. It may reference a template and provides
+  instance identity/tags plus `instance_bindings` (secret refs / credential refs applied to endpoint auth)
+  and scoped `instance_overrides` (merged over template endpoint/transform/metadata). Effective runtime
+  config resolution is `template + overrides + instance config + bindings`.
+- Existing configs migrate/backfill as instances with `template_id=null` and unchanged behavior.
+
+DB migration: `db/migrations/0008_datasource_template_instance.sql` (fresh init: `db/init/08_datasource_config.sql`).
+Admin API/UI/runtime selection semantics for templates vs instances are completed in tickets 022-024.

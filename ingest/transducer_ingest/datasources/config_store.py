@@ -22,6 +22,10 @@ class DatasourceConfigRecord:
     transform_config: dict[str, Any]
     metadata: dict[str, Any]
     version: int
+    kind: str = "instance"
+    template_id: str | None = None
+    instance_bindings: dict[str, Any] | None = None
+    instance_overrides: dict[str, Any] | None = None
     created_at: str | None = None
     updated_at: str | None = None
     updated_by: str | None = None
@@ -33,6 +37,10 @@ class DatasourceConfigRecord:
             "id": self.config_id,
             "name": self.name,
             "enabled": self.enabled,
+            "kind": self.kind or "instance",
+            "template_id": self.template_id,
+            "instance_bindings": self.instance_bindings or {},
+            "instance_overrides": self.instance_overrides or {},
         }
         # Preserve v2/catalog metadata when present.
         for k in ("api_name", "owner", "description", "tags", "metadata"):
@@ -45,6 +53,7 @@ class DatasourceConfigRecord:
             "source": source,
             "endpoint": self.endpoint_config,
             "transform": self.transform_config,
+            "metadata": meta,
         }
 
     def to_api_dict(self) -> dict[str, Any]:
@@ -52,9 +61,31 @@ class DatasourceConfigRecord:
             "config_id": self.config_id,
             "name": self.name,
             "enabled": self.enabled,
+            "kind": self.kind or "instance",
+            "template_id": self.template_id,
             "endpoint_config": self.endpoint_config,
             "transform_config": self.transform_config,
             "metadata": self.metadata,
+            "instance_bindings": self.instance_bindings or {},
+            "instance_overrides": self.instance_overrides or {},
+            "version": self.version,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "updated_by": self.updated_by,
+        }
+
+    def to_api_dict(self) -> dict[str, Any]:
+        return {
+            "config_id": self.config_id,
+            "name": self.name,
+            "enabled": self.enabled,
+            "kind": self.kind or "instance",
+            "template_id": self.template_id,
+            "endpoint_config": self.endpoint_config,
+            "transform_config": self.transform_config,
+            "metadata": self.metadata,
+            "instance_bindings": self.instance_bindings or {},
+            "instance_overrides": self.instance_overrides or {},
             "version": self.version,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -91,9 +122,13 @@ class DbConfigStore:
             transform_config=row[4] if isinstance(row[4], dict) else json.loads(row[4]),
             metadata=row[5] if isinstance(row[5], dict) else json.loads(row[5] or "{}"),
             version=int(row[6]),
-            created_at=row[7].isoformat() if row[7] else None,
-            updated_at=row[8].isoformat() if row[8] else None,
-            updated_by=row[9],
+            kind=str(row[7] or "instance"),
+            template_id=row[8],
+            instance_bindings=row[9] if isinstance(row[9], dict) else json.loads(row[9] or "{}"),
+            instance_overrides=row[10] if isinstance(row[10], dict) else json.loads(row[10] or "{}"),
+            created_at=row[11].isoformat() if row[11] else None,
+            updated_at=row[12].isoformat() if row[12] else None,
+            updated_by=row[13],
         )
 
     def list(self) -> list[DatasourceConfigRecord]:
@@ -101,7 +136,8 @@ class DbConfigStore:
             cur.execute(
                 """
                 SELECT config_id, name, enabled, endpoint_config, transform_config, metadata,
-                       version, created_at, updated_at, updated_by
+                       version, kind, template_id, instance_bindings, instance_overrides,
+                       created_at, updated_at, updated_by
                   FROM ingest.datasource_config
                  ORDER BY config_id
                 """
@@ -113,7 +149,8 @@ class DbConfigStore:
             cur.execute(
                 """
                 SELECT config_id, name, enabled, endpoint_config, transform_config, metadata,
-                       version, created_at, updated_at, updated_by
+                       version, kind, template_id, instance_bindings, instance_overrides,
+                       created_at, updated_at, updated_by
                   FROM ingest.datasource_config
                  WHERE config_id = %s
                 """,
@@ -131,19 +168,24 @@ class DbConfigStore:
             cur.execute(
                 """
                 INSERT INTO ingest.datasource_config
-                    (config_id, name, enabled, endpoint_config, transform_config, metadata,
-                     version, created_at, updated_at, updated_by)
-                VALUES (%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,1,%s,%s,%s)
+                    (config_id, name, enabled, kind, template_id, endpoint_config, transform_config, metadata,
+                     instance_bindings, instance_overrides, version, created_at, updated_at, updated_by)
+                VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb,1,%s,%s,%s)
                 RETURNING config_id, name, enabled, endpoint_config, transform_config, metadata,
-                          version, created_at, updated_at, updated_by
+                          version, kind, template_id, instance_bindings, instance_overrides,
+                          created_at, updated_at, updated_by
                 """,
                 (
                     record.config_id,
                     record.name,
                     record.enabled,
+                    record.kind or "instance",
+                    record.template_id,
                     _json(record.endpoint_config),
                     _json(record.transform_config),
                     _json(record.metadata or {}),
+                    _json(record.instance_bindings or {}),
+                    _json(record.instance_overrides or {}),
                     now,
                     now,
                     actor,
@@ -176,19 +218,25 @@ class DbConfigStore:
                 cur.execute(
                     """
                     UPDATE ingest.datasource_config
-                       SET name=%s, enabled=%s,
+                       SET name=%s, enabled=%s, kind=%s, template_id=%s,
                            endpoint_config=%s::jsonb, transform_config=%s::jsonb,
-                           metadata=%s::jsonb, version=version+1, updated_at=%s, updated_by=%s
+                           metadata=%s::jsonb, instance_bindings=%s::jsonb, instance_overrides=%s::jsonb,
+                           version=version+1, updated_at=%s, updated_by=%s
                      WHERE config_id=%s AND version=%s
-                 RETURNING config_id, name, enabled, endpoint_config, transform_config,
-                           metadata, version, created_at, updated_at, updated_by
+                 RETURNING config_id, name, enabled, endpoint_config, transform_config, metadata,
+                           version, kind, template_id, instance_bindings, instance_overrides,
+                           created_at, updated_at, updated_by
                     """,
                     (
                         record.name,
                         record.enabled,
+                        record.kind or "instance",
+                        record.template_id,
                         _json(record.endpoint_config),
                         _json(record.transform_config),
                         _json(record.metadata or {}),
+                        _json(record.instance_bindings or {}),
+                        _json(record.instance_overrides or {}),
                         now,
                         actor,
                         record.config_id,
@@ -199,19 +247,25 @@ class DbConfigStore:
                 cur.execute(
                     """
                     UPDATE ingest.datasource_config
-                       SET name=%s, enabled=%s,
+                       SET name=%s, enabled=%s, kind=%s, template_id=%s,
                            endpoint_config=%s::jsonb, transform_config=%s::jsonb,
-                           metadata=%s::jsonb, version=version+1, updated_at=%s, updated_by=%s
+                           metadata=%s::jsonb, instance_bindings=%s::jsonb, instance_overrides=%s::jsonb,
+                           version=version+1, updated_at=%s, updated_by=%s
                      WHERE config_id=%s
-                 RETURNING config_id, name, enabled, endpoint_config, transform_config,
-                           metadata, version, created_at, updated_at, updated_by
+                 RETURNING config_id, name, enabled, endpoint_config, transform_config, metadata,
+                           version, kind, template_id, instance_bindings, instance_overrides,
+                           created_at, updated_at, updated_by
                     """,
                     (
                         record.name,
                         record.enabled,
+                        record.kind or "instance",
+                        record.template_id,
                         _json(record.endpoint_config),
                         _json(record.transform_config),
                         _json(record.metadata or {}),
+                        _json(record.instance_bindings or {}),
+                        _json(record.instance_overrides or {}),
                         now,
                         actor,
                         record.config_id,
@@ -326,4 +380,12 @@ class DbConfigStore:
 
     def _validate(self, record: DatasourceConfigRecord) -> None:
         # Validate by parsing into SourceConfig (ensures endpoint/transform shape and refs)
-        parse_source_config(record.to_source_dict(), path=f"db:{record.config_id}")
+        template = None
+        if record.kind == "instance" and record.template_id:
+            template_rec = self.get(record.template_id)
+            if template_rec is None:
+                raise ConfigError(f"template_id {record.template_id!r} was not found")
+            if template_rec.kind != "template":
+                raise ConfigError("template_id must reference a config with kind='template'")
+            template = template_rec.to_source_dict()
+        parse_source_config(record.to_source_dict(), path=f"db:{record.config_id}", template=template)

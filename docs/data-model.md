@@ -282,9 +282,22 @@ version, timestamps). Plaintext secret payloads are never stored; decryption req
 host-anchored master key (`DATASOURCE_MASTER_KEY_FILE` / Docker secret). Runtime resolution
 is by `cred:<credential_id>[:<field>]`.
 
-### 10.2 Datasource config/status store (ticket 010)
+### 10.2 Datasource config/status store (ticket 010, 021)
 
 `ingest.datasource_config` stores datasource endpoint/transform config JSON + metadata/version.
+Ticket 021 adds template/instance modeling:
+
+- `kind` (`template` | `instance`, default/backfill `instance`) and nullable `template_id`
+  (self-FK to `ingest.datasource_config.config_id`; templates must not set it).
+- `instance_bindings` / `instance_overrides` JSONB objects for instance-specific credential
+  bindings and scoped config overrides.
+- Existing rows backfill as runnable instances with no template reference/behavior change.
+
+Templates are reusable endpoint/transform definitions (including `credential_schema`) and are
+not runnable; instances may reference a template and resolve to an effective runtime config by
+merging template + overrides + credential bindings. Secret values are still never stored in
+these tables (only refs/metadata/bindings).
+
 `ingest.datasource_state` stores runtime/status summary (cursor state, last run/success/error,
 last test result summary, last payload hash/counts). `ingest.datasource_run` stores run history.
 Secret values are not stored in these tables (only refs/metadata).

@@ -192,12 +192,18 @@ class SourceConfig:
     owner: str | None = None
     tags: dict[str, str] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+    kind: str = "instance"
+    template_id: str | None = None
+    instance_bindings: dict[str, Any] = field(default_factory=dict)
+    instance_overrides: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "name": self.name,
             "enabled": self.enabled,
+            "kind": self.kind,
+            "template_id": self.template_id,
             "connector": self.endpoint.connector.type,
             "engine": self.endpoint.connector.engine,
             "auth": self.endpoint.auth.type,

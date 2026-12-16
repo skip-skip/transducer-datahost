@@ -276,7 +276,7 @@ def _parse_credential_schema(value: Any, *, path: str) -> CredentialSchema | Non
     )
 
 
-def _parse_auth(raw: dict[str, Any], *, path: str, credential_schema: CredentialSchema | None) -> AuthConfig:
+def _parse_auth(raw: dict[str, Any], *, path: str, credential_schema: CredentialSchema | None, require_runtime: bool = True) -> AuthConfig:
     auth = _expect_dict(raw.get("auth"), path=path, field="endpoint.auth")
     atype = _expect_str(auth.get("type"), path=path, field="endpoint.auth.type")
     if atype not in AUTH_TYPES:
@@ -307,50 +307,59 @@ def _parse_auth(raw: dict[str, Any], *, path: str, credential_schema: Credential
     )
     params = _expect_dict(auth.get("params", {}), path=path, field="endpoint.auth.params")
 
-    if atype == "basic":
-        has_parts = username is not None and password is not None
-        has_cred = credential is not None
-        if not (has_parts or has_cred):
-            raise ConfigError(
-                "basic auth requires username+password secret refs or credential_ref",
-                path=path,
-                field="endpoint.auth",
-            )
-    elif atype in {"bearer", "header_api_key", "query_api_key"}:
-        if token is None and credential is None:
-            raise ConfigError(
-                f"{atype} auth requires token secret ref or credential_ref",
-                path=path,
-                field="endpoint.auth.token",
-            )
-    elif atype == "soap_args":
-        if not args and credential is None:
-            raise ConfigError(
-                "soap_args auth requires endpoint.auth.args secret refs or credential_ref",
-                path=path,
-                field="endpoint.auth.args",
-            )
-    elif atype == "none":
-        pass
+    if credential_schema is not None and credential_schema.type != atype:
+        raise ConfigError(
+            f"credential_schema.type {credential_schema.type!r} must match endpoint.auth.type {atype!r}",
+            path=path,
+            field="endpoint.credential_schema.type",
+        )
 
-    if credential_schema is not None:
-        if credential_schema.type != atype:
+    if require_runtime:
+        if atype == "basic":
+            has_parts = username is not None and password is not None
+            has_cred = credential is not None
+            if not (has_parts or has_cred):
+                raise ConfigError(
+                    "basic auth requires username+password secret refs or credential_ref",
+                    path=path,
+                    field="endpoint.auth",
+                )
+        elif atype in {"bearer", "header_api_key", "query_api_key"}:
+            if token is None and credential is None:
+                raise ConfigError(
+                    f"{atype} auth requires token secret ref or credential_ref",
+                    path=path,
+                    field="endpoint.auth.token",
+                )
+        elif atype == "soap_args":
+            if not args and credential is None:
+                raise ConfigError(
+                    "soap_args auth requires endpoint.auth.args secret refs or credential_ref",
+                    path=path,
+                    field="endpoint.auth.args",
+                )
+        elif atype == "none":
+            pass
+
+        if credential_schema is not None:
+            for field_name in credential_schema.required_fields:
+                if field_name == "username" and username is None and not (credential and (credential.ref or "username" in credential.refs)):
+                    raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field="endpoint.auth.username")
+                if field_name == "password" and password is None and not (credential and (credential.ref or "password" in credential.refs)):
+                    raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field="endpoint.auth.password")
+                if field_name == "token" and token is None and not (credential and (credential.ref or "token" in credential.refs)):
+                    raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field="endpoint.auth.token")
+                if field_name not in {"username", "password", "token"}:
+                    if field_name not in args and not (credential and (credential.ref or field_name in credential.refs)):
+                        raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field=f"endpoint.auth.args.{field_name}")
+    else:
+        # Template mode: define auth shape/requirements, but do not require secret refs/bindings.
+        if credential_schema is None and atype != "none":
             raise ConfigError(
-                f"credential_schema.type {credential_schema.type!r} must match endpoint.auth.type {atype!r}",
+                "template datasource requires endpoint.credential_schema for non-none auth (or use auth.type='none')",
                 path=path,
-                field="endpoint.credential_schema.type",
+                field="endpoint.credential_schema",
             )
-        for field_name in credential_schema.required_fields:
-            if field_name == "username" and username is None and not (credential and (credential.ref or "username" in credential.refs)):
-                raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field="endpoint.auth.username")
-            if field_name == "password" and password is None and not (credential and (credential.ref or "password" in credential.refs)):
-                raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field="endpoint.auth.password")
-            if field_name == "token" and token is None and not (credential and (credential.ref or "token" in credential.refs)):
-                raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field="endpoint.auth.token")
-            # generic arg fields
-            if field_name not in {"username", "password", "token"}:
-                if field_name not in args and not (credential and (credential.ref or field_name in credential.refs)):
-                    raise ConfigError(f"credential_schema requires {field_name!r}", path=path, field=f"endpoint.auth.args.{field_name}")
 
     return AuthConfig(
         type=atype,
@@ -465,6 +474,7 @@ def _parse_provenance(raw: dict[str, Any], *, path: str) -> ProvenanceConfig:
         "direct_observation",
         "automated_sampler",
         "lab_order",
+        "vendor_cloud",
     }
     if source_type not in allowed:
         raise ConfigError(
@@ -493,11 +503,11 @@ def _parse_provenance(raw: dict[str, Any], *, path: str) -> ProvenanceConfig:
     )
 
 
-def _parse_endpoint(raw: dict[str, Any], *, path: str, version: int) -> EndpointConfig:
+def _parse_endpoint(raw: dict[str, Any], *, path: str, version: int, require_runtime_auth: bool = True) -> EndpointConfig:
     endpoint = _expect_dict(raw.get("endpoint"), path=path, field="endpoint")
     connector = _parse_connector(endpoint, path=path)
     credential_schema = _parse_credential_schema(endpoint.get("credential_schema"), path=path)
-    auth = _parse_auth(endpoint, path=path, credential_schema=credential_schema)
+    auth = _parse_auth(endpoint, path=path, credential_schema=credential_schema, require_runtime=require_runtime_auth)
     request = _parse_request(endpoint, path=path)
     response = _parse_response(endpoint, path=path)
     cursor = _parse_cursor(endpoint, path=path)
@@ -572,7 +582,13 @@ def _parse_mappings(raw: dict[str, Any], *, path: str, version: int) -> tuple[Sc
                 path=path,
                 field=f"{field}.target",
             )
-        source = _expect_dict(item_raw.get("source", {}), path=path, field=f"{field}.source")
+        source_raw = item_raw.get("source", {})
+        if source_raw is None:
+            source_raw = {}
+        if isinstance(source_raw, str):
+            source = {"field": source_raw}
+        else:
+            source = _expect_dict(source_raw, path=path, field=f"{field}.source")
         has_source = bool(source)
         has_const = "const" in item_raw
         if not has_source and not has_const:
@@ -596,7 +612,7 @@ def _parse_mappings(raw: dict[str, Any], *, path: str, version: int) -> tuple[Sc
     return tuple(mappings)
 
 
-def _parse_transform(raw: dict[str, Any], *, path: str, version: int) -> TransformConfig:
+def _parse_transform(raw: dict[str, Any], *, path: str, version: int, require_runtime: bool = True) -> TransformConfig:
     transform = _expect_dict(raw.get("transform"), path=path, field="transform")
     ttype = _expect_str(transform.get("type"), path=path, field="transform.type")
     if ttype not in TRANSFORM_TYPES:
@@ -621,11 +637,11 @@ def _parse_transform(raw: dict[str, Any], *, path: str, version: int) -> Transfo
         raise ConfigError(
             "transform.target.kind is required", path=path, field="transform.target.kind"
         )
-    if not identity:
+    if require_runtime and not identity:
         raise ConfigError(
             "transform.identity must define key templates", path=path, field="transform.identity"
         )
-    if version >= 2 and not input_schema:
+    if require_runtime and version >= 2 and not input_schema:
         raise ConfigError("transform.input_schema is required for v2 configs", path=path, field="transform.input_schema")
 
     # v2 mapping sanity: require core observation fields when target is observation_result
@@ -652,7 +668,119 @@ def _parse_transform(raw: dict[str, Any], *, path: str, version: int) -> Transfo
     )
 
 
-def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>") -> SourceConfig:
+def _deep_merge(base: Any, overlay: Any) -> Any:
+    if isinstance(base, dict) and isinstance(overlay, dict):
+        out = dict(base)
+        for k, v in overlay.items():
+            out[k] = _deep_merge(out[k], v) if k in out else v
+        return out
+    return overlay
+
+
+def _normalize_source_dict(raw: dict[str, Any], *, path: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ConfigError("config root must be an object/mapping", path=path)
+    normalized = dict(raw)
+    source = dict(_expect_dict(normalized.get("source"), path=path, field="source"))
+    kind = _expect_str(source.get("kind", "instance"), path=path, field="source.kind")
+    if kind not in {"template", "instance"}:
+        raise ConfigError("source.kind must be 'template' or 'instance'", path=path, field="source.kind")
+    template_id = _optional_str(source.get("template_id"), path=path, field="source.template_id")
+    if kind == "template" and template_id is not None:
+        raise ConfigError("template config must not define source.template_id", path=path, field="source.template_id")
+    source["kind"] = kind
+    source["template_id"] = template_id
+    # Accept bindings/overrides either under source.* or top-level (DB/API shapes).
+    bindings = source.get("instance_bindings", normalized.get("instance_bindings", {}))
+    overrides = source.get("instance_overrides", normalized.get("instance_overrides", {}))
+    source["instance_bindings"] = _expect_dict(bindings, path=path, field="source.instance_bindings")
+    source["instance_overrides"] = _expect_dict(overrides, path=path, field="source.instance_overrides")
+    normalized["source"] = source
+    # keep top-level copies normalized too (harmless; helps callers)
+    normalized["instance_bindings"] = source["instance_bindings"]
+    normalized["instance_overrides"] = source["instance_overrides"]
+    return normalized
+
+
+def resolve_source_config(raw: dict[str, Any], *, path: str = "<memory>", template: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve a template/instance config into an effective runnable config dict.
+
+    Templates are returned normalized (not runnable). Instances are merged as:
+    template base + instance overrides + instance explicit endpoint/transform/metadata + instance bindings.
+    """
+    normalized = _normalize_source_dict(raw, path=path)
+    source = dict(_expect_dict(normalized.get("source"), path=path, field="source"))
+    kind = source.get("kind", "instance")
+    template_id = source.get("template_id")
+    if kind == "template":
+        return normalized
+    if not template_id:
+        return normalized
+    if template is None:
+        raise ConfigError(
+            f"instance references template_id {template_id!r} but no template was provided for resolution",
+            path=path,
+            field="source.template_id",
+        )
+    tpl = _normalize_source_dict(template, path=f"db:{template_id}")
+    tpl_source = dict(_expect_dict(tpl.get("source"), path=path, field="template.source"))
+    if tpl_source.get("kind") != "template":
+        raise ConfigError("referenced config is not a template", path=path, field="source.template_id")
+    tpl_id = str(tpl_source.get("id"))
+    if tpl_id != template_id:
+        raise ConfigError(
+            f"template_id {template_id!r} does not match resolved template {tpl_id!r}",
+            path=path,
+            field="source.template_id",
+        )
+
+    merged = dict(tpl)
+    overrides = source.get("instance_overrides") if isinstance(source.get("instance_overrides"), dict) else {}
+    for key in ("endpoint", "transform", "metadata"):
+        base_val = merged.get(key, {}) if isinstance(merged.get(key), dict) else {}
+        ov = overrides.get(key)
+        if isinstance(ov, dict):
+            base_val = _deep_merge(base_val, ov)
+        inst_val = normalized.get(key)
+        if isinstance(inst_val, dict) and inst_val:
+            # explicit instance config wins over template defaults/overrides for same keys
+            base_val = _deep_merge(base_val, inst_val)
+        merged[key] = base_val
+
+    merged_source = dict(tpl_source)
+    for k in ("id", "name", "enabled", "description", "api_name", "owner"):
+        if source.get(k) is not None:
+            merged_source[k] = source[k]
+    # merge maps
+    if isinstance(tpl_source.get("tags"), dict) or isinstance(source.get("tags"), dict):
+        merged_source["tags"] = {**(tpl_source.get("tags") or {}), **(source.get("tags") or {})}
+    if isinstance(tpl_source.get("metadata"), dict) or isinstance(source.get("metadata"), dict):
+        merged_source["metadata"] = _deep_merge(tpl_source.get("metadata") or {}, source.get("metadata") or {})
+    merged_source["kind"] = "instance"
+    merged_source["template_id"] = template_id
+    merged_source["instance_bindings"] = source.get("instance_bindings") or {}
+    merged_source["instance_overrides"] = source.get("instance_overrides") or {}
+    merged["source"] = merged_source
+
+    # Apply instance credential bindings into endpoint.auth.
+    bindings = source.get("instance_bindings") if isinstance(source.get("instance_bindings"), dict) else {}
+    endpoint = dict(_expect_dict(merged.get("endpoint"), path=path, field="endpoint"))
+    auth = dict(_expect_dict(endpoint.get("auth"), path=path, field="endpoint.auth"))
+    if isinstance(bindings.get("auth"), dict):
+        auth = _deep_merge(auth, bindings["auth"])
+    for k in ("credential_ref", "username", "password", "token"):
+        if k in bindings and bindings[k] is not None:
+            auth[k] = bindings[k]
+    if isinstance(bindings.get("args"), dict):
+        args0 = auth.get("args") if isinstance(auth.get("args"), dict) else {}
+        auth["args"] = _deep_merge(args0, bindings["args"])
+    endpoint["auth"] = auth
+    merged["endpoint"] = endpoint
+    return _normalize_source_dict(merged, path=path)
+
+
+def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>", template: dict[str, Any] | None = None, require_runnable: bool = False) -> SourceConfig:
+    raw = resolve_source_config(raw, path=path, template=template)
     version = raw.get("version", 1)
     version = _expect_int(version, path=path, field="version", min_value=1)
     if version not in {1, 2}:
@@ -660,6 +788,12 @@ def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>") -> Sourc
 
     source_raw = raw.get("source")
     source = _expect_dict(source_raw, path=path, field="source")
+    kind = _expect_str(source.get("kind", "instance"), path=path, field="source.kind")
+    if require_runnable and kind != "instance":
+        raise ConfigError("datasource template is not runnable; create an instance from the template", path=path, field="source.kind")
+    template_id = _optional_str(source.get("template_id"), path=path, field="source.template_id")
+    instance_bindings = _expect_dict(source.get("instance_bindings", {}), path=path, field="source.instance_bindings")
+    instance_overrides = _expect_dict(source.get("instance_overrides", {}), path=path, field="source.instance_overrides")
     source_id = _expect_str(source.get("id"), path=path, field="source.id")
     name = _expect_str(source.get("name", source_id), path=path, field="source.name")
     enabled = _expect_bool(source.get("enabled", True), path=path, field="source.enabled")
@@ -669,8 +803,8 @@ def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>") -> Sourc
     tags = _parse_string_map(source.get("tags", {}), path=path, field="source.tags") if source.get("tags") is not None else {}
     metadata = _expect_dict(source.get("metadata", {}), path=path, field="source.metadata")
 
-    endpoint = _parse_endpoint(raw, path=path, version=version)
-    transform = _parse_transform(raw, path=path, version=version)
+    endpoint = _parse_endpoint(raw, path=path, version=version, require_runtime_auth=(kind == "instance"))
+    transform = _parse_transform(raw, path=path, version=version, require_runtime=(kind == "instance"))
 
     # Light cross-checks between endpoint and transform.
     if (
@@ -694,6 +828,10 @@ def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>") -> Sourc
     if version >= 2 and not (api_name or endpoint.api_name):
         raise ConfigError("source.api_name or endpoint.api_name is required for v2 configs", path=path, field="source.api_name")
 
+    if kind == "template" and enabled:
+        # templates are definition-only; allow enabled flag but never treat as runnable.
+        pass
+
     return SourceConfig(
         id=source_id,
         name=name,
@@ -709,6 +847,10 @@ def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>") -> Sourc
         owner=owner,
         tags=tags,
         metadata=metadata,
+        kind=kind,
+        template_id=template_id,
+        instance_bindings=instance_bindings,
+        instance_overrides=instance_overrides,
     )
 
 
