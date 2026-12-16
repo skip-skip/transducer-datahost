@@ -3645,7 +3645,7 @@ class DashboardShell:
         return pn.Column(
             pn.pane.HTML("<h3 style='margin:0 0 0.25rem 0;'>Demand-driven API pulls</h3><p class='td-muted' style='margin:0;'>DB-backed dataset demand declarations used by scheduler planning. Canonical filters are downstream of DB/cache materialization (not upstream fetch filters).</p>"),
             pn.pane.HTML(notice_html) if notice_html else pn.layout.Spacer(height=0),
-            pn.widgets.Card(pn.Column(pn.Row(dataset_id, name, target_source, target_cap, sizing_mode='stretch_width'), pn.Row(refresh_hours, agg_method, win_size, win_unit, enabled, sizing_mode='stretch_width'), filters_json, add_btn, sizing_mode='stretch_width'), title='Create / update dataset demand (owner)', collapsed=False, sizing_mode='stretch_width'),
+            pn.Card(pn.Column(pn.Row(dataset_id, name, target_source, target_cap, sizing_mode='stretch_width'), pn.Row(refresh_hours, agg_method, win_size, win_unit, enabled, sizing_mode='stretch_width'), filters_json, add_btn, sizing_mode='stretch_width'), title='Create / update dataset demand (owner)', collapsed=False, sizing_mode='stretch_width'),
             pn.pane.HTML("<h4 style='margin:0.5rem 0 0 0;'>Configured demand</h4>"),
             *(rows or [pn.pane.HTML("<p class='td-muted'>No dataset demand definitions yet.</p>")]),
             sizing_mode='stretch_width',

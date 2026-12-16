@@ -451,7 +451,7 @@ class FakeAdminClient:
         return {"ok": True}
 
     def list_dataset_demands(self): return []
-    def get_dataset_demand_status(self): return {"items": []}
+    def list_dataset_demand_status(self): return []
 
 
 def _all_text(obj: Any) -> str:
@@ -3489,6 +3489,12 @@ def _owner_shell(tmp_path, admin):
         settings,
         admin_client=admin,
     )
+
+
+def test_owner_datasets_page_renders_demand_section(tmp_path) -> None:
+    shell = _owner_shell(tmp_path, FakeAdminClient())
+    shell.page_selector.value = "datasets"
+    assert "Demand-driven API pulls" in _all_text(shell.view)
 
 
 def test_api_endpoints_page_shows_templates_and_instances_to_owner_only(tmp_path) -> None:
