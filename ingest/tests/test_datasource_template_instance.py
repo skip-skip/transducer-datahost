@@ -15,7 +15,7 @@ def _template() -> dict:
             "id": "mace-template",
             "name": "MACE WebComm Template",
             "kind": "template",
-            "enabled": False,
+            "enabled": True,
             "api_name": "MACE WebComm",
             "tags": {"vendor": "mace"},
         },
@@ -136,6 +136,14 @@ def test_instance_missing_template_reference_fails():
     with pytest.raises(ConfigError) as exc:
         parse_source_config(_instance(), path="inst")
     assert "template_id" in str(exc.value)
+
+
+def test_instance_rejects_disabled_template():
+    raw = _template()
+    raw["source"]["enabled"] = False
+    with pytest.raises(ConfigError) as exc:
+        parse_source_config(_instance(), path="inst", template=raw)
+    assert "disabled" in str(exc.value).lower()
 
 
 def test_instance_missing_required_binding_fails():

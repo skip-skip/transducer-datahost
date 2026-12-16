@@ -141,7 +141,16 @@ def run_demand_scheduler_once(
     active_dataset_ids: list[str] = [d.dataset_id for d in demands if d.enabled]
     for demand in demands:
         cfg = cfg_store.get(demand.target_source_id)
-        state = cfg_store.get_status(demand.target_source_id)
+        if cfg is not None and cfg.kind != "instance":
+            skipped.append({
+                "dataset_id": demand.dataset_id,
+                "source_id": demand.target_source_id,
+                "capability_id": demand.target_capability_id,
+                "reason": "template_not_runnable",
+                "due": False,
+            })
+            continue
+        state = cfg_store.get_status(demand.target_source_id) if cfg is not None else None
         plan = plan_dataset_pull(
             demand,
             source_config=cfg,
@@ -210,7 +219,7 @@ def run_demand_scheduler_once(
                 },
             }
             result = run_load_source(
-                cfg.to_source_dict(),
+                cfg_store.resolve_source_dict(cfg),
                 conn=conn,
                 runtime=runtime,
                 save_artifact=True,

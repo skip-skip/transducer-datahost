@@ -284,7 +284,7 @@ def _template_body():
     return {
         "config_id": "tpl1",
         "name": "Template 1",
-        "enabled": False,
+        "enabled": True,
         "kind": "template",
         "endpoint_config": {
             "api_name": "MACE WebComm",

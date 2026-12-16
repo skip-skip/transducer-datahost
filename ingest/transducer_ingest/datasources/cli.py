@@ -134,8 +134,10 @@ def load_source(
 
     runtime = _runtime_from_window(window_start, window_end)
     state_path = None
+    cfg = load_source_config(config_path)
+    if cfg.kind != "instance":
+        return {"ok": False, "error": "datasource template is not runnable; create an instance from the template", "path": str(config_path)}
     if state_dir:
-        cfg = load_source_config(config_path)
         state_path = default_state_path(state_dir, cfg.id)
         state = load_state(state_path)
         if state and isinstance(state.get("cursor"), dict):

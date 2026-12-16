@@ -513,4 +513,6 @@ optional `template_id` (instance -> template), and JSONB `instance_bindings` / `
 - Existing configs migrate/backfill as instances with `template_id=null` and unchanged behavior.
 
 DB migration: `db/migrations/0008_datasource_template_instance.sql` (fresh init: `db/init/08_datasource_config.sql`).
-Admin API template/instance CRUD/filtering/validation semantics are implemented in ticket 022 (this change); runtime/scheduler enforcement and dashboard UI follow in tickets 023-024.
+Admin API template/instance CRUD/filtering/validation semantics are implemented in ticket 022; scheduler/runner execution now resolves runnable instances only (templates are non-runnable) in ticket 023; dashboard UI follows in ticket 024.
+
+Runtime enforcement (ticket 023): demand planner/scheduler ignore `kind=template` configs and execute only enabled resolved instances. Instance execution resolves template + overrides + bindings before connector/transform/load; templates fail with a clear non-runnable error. A template's `enabled` flag controls reuse: disabling a template prevents dependent instances from resolving (explicit redacted config error), while the template definition can still be validated/edited by an admin. Instances without `template_id` (including migrated configs) execute exactly as before.

@@ -42,17 +42,22 @@ def _save_artifact(batch: RawBatch, artifacts_dir: str | Path) -> str:
     return str(save_http_artifact(batch, artifacts_dir))
 
 
-def _source_from_path_or_obj(config: str | Path | SourceConfig) -> tuple[SourceConfig, Path | None]:
+def _source_from_path_or_obj(config: str | Path | SourceConfig, *, require_runnable: bool = False) -> tuple[SourceConfig, Path | None]:
     if isinstance(config, SourceConfig):
+        if require_runnable and config.kind != "instance":
+            raise ConfigError("datasource template is not runnable; create an instance from the template", field="source.kind")
         return config, None
     p = Path(config)
-    return load_source_config(p), p
+    cfg = load_source_config(p)
+    if require_runnable and cfg.kind != "instance":
+        raise ConfigError("datasource template is not runnable; create an instance from the template", path=str(p), field="source.kind")
+    return cfg, p
 
 
 def test_connection(
     config: str | Path | SourceConfig, *, runtime: dict[str, Any] | None = None, resolver=None
 ) -> dict[str, Any]:
-    source, path = _source_from_path_or_obj(config)
+    source, path = _source_from_path_or_obj(config, require_runnable=True)
     connector = _connector_for(source, resolver=resolver)
     result = connector.test_connection(source, runtime=runtime)
     if path is not None:
@@ -68,7 +73,7 @@ def dry_run_source(
     artifacts_dir: str | Path | None = None,
     resolver=None,
 ) -> dict[str, Any]:
-    source, path = _source_from_path_or_obj(config)
+    source, path = _source_from_path_or_obj(config, require_runnable=True)
     connector = _connector_for(source, resolver=resolver)
     transform = _transform_for(source)
 
@@ -112,6 +117,49 @@ def dry_run_source(
     }
 
 
+def _resolve_runtime_source(
+    config: str | Path | SourceConfig | dict[str, Any],
+    *,
+    conn: Any | None = None,
+    require_runnable: bool = True,
+) -> tuple[SourceConfig, Path | None]:
+    if isinstance(config, SourceConfig):
+        if require_runnable and config.kind != "instance":
+            raise ConfigError("datasource template is not runnable; create an instance from the template", field="source.kind")
+        return config, None
+    if isinstance(config, dict):
+        config = dict(config)
+        template = config.pop("_template_config", None) if isinstance(config.get("_template_config"), dict) else None
+        # If a DB connection is available and this looks like a stored config reference, resolve via store.
+        source_meta = config.get("source") if isinstance(config.get("source"), dict) else {}
+        template_id = source_meta.get("template_id")
+        kind = source_meta.get("kind", "instance")
+        if conn is not None and (template_id or kind == "template"):
+            from .config_store import DbConfigStore, DatasourceConfigRecord
+
+            rec = DatasourceConfigRecord(
+                config_id=str(source_meta.get("id") or config.get("config_id") or "unknown"),
+                name=str(source_meta.get("name") or source_meta.get("id") or "unknown"),
+                enabled=bool(source_meta.get("enabled", True)),
+                endpoint_config=config.get("endpoint") or {},
+                transform_config=config.get("transform") or {},
+                metadata=config.get("metadata") if isinstance(config.get("metadata"), dict) else {},
+                version=int(config.get("version") or 1),
+                kind=str(kind or "instance"),
+                template_id=template_id,
+                instance_bindings=source_meta.get("instance_bindings") if isinstance(source_meta.get("instance_bindings"), dict) else config.get("instance_bindings"),
+                instance_overrides=source_meta.get("instance_overrides") if isinstance(source_meta.get("instance_overrides"), dict) else config.get("instance_overrides"),
+            )
+            store = DbConfigStore(conn)
+            return store.parse_record(rec, require_runnable=require_runnable), None
+        return parse_source_config(config, path=str(config.get("path") or "<memory>"), template=template, require_runnable=require_runnable), None
+    path = Path(config)
+    src = load_source_config(path)
+    if require_runnable and src.kind != "instance":
+        raise ConfigError("datasource template is not runnable; create an instance from the template", path=str(path), field="source.kind")
+    return src, path
+
+
 def load_source(
     config: str | Path | SourceConfig | dict[str, Any],
     *,
@@ -131,16 +179,11 @@ def load_source(
     from .secrets import SecretResolver
 
     path = None
-    if isinstance(config, SourceConfig):
-        source = config
-    elif isinstance(config, dict):
-        source = parse_source_config(config, path=str(config.get("path") or "<memory>"))
-    else:
-        path = Path(config)
-        source = load_source_config(path)
+    source: SourceConfig | None = None
 
     def _run(active_conn):
-        nonlocal resolver
+        nonlocal resolver, source, path
+        source, path = _resolve_runtime_source(config, conn=active_conn, require_runnable=True)
         if resolver is None:
             resolver = SecretResolver(credential_store=DatasourceCredentialStore(active_conn))
         connector = _connector_for(source, resolver=resolver)
@@ -183,6 +226,8 @@ def load_source(
 
     if conn is not None:
         return _run(conn)
+    # no conn: resolve now (file/object) then connect
+    source, path = _resolve_runtime_source(config, conn=None, require_runnable=True)
     if not dsn:
         raise ConfigError("dsn or conn is required for datasource load")
     import psycopg  # local import by design

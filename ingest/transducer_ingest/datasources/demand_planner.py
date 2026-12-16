@@ -109,6 +109,8 @@ def plan_dataset_pull(
         )
     if source_config is None:
         return PlannedPull("", demand.dataset_id, demand.target_source_id, demand.target_capability_id, {}, demand.aggregation_method, demand.aggregation_window, False, "source_missing")
+    if (getattr(source_config, "kind", "instance") or "instance") != "instance":
+        return PlannedPull("", demand.dataset_id, demand.target_source_id, demand.target_capability_id, {}, demand.aggregation_method, demand.aggregation_window, False, "template_not_runnable")
     if not source_config.enabled:
         return PlannedPull("", demand.dataset_id, demand.target_source_id, demand.target_capability_id, {}, demand.aggregation_method, demand.aggregation_window, False, "source_disabled")
 

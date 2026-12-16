@@ -726,6 +726,8 @@ def resolve_source_config(raw: dict[str, Any], *, path: str = "<memory>", templa
     tpl_source = dict(_expect_dict(tpl.get("source"), path=path, field="template.source"))
     if tpl_source.get("kind") != "template":
         raise ConfigError("referenced config is not a template", path=path, field="source.template_id")
+    if not bool(tpl_source.get("enabled", True)):
+        raise ConfigError("referenced datasource template is disabled", path=path, field="source.template_id")
     tpl_id = str(tpl_source.get("id"))
     if tpl_id != template_id:
         raise ConfigError(
