@@ -125,18 +125,35 @@ values.
 
 - Backed by datasource admin API (`/admin/v1/datasources*`, `/admin/v1/credentials*`)
   via `AdminClient` using `DASHBOARD_ADMIN_API_URL` + `DASHBOARD_ADMIN_API_TOKEN`.
-- Endpoint config editor supports structured fields (name/id/enabled/api name/
-  owner/description/tags/protocol/connector/auth/request/response/provenance/
-  capabilities/credential schema/transform/metadata) plus an **Advanced JSON**
-  escape hatch. Unknown config keys are preserved when editing existing records.
-- Credentials are write-only: the UI lists credential metadata only and submits
-  create/rotate payloads; stored secret values are never displayed or returned.
-  Endpoint auth should reference secret refs (for example `cred:<id>:<field>`).
-  "Test unsaved config" accepts one-time secrets and does not persist them.
-- Status/actions: validate, test saved connection, test unsaved config, view
-  status/recent runs, enable/disable, delete. Errors are shown as safe summaries.
+  The browser never calls the admin API directly.
+- The page has two views:
+  - **Templates**: reusable endpoint/transform definitions (api/protocol/
+    connector/request/response/provenance/capabilities/transform/metadata/tags/
+    `credential_schema`). Templates are validated as definitions, can be cloned,
+    and carry no runtime status or secret values. Search and `key=value` tag
+    filters apply to the template list.
+  - **Instances**: runnable configs. "Start from template" stores only the
+    `template_id`, `instance_bindings`, and scoped `instance_overrides` — the
+    template JSON is shown read-only and is not copied. Existing/migrated
+    instance-style configs appear here with `template_id=null`.
+- Structured editors cover name/id/enabled/api name/owner/description/tags/
+  protocol/connector/auth/capabilities/transform/metadata plus an **Advanced
+  JSON** escape hatch. Unknown config keys are preserved when editing either
+  templates or instances. Template auth definitions strip runtime refs; only
+  `credential_schema` field names/metadata are stored on templates.
+- Credential binding is write-only: for each `credential_schema.required_fields`
+  entry the instance editor accepts a ref (for example `cred:<id>:<field>`) or
+  lets the owner pick an existing credential and fill the ref automatically.
+  New credentials are create/rotated through write-only payloads; values are
+  never displayed or returned. Missing required bindings are called out in the
+  instance editor and fail validation with a redacted error.
+- Status/actions: templates validate with definition-only checks; instances
+  support validate (resolved config), test saved connection, test unsaved
+  config (one-time secrets are not persisted or displayed), safe status/recent
+  runs, enable/disable, and delete. Runs/status attach to the instance ID.
+  Errors are shown as escaped summaries.
 - Dataset-demand pull scheduling controls remain on the Datasets page (ticket 019);
-  this page manages endpoint definitions/credentials/status.
+  this page manages endpoint templates, instances, credentials, and status.
 
 ```json
 {
@@ -277,7 +294,8 @@ Write safety:
 ## 4. UI
 
 A single header banner spans the full width of the viewport in three regions:
-a page selector on the left (`Dashboards` / `Datasets`), the selected scene name
+a page selector on the left (`Dashboards` / `Datasets`, plus `API Endpoints` and
+`Users` for owners), the selected scene name
 and its figure count (`Demo · 2 figures`, or `No scene selected`) in the center,
 and `Signed in as <user>` with Sign out on the right. It is fixed to the top of
 the screen at a constant height: it does not widen with the grid and does not move
@@ -555,6 +573,8 @@ read role needs no new table grants.
 | `DASHBOARD_COOKIE_SECURE` | `true` | `false` only for local HTTP development |
 | `DASHBOARD_REQUEST_TIMEOUT` | `15` | Read API timeout (seconds) |
 | `SITE_TIMEZONE` | `America/New_York` | Chart window calculation and hover time zone |
+| `DASHBOARD_ADMIN_API_URL` | empty | Internal datasource admin API base URL (set for the owner API Endpoints page) |
+| `DASHBOARD_ADMIN_API_TOKEN` | required for owner API Endpoints page | Raw bearer token accepted by the admin API (not a `label:token` pair) |
 
 ## 7. Operations
 

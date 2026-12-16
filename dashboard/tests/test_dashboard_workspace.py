@@ -311,7 +311,26 @@ class FakeAdminClient:
                 "transform_config": {"type": "mace_webcomm_csv", "mappings": [{"source_path": "a", "target_field": "raw_value"}]},
                 "metadata": {"source": {"api_name": "MACE WebComm", "owner": "ops", "description": "desc", "tags": {"site": "alpha", "env": "prod"}}},
                 "status": {"last_test_ok": True, "last_test_at": "2026-01-01T00:00:00+00:00", "last_test_summary": {"ok": True}},
-            }
+            },
+            "tpl-mace": {
+                "config_id": "tpl-mace",
+                "name": "MACE template",
+                "enabled": True,
+                "kind": "template",
+                "version": 1,
+                "endpoint_config": {
+                    "api_name": "MACE WebComm",
+                    "protocol": "http",
+                    "connector": {"type": "http_pull", "base_url": "https://example.test"},
+                    "auth": {"type": "basic"},
+                    "credential_schema": {"type": "basic", "required_fields": ["username", "password"]},
+                    "capabilities": [{"id": "download_csv", "kind": "pull_window", "enabled": True}],
+                },
+                "transform_config": {"type": "mace_webcomm_csv", "mappings": []},
+                "metadata": {"source": {"api_name": "MACE WebComm", "tags": {"vendor": "mace"}}},
+                "runnable": False,
+                "status": None,
+            },
         }
         self.credentials = [{"credential_id": "mace-basic", "name": "MACE basic", "kind": "basic", "provider": "manual", "is_active": True, "updated_at": "2026-01-01T00:00:00+00:00"}]
         self.created: list[dict[str, Any]] = []
@@ -321,17 +340,25 @@ class FakeAdminClient:
         self.unsaved_tests: list[dict[str, Any]] = []
         self.saved_creds: list[dict[str, Any]] = []
 
-    def list_datasources(self):
-        return list(self.items.values())
+    def list_datasources(self, kind=None):
+        rows = list(self.items.values())
+        if kind:
+            rows = [r for r in rows if str(r.get("kind") or "instance") == kind]
+        return rows
 
     def get_datasource(self, config_id: str):
         return json.loads(json.dumps(self.items[config_id]))
 
     def datasource_status(self, config_id: str):
-        return {"config": self.items[config_id], "state": {"last_test_ok": True, "last_run_at": "2026-01-01T00:00:00+00:00", "last_error": None}}
+        return {
+            "config_id": config_id,
+            "kind": self.items[config_id].get("kind", "instance"),
+            "runnable": self.items[config_id].get("kind", "instance") == "instance",
+            "status": {"last_test_ok": True, "last_test_at": "2026-01-01T00:00:00+00:00", "last_test_summary": {"ok": True}, "last_run_at": "2026-01-01T00:00:00+00:00", "last_error": None},
+        }
 
     def datasource_runs(self, config_id: str, limit: int = 10):
-        return [{"status": "succeeded", "trigger": "manual", "started_at": "2026-01-01T00:00:00+00:00", "finished_at": "2026-01-01T00:01:00+00:00", "rows_fetched": 10, "records_loaded": 10, "error": None}]
+        return [{"status": "succeeded", "trigger_source": "manual", "started_at": "2026-01-01T00:00:00+00:00", "finished_at": "2026-01-01T00:01:00+00:00", "rows_fetched": 10, "records_loaded": 10, "error": None}]
 
     def create_datasource(self, body):
         self.created.append(body)
@@ -367,6 +394,10 @@ class FakeAdminClient:
         return body
 
     def update_credential(self, credential_id, body):
+        self.saved_creds.append(body)
+        return body
+
+    def rotate_credential(self, credential_id, body):
         self.saved_creds.append(body)
         return body
 
@@ -478,7 +509,7 @@ def test_the_header_has_page_selector_scene_and_user(tmp_path) -> None:
     shell.create_figure(0, 0)
 
     assert shell.page_selector is not None
-    assert list(shell.page_selector.options.values()) == ["dashboards", "datasets"]
+    assert list(shell.page_selector.options.values()) == ["dashboards", "datasets", "datasources", "users"]
     assert shell.page_selector.value == "dashboards"
 
     bar = shell.header_bar
@@ -3397,3 +3428,143 @@ def test_dataset_download_exports_matching_rows_and_enforces_limit(tmp_path) -> 
     assert eligible2 is False
     assert count2 > 10000
     assert "too large" in reason2.lower()
+
+
+
+def _owner_shell(tmp_path, admin):
+    settings = DashboardSettings(read_api_url="http://unused", read_api_token="t", secret_key="x"*32, state_dir=tmp_path, cookie_secure=False)
+    return DashboardShell(
+        StateStore(tmp_path),
+        FakeReadClient(),
+        Session(user_id=1, email="owner@example.com", role="owner", session_version=1),
+        settings,
+        admin_client=admin,
+    )
+
+
+def test_api_endpoints_page_shows_templates_and_instances_to_owner_only(tmp_path) -> None:
+    owner = _owner_shell(tmp_path, FakeAdminClient())
+    owner.page_selector.value = "datasources"
+    owner._render()
+    html = _all_text(owner.view)
+    assert "Templates" in html
+    assert "Instances (runnable" in html
+    owner._ds_view = "templates"
+    owner._render()
+    assert "Templates (reusable definitions" in _all_text(owner.view)
+
+    editor = DashboardShell(
+        StateStore(tmp_path),
+        FakeReadClient(),
+        Session(user_id=2, email="editor@example.com", role="editor", session_version=1),
+        DashboardSettings(read_api_url="http://unused", read_api_token="t", secret_key="x"*32, state_dir=tmp_path, cookie_secure=False),
+        admin_client=FakeAdminClient(),
+    )
+    editor._selected_page = "datasources"
+    editor._render()
+    html = _all_text(editor.view)
+    assert "Templates (reusable definitions" not in html
+    assert "Instances (runnable" not in html
+
+
+def test_template_create_preserves_unknown_keys_and_drops_secrets(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._selected_page = "datasources"
+    shell._ds_view = "templates"
+    shell._render()
+    html = _all_text(shell.view)
+    assert "credential fields (names only): username, password" in html
+
+    shell._ds_template_load("tpl-mace")
+    body = shell._ds_merge_structured(
+        shell._ds_template_loaded_raw,
+        config_id="tpl-new",
+        name="New template",
+        enabled=True,
+        api_name="MACE WebComm",
+        owner="ops",
+        description="clone",
+        tags_text="vendor=mace",
+        protocol="http",
+        connector_json='{"type":"http_pull","base_url":"https://example.test","keep":true}',
+        auth_json='{"type":"basic","username":"env:U","password":"plainsecret"}',
+        request_json="{}",
+        response_json="{}",
+        provenance_json="{}",
+        capabilities_json='[{"id":"download_csv","kind":"pull_window","enabled":true}]',
+        credential_schema_json='{"type":"basic","required_fields":["username","password"]}',
+        transform_json='{"type":"mace_webcomm_csv","mappings":[],"extra":true}',
+        metadata_json='{"source":{"api_name":"MACE WebComm","tags":{"vendor":"mace"},"custom":"keep"},"other":1}',
+        version=1,
+    )
+    shell._ds_template_save(False, body)
+    saved = admin.created[-1]
+    assert saved["kind"] == "template"
+    assert saved["template_id"] is None
+    assert saved["instance_bindings"] == {}
+    assert saved["endpoint_config"]["connector"]["keep"] is True
+    assert saved["transform_config"]["extra"] is True
+    assert saved["metadata"]["source"]["custom"] == "keep"
+    assert saved["metadata"]["other"] == 1
+    assert "plainsecret" not in json.dumps(saved)
+    assert "username" not in saved["endpoint_config"]["auth"]
+    assert "password" not in saved["endpoint_config"]["auth"]
+
+
+def test_instance_from_template_stores_bindings_not_template_copy(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    tpl = admin.get_datasource("tpl-mace")
+    starter = shell._ds_instance_starter(tpl)
+    assert starter["template_id"] == "tpl-mace"
+    assert starter["endpoint_config"] == {}
+    assert starter["transform_config"] == {}
+
+    starter["config_id"] = "inst-a"
+    starter["name"] = "Site A"
+    starter["instance_bindings"] = {
+        "username": "cred:mace-basic:username",
+        "password": "cred:mace-basic:password",
+    }
+    starter["instance_overrides"] = {"endpoint": {"request": {"params": {"site": "A"}}}}
+    shell._ds_save(False, starter)
+    saved = admin.created[-1]
+    assert saved["kind"] == "instance"
+    assert saved["template_id"] == "tpl-mace"
+    assert saved["instance_bindings"]["password"] == "cred:mace-basic:password"
+    assert saved["instance_overrides"]["endpoint"]["request"]["params"]["site"] == "A"
+    assert saved["endpoint_config"] == {}
+    assert "plainsecret" not in json.dumps(saved)
+
+
+def test_credential_binding_is_write_only(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_save_credential("new-basic", "New basic", "basic", '{"username":"u","password":"plainsecret"}')
+    assert any(c["credential_id"] == "new-basic" for c in admin.saved_creds)
+    assert "plainsecret" not in shell._ds_notice
+    assert admin.created == [] and admin.updated == []
+    assert "plainsecret" not in json.dumps(admin.items)
+
+
+def test_safe_status_and_run_error_rendering(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    admin.datasource_status = lambda cid: {
+        "config_id": cid,
+        "kind": "instance",
+        "runnable": True,
+        "status": {"last_test_ok": False, "last_test_at": "2026-01-01T00:00:00+00:00", "last_test_summary": {"error": "bad ref"}, "last_error": "boom", "last_run_at": None},
+    }
+    admin.datasource_runs = lambda cid, limit=10: [
+        {"status": "failed", "trigger_source": "scheduler", "error": "run failed with plainsecret", "rows_fetched": 0, "records_loaded": 0}
+    ]
+    shell._ds_status("mace-a")
+    notice = shell._ds_notice
+    assert "kind=instance" in notice
+    assert "runnable=True" in notice
+    assert "bad ref" in notice
+    assert "boom" in notice
+    assert "scheduler" in notice
+    assert "run failed" in notice

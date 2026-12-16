@@ -58,8 +58,9 @@ class AdminClient:
             raise AdminApiError(502, "admin API returned invalid JSON") from exc
 
     # Datasources
-    def list_datasources(self) -> list[dict[str, Any]]:
-        payload = self._request("GET", "/admin/v1/datasources")
+    def list_datasources(self, kind: str | None = None) -> list[dict[str, Any]]:
+        params = {"kind": kind} if kind in {"template", "instance"} else None
+        payload = self._request("GET", "/admin/v1/datasources", params=params)
         items = payload.get("items") if isinstance(payload, dict) else None
         return items if isinstance(items, list) else []
 

@@ -55,3 +55,23 @@ def test_admin_client_lists_dataset_demands() -> None:
     finally:
         client.close()
 
+
+
+
+def test_admin_client_filters_datasources_by_kind() -> None:
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.params.get("kind"))
+        return httpx.Response(200, json={"items": [], "count": 0})
+
+    transport = httpx.MockTransport(handler)
+    client = AdminClient("http://admin", "tok")
+    client._client = httpx.Client(base_url="http://admin", transport=transport)
+    try:
+        client.list_datasources(kind="template")
+        client.list_datasources(kind="instance")
+        client.list_datasources(kind="bogus")
+    finally:
+        client.close()
+    assert seen == ["template", "instance", None]
