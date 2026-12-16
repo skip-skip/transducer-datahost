@@ -162,10 +162,13 @@ values.
 #### Adding and editing instances (Instances section)
 
 The **Instances** section is deliberately minimal: a searchable template
-selector (autocomplete), an **Add instance** button, and one clickable row per
-configured instance. Instance filters, template cards, the advanced JSON editor,
-credential listing, one-time test secrets, and per-row action buttons are no
-longer shown here.
+dropdown, an **Add instance** button, and one clickable row per configured
+instance. The dropdown lists all available templates (including disabled ones;
+a disabled template only blocks instance resolution) and shows its suggestions
+on focus with substring matching. Both the displayed label and the underlying
+template id can be used by Add. Instance filters, template cards, the advanced
+JSON editor, credential listing, one-time test secrets, and per-row action
+buttons are no longer shown here.
 
 Select a template (including the seeded `MACE WebComm` / `tpl-mace-webcomm` and
 `SolSat 5 / ROM RDIws` / `tpl-solsat-rdiws` templates) and click **Add instance**

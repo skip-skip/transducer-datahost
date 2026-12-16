@@ -3687,6 +3687,15 @@ def test_instances_section_is_minimal_and_owner_only(tmp_path) -> None:
         "instance_overrides": {},
         "status": {"last_test_ok": True, "last_test_at": "2026-02-02T00:00:00+00:00"},
     }
+    admin.items["tpl-disabled"] = {
+        "config_id": "tpl-disabled",
+        "name": "Disabled template",
+        "enabled": False,
+        "kind": "template",
+        "endpoint_config": {},
+        "transform_config": {},
+        "metadata": {},
+    }
     run_calls: list[str] = []
     admin.datasource_runs = lambda cid, limit=10: run_calls.append(cid) or []
     shell = _owner_shell(tmp_path, admin)
@@ -3701,7 +3710,11 @@ def test_instances_section_is_minimal_and_owner_only(tmp_path) -> None:
 
     selector = _find_view_widget(shell.view, "Template search")
     assert isinstance(selector, pn.widgets.AutocompleteInput)
-    assert set(selector.options.values()) == {"tpl-mace", "tpl-solsat-rdiws"}
+    assert set(selector.options.values()) == {"tpl-mace", "tpl-solsat-rdiws", "tpl-disabled"}
+    assert selector.min_characters == 0
+    assert selector.search_strategy == "includes"
+    assert selector.case_sensitive is False
+    assert selector.restrict is True
     assert _find_view_widget(shell.view, "Add instance") is not None
     assert len(_instance_rows(shell.view)) == 2
     assert run_calls == []
@@ -3750,6 +3763,18 @@ def test_add_instance_from_selected_template_creates_row(tmp_path) -> None:
     assert admin.created[0]["name"] == "New SolSat site"
     assert admin.created[0]["template_id"] == "tpl-solsat-rdiws"
     assert "New SolSat site" in _all_text(shell.view)
+
+
+def test_add_instance_accepts_template_label_from_dropdown(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._selected_page = "datasources"
+    shell._render()
+    selector = _find_view_widget(shell.view, "Template search")
+    selector.value = "MACE template (tpl-mace)"
+    _find_view_widget(shell.view, "Add instance").clicks += 1
+    assert shell._ds_add_template_id == "tpl-mace"
+    assert shell._ds_add_modal is not None
 
 
 def test_instance_row_click_opens_modal_prefilled(tmp_path) -> None:

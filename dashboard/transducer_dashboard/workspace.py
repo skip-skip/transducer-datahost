@@ -1991,22 +1991,30 @@ class DashboardShell:
         self, items: list[dict[str, Any]], templates: list[dict[str, Any]]
     ) -> pn.Column:
         """Minimal Instances view: a template picker, Add, and one row per instance."""
+        # Searchable dropdown: every available template is offered, including
+        # disabled ones (a disabled template only blocks instance resolution).
         tpl_options: dict[str, str] = {}
         for tpl in templates:
             tid = str(tpl.get("config_id") or "")
-            if tid and bool(tpl.get("enabled", True)):
+            if tid:
                 tpl_options[f"{tpl.get('name') or tid} ({tid})"] = tid
         template_select = pn.widgets.AutocompleteInput(
             name="Template search",
             options=tpl_options or {"(no templates available)": ""},
             value=next(iter(tpl_options.values()), ""),
             placeholder="Search templates...",
+            min_characters=0,
+            search_strategy="includes",
+            case_sensitive=False,
+            restrict=True,
             width=340,
         )
         add_btn = pn.widgets.Button(name="Add instance", button_type="primary", width=130)
 
         def _add_instance(_event: Any) -> None:
-            tid = str(template_select.value or "").strip()
+            raw = str(template_select.value or "").strip()
+            # Accept either the underlying id or the displayed label.
+            tid = tpl_options.get(raw, raw)
             if not tid:
                 self._ds_notice = "Select a template first."
                 self._render()
