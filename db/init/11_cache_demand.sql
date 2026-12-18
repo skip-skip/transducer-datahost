@@ -1,5 +1,5 @@
 -- 11_cache_demand.sql
--- Demand-controlled cache/materialization metadata (ticket 018, initial slice).
+-- Demand-controlled cache/materialization metadata (ticket 018, extended by ticket 035).
 \set ON_ERROR_STOP on
 BEGIN;
 
@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS cache.dataset_window (
     window_start          timestamptz NOT NULL,
     window_end            timestamptz NOT NULL,
     aggregation_method    text NOT NULL,
-    aggregation_window    jsonb NOT NULL DEFAULT '{}'::jsonb,
+    frame                 jsonb NOT NULL DEFAULT '{}'::jsonb,
+    window_spec           jsonb NOT NULL DEFAULT '{"window_days":1,"window_end_mode":"today","window_end_date":null}'::jsonb,
     job_key               text NOT NULL,
     active_ref            boolean NOT NULL DEFAULT true,
     stale                 boolean NOT NULL DEFAULT false,
@@ -33,6 +34,8 @@ CREATE TABLE IF NOT EXISTS cache.dataset_window (
     updated_at            timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT dataset_window_bounds_valid CHECK (window_end > window_start),
     CONSTRAINT dataset_window_job_key_not_blank CHECK (btrim(job_key) <> ''),
+    CONSTRAINT dataset_window_frame_is_object CHECK (jsonb_typeof(frame) = 'object'),
+    CONSTRAINT dataset_window_spec_is_object CHECK (jsonb_typeof(window_spec) = 'object'),
     CONSTRAINT dataset_window_unique UNIQUE (dataset_id, job_key)
 );
 
@@ -78,7 +81,8 @@ SELECT
     w.window_start,
     w.window_end,
     w.aggregation_method,
-    w.aggregation_window,
+    w.frame,
+    w.window_spec,
     w.job_key,
     w.active_ref,
     w.stale,

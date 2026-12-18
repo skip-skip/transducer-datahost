@@ -316,7 +316,14 @@ Rules:
   holds `enabled`, `refresh_interval_hours`, `aggregation_method`, `window_days`,
   `window_end_mode` (`today` or `fixed_date`), `window_end_date` (canonical
   `YYYY-MM-DD` or null), and `frame` (`size`/`unit`). Fixed-date mode requires a
-  date; today mode stores a null end date. Operations are ANDed in list order:
+  date; today mode stores a null end date. The coverage **window** is the N-day
+  data range the scheduler plans to pull; `frame` is the aggregation bucket size
+  inside that range and is metadata/plumbing only in this slice (no frame-based
+  materialization is computed). Defaults preserve current behavior: 1 day, `today`,
+  and a 1-hour frame. In `today` mode the window end is the UTC hour floor and
+  advances with time; in `fixed_date` mode the window is exact and deterministic
+  (`[selected day 00:00 UTC - (N-1) days, next day 00:00 UTC)`). Refresh cadence
+  remains a separate due-check policy. Operations are ANDed in list order:
   - `column_filter` stores `field`, `include`, and `exclude` lists; a row matches
     when its value is in `include` (when non-empty) and not in `exclude`.
   - `date_range` stores `field`, `start`, and `end` ISO timestamps; a row matches
@@ -836,5 +843,6 @@ Current (implemented):
 Planned/in-progress update (tickets 015-019):
 
 - Ticket 016 (implemented): dataset demand definitions now have a durable DB-backed control-plane table (`ingest.dataset_demand`) and admin API CRUD (`/admin/v1/dataset-demands`) for scheduler/planner use. This is the authoritative demand source.
+- Ticket 035 (implemented): sync now persists the coverage window spec and frame end-to-end; the planner/scheduler use the spec for deterministic windows and include both in bucket keys, run summaries, and cache metadata. Dashboard config remains the management surface and does not handle secrets.
 - Dashboard scenes/UI preferences remain file-backed for now; legacy JSON `state.datasets` remains UI-only/compat until ticket 019 wires UI to DB-backed demand.
 - Dataset-driven API pull planning/scheduling is backend/control-plane behavior; dashboard remains a management/visibility surface, not a secret-bearing API caller.

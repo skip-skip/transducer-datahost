@@ -30,10 +30,12 @@ class DbCacheStore:
         now = now or datetime.now(UTC)
         # stale_after: one refresh interval after window end; retire_after is policy-driven later.
         stale_after = None
+        frame = getattr(plan, "frame", None) or getattr(plan, "aggregation_window", None) or {}
+        window_spec = getattr(plan, "window_spec", None) or {}
         try:
             end = datetime.fromisoformat(plan.window["end"].replace("Z", "+00:00"))
-            # heuristic: stale after 2x window/cadence-ish; scheduler/GC policy can override.
-            hours = int((plan.aggregation_window or {}).get("size", 1)) if (plan.aggregation_window or {}).get("unit") == "hour" else 24
+            # heuristic: stale after 2x frame/cadence-ish; scheduler/GC policy can override.
+            hours = int((frame or {}).get("size", 1)) if (frame or {}).get("unit") == "hour" else 24
             stale_after = end + timedelta(hours=max(1, hours) * 2)
         except Exception:
             stale_after = now + timedelta(hours=24)
@@ -42,16 +44,17 @@ class DbCacheStore:
                 """
                 INSERT INTO cache.dataset_window (
                     dataset_id, source_id, capability_id, window_start, window_end,
-                    aggregation_method, aggregation_window, job_key, active_ref, stale,
+                    aggregation_method, frame, window_spec, job_key, active_ref, stale,
                     last_planned_at, stale_after, metadata, created_at, updated_at
-                ) VALUES (%s,%s,%s,%s::timestamptz,%s::timestamptz,%s,%s::jsonb,%s,true,false,%s,%s,%s::jsonb,%s,%s)
+                ) VALUES (%s,%s,%s,%s::timestamptz,%s::timestamptz,%s,%s::jsonb,%s::jsonb,%s,true,false,%s,%s,%s::jsonb,%s,%s)
                 ON CONFLICT (dataset_id, job_key) DO UPDATE SET
                     active_ref=true,
                     stale=false,
                     retired_at=NULL,
                     last_planned_at=EXCLUDED.last_planned_at,
                     aggregation_method=EXCLUDED.aggregation_method,
-                    aggregation_window=EXCLUDED.aggregation_window,
+                    frame=EXCLUDED.frame,
+                    window_spec=EXCLUDED.window_spec,
                     stale_after=COALESCE(cache.dataset_window.stale_after, EXCLUDED.stale_after),
                     updated_at=EXCLUDED.updated_at
                 """,
@@ -62,11 +65,17 @@ class DbCacheStore:
                     plan.window["start"],
                     plan.window["end"],
                     plan.aggregation_method,
-                    _json(plan.aggregation_window),
+                    _json(frame),
+                    _json(window_spec),
                     plan.job_key,
                     now,
                     stale_after,
-                    _json({"reason": plan.reason}),
+                    _json({
+                        "reason": plan.reason,
+                        "window_spec": window_spec,
+                        "frame": frame,
+                        "contributing_dataset_ids": list(getattr(plan, "contributing_dataset_ids", None) or []),
+                    }),
                     now,
                     now,
                 ),

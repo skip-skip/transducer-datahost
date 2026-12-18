@@ -70,7 +70,10 @@ def _payload(**overrides):
         "target_capability_id": "download_window",
         "refresh_interval_hours": 1,
         "aggregation_method": "mean",
-        "aggregation_window": {"size": 1, "unit": "hour"},
+        "window_days": 1,
+        "window_end_mode": "today",
+        "window_end_date": None,
+        "frame": {"size": 1, "unit": "hour"},
         "filter_definition": [
             {"field": "location_code", "op": "eq", "value": "SC-2560"},
             {"field": "parameter", "op": "eq", "value": "LEVEL"},
@@ -84,8 +87,19 @@ def test_validate_dataset_demand_payload_ok():
     rec = validate_dataset_demand_payload(_payload(), config_store=FakeConfigStore(FakeCfg()))
     assert rec.dataset_id == "ds-level-hourly"
     assert rec.refresh_interval_hours == 1
-    assert rec.aggregation_window["unit"] == "hour"
+    assert rec.frame["unit"] == "hour"
+    assert rec.aggregation_window["unit"] == "hour"  # compat alias
+    assert rec.window_days == 1
+    assert rec.window_end_mode == "today"
     assert rec.filter_definition[0]["field"] == "location_code"
+
+
+def test_validate_accepts_legacy_aggregation_window_as_frame():
+    payload = _payload()
+    payload.pop("frame", None)
+    payload["aggregation_window"] = {"size": 15, "unit": "minute"}
+    rec = validate_dataset_demand_payload(payload, config_store=FakeConfigStore(FakeCfg()))
+    assert rec.frame == {"size": 15, "unit": "minute"}
 
 
 def test_validate_rejects_non_hour_increment():
@@ -100,10 +114,19 @@ def test_validate_rejects_bad_aggregation_method():
     assert "aggregation_method" in str(exc.value)
 
 
-def test_validate_rejects_bad_window_unit():
+def test_validate_rejects_bad_frame_unit():
     with pytest.raises(ConfigError) as exc:
-        validate_dataset_demand_payload(_payload(aggregation_window={"size": 5, "unit": "week"}))
-    assert "aggregation_window.unit" in str(exc.value)
+        validate_dataset_demand_payload(_payload(frame={"size": 5, "unit": "week"}))
+    assert "frame.unit" in str(exc.value)
+
+
+def test_validate_rejects_bad_window_spec():
+    with pytest.raises(ConfigError):
+        validate_dataset_demand_payload(_payload(window_days=0))
+    with pytest.raises(ConfigError):
+        validate_dataset_demand_payload(_payload(window_end_mode="fixed_date", window_end_date=None))
+    with pytest.raises(ConfigError):
+        validate_dataset_demand_payload(_payload(window_end_mode="today", window_end_date="2026-01-01"))
 
 
 def test_validate_rejects_noncanonical_filter_field():

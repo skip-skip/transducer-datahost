@@ -182,19 +182,21 @@ def run_demand_scheduler_once(
             source_id=plan.source_id,
             capability_id=plan.capability_id,
             aggregation_method=plan.aggregation_method,
-            aggregation_window=plan.aggregation_window,
+            frame=plan.frame,
+            window_spec=plan.window_spec,
         )
         last = _last_success_for_bucket(conn, config_id=plan.source_id, bucket_identity=bucket_identity)
-        from .demand_planner import is_due, window_for_hourly_cadence, make_bucket_job_key
+        from .demand_planner import is_due, window_for_spec, make_bucket_job_key
         refresh_hours = max(1, int(plan.refresh_interval_hours or 1))
-        window = window_for_hourly_cadence(now=now, refresh_interval_hours=refresh_hours)
+        window = window_for_spec(now=now, **(plan.window_spec or {}))
         due = is_due(now=now, refresh_interval_hours=refresh_hours, last_success_at=last)
         job_key = make_bucket_job_key(
             source_id=plan.source_id,
             capability_id=plan.capability_id,
             window=window,
             aggregation_method=plan.aggregation_method,
-            aggregation_window=plan.aggregation_window,
+            frame=plan.frame,
+            window_spec=plan.window_spec,
         )
         plan = PlannedPull(
             job_key=job_key,
@@ -203,7 +205,8 @@ def run_demand_scheduler_once(
             capability_id=plan.capability_id,
             window=window,
             aggregation_method=plan.aggregation_method,
-            aggregation_window=plan.aggregation_window,
+            frame=plan.frame,
+            window_spec=plan.window_spec,
             due=due,
             reason="due" if due else "not_due",
             refresh_interval_hours=refresh_hours,
@@ -241,7 +244,8 @@ def run_demand_scheduler_once(
                 capability_id=plan.capability_id,
                 window=plan.window,
                 aggregation_method=plan.aggregation_method,
-                aggregation_window=plan.aggregation_window,
+                frame=plan.frame,
+                window_spec=plan.window_spec,
                 due=plan.due,
                 reason=plan.reason,
                 refresh_interval_hours=plan.refresh_interval_hours,
@@ -285,7 +289,9 @@ def run_demand_scheduler_once(
             "contributing_dataset_count": len(plan.contributing_dataset_ids or []),
             "capability_id": plan.capability_id,
             "aggregation_method": plan.aggregation_method,
-            "aggregation_window": plan.aggregation_window,
+            "frame": plan.frame,
+            "aggregation_window": plan.frame,  # compat
+            "window_spec": plan.window_spec,
             "refresh_interval_hours": plan.refresh_interval_hours,
             "window": plan.window,
         }
@@ -297,7 +303,9 @@ def run_demand_scheduler_once(
                     "dataset_ids": list(plan.contributing_dataset_ids or []),
                     "capability_id": plan.capability_id,
                     "aggregation_method": plan.aggregation_method,
-                    "aggregation_window": plan.aggregation_window,
+                    "frame": plan.frame,
+                    "aggregation_window": plan.frame,  # compat
+                    "window_spec": plan.window_spec,
                 },
             }
             result = run_load_source(

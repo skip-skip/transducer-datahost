@@ -53,7 +53,13 @@ class DatasetDemandIn(BaseModel):
     target_capability_id: str
     refresh_interval_hours: int
     aggregation_method: str
-    aggregation_window: dict[str, Any]
+    # Window spec (ticket 035)
+    window_days: int = 1
+    window_end_mode: str = "today"
+    window_end_date: str | None = None
+    # Frame (canonical). Legacy aggregation_window accepted for compat.
+    frame: dict[str, Any] | None = None
+    aggregation_window: dict[str, Any] | None = None
     filter_definition: list[dict[str, Any]] = Field(default_factory=list)
     freshness_policy: dict[str, Any] = Field(default_factory=dict)
     retention_policy: dict[str, Any] = Field(default_factory=dict)
@@ -432,7 +438,7 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
         # Read-only visibility: demand + last datasource run/state + latest cache window.
         sql = (
             "SELECT d.dataset_id, d.name, d.enabled, d.target_source_id, d.target_capability_id, "
-            "d.refresh_interval_hours, d.aggregation_method, d.aggregation_window, d.filter_definition, "
+            "d.refresh_interval_hours, d.aggregation_method, d.window_days, d.window_end_mode, d.window_end_date, d.frame, d.filter_definition, "
             "s.last_success_at, s.last_error_at, s.last_error, s.last_run_at, "
             "w.last_refreshed_at, w.window_start, w.window_end, w.stale, w.retired_at, w.active_ref "
             "FROM ingest.dataset_demand d "
@@ -446,19 +452,23 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
             rows = cur.fetchall()
         items = []
         for r in rows:
+            frame = r[11] or {}
             items.append({
                 "dataset_id": r[0], "name": r[1], "enabled": r[2], "target_source_id": r[3], "target_capability_id": r[4],
-                "refresh_interval_hours": r[5], "aggregation_method": r[6], "aggregation_window": r[7], "filter_definition": r[8],
-                "last_success_at": r[9].isoformat() if r[9] else None,
-                "last_error_at": r[10].isoformat() if r[10] else None,
-                "last_error": r[11],
-                "last_run_at": r[12].isoformat() if r[12] else None,
-                "last_materialized_at": r[13].isoformat() if r[13] else None,
-                "last_window_start": r[14].isoformat() if r[14] else None,
-                "last_window_end": r[15].isoformat() if r[15] else None,
-                "stale": r[16],
-                "retired_at": r[17].isoformat() if r[17] else None,
-                "active_ref": r[18],
+                "refresh_interval_hours": r[5], "aggregation_method": r[6],
+                "window_days": r[7], "window_end_mode": r[8], "window_end_date": r[9].isoformat() if r[9] else None,
+                "frame": frame, "aggregation_window": frame,  # compat alias
+                "filter_definition": r[12],
+                "last_success_at": r[13].isoformat() if r[13] else None,
+                "last_error_at": r[14].isoformat() if r[14] else None,
+                "last_error": r[15],
+                "last_run_at": r[16].isoformat() if r[16] else None,
+                "last_materialized_at": r[17].isoformat() if r[17] else None,
+                "last_window_start": r[18].isoformat() if r[18] else None,
+                "last_window_end": r[19].isoformat() if r[19] else None,
+                "stale": r[20],
+                "retired_at": r[21].isoformat() if r[21] else None,
+                "active_ref": r[22],
             })
         return {"items": items, "count": len(items)}
 

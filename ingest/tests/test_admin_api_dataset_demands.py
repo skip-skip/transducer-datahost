@@ -131,7 +131,10 @@ class FakeDemandStore:
                 'target_capability_id': 'download_window',
                 'refresh_interval_hours': int(sync.get('refresh_interval_hours',1)),
                 'aggregation_method': str(sync.get('aggregation_method','mean')),
-                'aggregation_window': sync.get('aggregation_window', {'size':1,'unit':'hour'}),
+                'window_days': sync.get('window_days', 1),
+                'window_end_mode': sync.get('window_end_mode', 'today'),
+                'window_end_date': sync.get('window_end_date'),
+                'frame': sync.get('frame', sync.get('aggregation_window', {'size':1,'unit':'hour'})),
                 'filter_definition': [],
             }, config_store=config_store)
             upserted.append(self.upsert(rec, actor=actor).to_api_dict())
@@ -193,7 +196,15 @@ def test_dataset_demand_sync(monkeypatch):
         "dataset_id": "ds1",
         "name": "DS1",
         "sources": ["mace-example"],
-        "sync": {"enabled": True, "refresh_interval_hours": 2, "aggregation_method": "max", "aggregation_window": {"size": 15, "unit": "minute"}},
+        "sync": {
+            "enabled": True,
+            "refresh_interval_hours": 2,
+            "aggregation_method": "max",
+            "window_days": 3,
+            "window_end_mode": "fixed_date",
+            "window_end_date": "2026-01-02",
+            "frame": {"size": 15, "unit": "minute"},
+        },
     }
     r = client.post("/admin/v1/dataset-demands/sync", json=payload, headers=headers)
     assert r.status_code == 200
@@ -203,6 +214,11 @@ def test_dataset_demand_sync(monkeypatch):
     assert body["upserted"][0]["target_source_id"] == "mace-example"
     assert body["upserted"][0]["refresh_interval_hours"] == 2
     assert body["upserted"][0]["aggregation_method"] == "max"
+    assert body["upserted"][0]["window_days"] == 3
+    assert body["upserted"][0]["window_end_mode"] == "fixed_date"
+    assert body["upserted"][0]["window_end_date"] == "2026-01-02"
+    assert body["upserted"][0]["frame"] == {"size": 15, "unit": "minute"}
+    assert body["upserted"][0]["aggregation_window"] == {"size": 15, "unit": "minute"}
 
     # idempotent
     r = client.post("/admin/v1/dataset-demands/sync", json=payload, headers=headers)
@@ -231,7 +247,7 @@ def test_dataset_demand_sync_rejects_unknown_source(monkeypatch):
         "dataset_id": "ds1",
         "name": "DS1",
         "sources": ["missing-source"],
-        "sync": {"enabled": True, "refresh_interval_hours": 1, "aggregation_method": "mean", "aggregation_window": {"size": 1, "unit": "hour"}},
+        "sync": {"enabled": True, "refresh_interval_hours": 1, "aggregation_method": "mean", "window_days": 1, "window_end_mode": "today", "frame": {"size": 1, "unit": "hour"}},
     }
     r = client.post("/admin/v1/dataset-demands/sync", json=payload, headers=headers)
     assert r.status_code == 400
