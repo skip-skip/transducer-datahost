@@ -18,6 +18,7 @@ from .state import (
     default_dataset_sync,
     normalize_dataset_sources,
     normalize_dataset_sync,
+    validate_dataset_sync,
     validate_state,
 )
 
@@ -70,7 +71,11 @@ def get_dataset(state: dict[str, Any], dataset_id: str) -> dict[str, Any]:
     return dataset
 
 
-def create_dataset(state: dict[str, Any], name: str | None = None) -> dict[str, Any]:
+def create_dataset(
+    state: dict[str, Any],
+    name: str | None = None,
+    sync: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if name is None:
         cleaned = next_dataset_name(state)
     else:
@@ -78,13 +83,22 @@ def create_dataset(state: dict[str, Any], name: str | None = None) -> dict[str, 
             raise DatasetError("dataset name must not be blank")
         cleaned = name.strip()
 
+    if sync is None:
+        normalized_sync = default_dataset_sync()
+    else:
+        try:
+            normalized_sync = normalize_dataset_sync(sync)
+            validate_dataset_sync(normalized_sync)
+        except StateError as exc:
+            raise DatasetError(str(exc)) from exc
+
     now = _now()
     dataset = {
         "id": new_id("ds"),
         "name": cleaned,
         "operations": [],
         "sources": [],
-        "sync": default_dataset_sync(),
+        "sync": normalized_sync,
         "created_at": now,
         "updated_at": now,
     }

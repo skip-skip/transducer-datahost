@@ -311,9 +311,12 @@ Rules:
   and selected dataset are stored per token label under `ui`. The settings drawer
   collapse state and unpublished figure drafts are session-only and are not persisted.
 - `datasets` are shared between every valid read token. Each dataset stores `id`,
-  `name`, `operations`, `created_at`, and `updated_at`. A dataset is a saved
-  definition over the read API's readings, not a copied row set. Operations are
-  ANDed in list order:
+  `name`, `operations`, `sources`, `sync`, `created_at`, and `updated_at`. A dataset
+  is a saved definition over the read API's readings, not a copied row set. `sync`
+  holds `enabled`, `refresh_interval_hours`, `aggregation_method`, `window_days`,
+  `window_end_mode` (`today` or `fixed_date`), `window_end_date` (canonical
+  `YYYY-MM-DD` or null), and `frame` (`size`/`unit`). Fixed-date mode requires a
+  date; today mode stores a null end date. Operations are ANDed in list order:
   - `column_filter` stores `field`, `include`, and `exclude` lists; a row matches
     when its value is in `include` (when non-empty) and not in `exclude`.
   - `date_range` stores `field`, `start`, and `end` ISO timestamps; a row matches
@@ -323,11 +326,12 @@ Rules:
 - Figure and scene IDs are UUIDs because there is no database identity column.
   Dataset IDs are UUIDs for the same reason.
 
-A version 4/5 state document is migrated additively to version 6 on first load
-(scenes preserved; `datasets` and new dataset UI/default fields added). Version
-1/2/3 documents are archived as `state.v1.json` / `state.v2.json` / `state.v3.json`
-and replaced with a fresh empty version 6 document. No settings from any archive
-are imported into the shared scenes; they can only be recreated by hand.
+A version 4/5/6 state document is migrated additively to version 7 on first load
+(scenes preserved; datasets gain window/frame sync fields and drop legacy
+`aggregation_window`). Version 1/2/3 documents are archived as `state.v1.json` /
+`state.v2.json` / `state.v3.json` and replaced with a fresh empty version 7
+document. No settings from any archive are imported into the shared scenes; they
+can only be recreated by hand.
 
 Write safety:
 
@@ -535,8 +539,14 @@ The selected page and selected dataset are persisted per token label
 - Each row shows the dataset name as a link, its operation count, its reference
   count, a `Delete` control, and a `Download` control. Rows are ordered by the
   shared `datasets` list order.
-- `+ Add dataset` creates a dataset with a default generated name, persists it,
-  selects it, and opens its detail page.
+- The `Add dataset` header control and `Create dataset` form control both use the
+  same creation form. The form captures the name (blank means a generated name)
+  and prefilled sync settings: window length, window end mode, end date (enabled
+  and required only for fixed-date mode), refresh hours, aggregation method,
+  frame size, and frame unit. Creation persists those settings, selects the new
+  dataset, opens its detail page, and triggers the inferred-demand sync with the
+  same sync payload. Invalid combinations (for example, fixed-date mode with no
+  date) are rejected inline with a non-secret error.
 - Clicking a dataset name opens its detail page (see below). The list is hidden
   while a dataset is open, and a back control returns to the list.
 - `Delete` takes two clicks (delete, then `Confirm`), matching scene and figure
@@ -550,8 +560,11 @@ Dataset detail page (ordered sections):
    admin API options, labeled `name (config_id)`, value = instance config ID).
    Empty selection is valid and means no scheduled pulls for this dataset.
 2. **Sync Settings**: universal settings applied to all selected sources for the
-   dataset: refresh interval (hours, 1-hour increments), aggregation method,
-   aggregation window size, and aggregation window unit.
+   dataset: window length (days), window end (`Today (sliding)` or `Fixed date`),
+   end date (active/required only for fixed-date mode), refresh interval (hours,
+   1-hour increments), aggregation method, frame size, and frame unit. Edits save
+   immediately and trigger the inferred-demand sync with the full sync payload;
+   switching to fixed-date mode stays local until a date is selected.
 3. **Filters** (bottom): existing dataset operations (`column_filter`,
    `date_range`, `value_range`) applied downstream to canonical DB/cache data
    after materialization. Filters do not create upstream pull filters.

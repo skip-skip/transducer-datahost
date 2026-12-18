@@ -182,3 +182,46 @@ def test_update_sources_and_sync_preserve_operations_and_validate() -> None:
     with pytest.raises(datasets.DatasetError, match="window_end_date is required"):
         datasets.update_sync(state, ds["id"], {"window_end_mode": "fixed_date", "window_end_date": None})
     assert ds["sync"]["window_end_mode"] == "fixed_date"
+
+
+def test_create_dataset_accepts_window_and_frame_sync_settings() -> None:
+    state = make_state()
+    ds = datasets.create_dataset(
+        state,
+        "Windowed",
+        {
+            "refresh_interval_hours": 6,
+            "aggregation_method": "sum",
+            "window_days": 14,
+            "window_end_mode": "fixed_date",
+            "window_end_date": "2026-08-01",
+            "frame": {"size": 15, "unit": "minute"},
+        },
+    )
+
+    assert ds["sync"] == {
+        "enabled": True,
+        "refresh_interval_hours": 6,
+        "aggregation_method": "sum",
+        "window_days": 14,
+        "window_end_mode": "fixed_date",
+        "window_end_date": "2026-08-01",
+        "frame": {"size": 15, "unit": "minute"},
+    }
+    assert state["datasets"] == [ds]
+
+
+def test_create_dataset_rejects_invalid_window_sync_without_mutating_state() -> None:
+    state = make_state()
+
+    with pytest.raises(datasets.DatasetError, match="window_end_date is required"):
+        datasets.create_dataset(
+            state,
+            "Bad fixed window",
+            {"window_end_mode": "fixed_date", "window_end_date": None},
+        )
+    with pytest.raises(datasets.DatasetError, match="window_days must be at least 1"):
+        datasets.create_dataset(state, "Bad window length", {"window_days": 0})
+
+    assert state["datasets"] == []
+

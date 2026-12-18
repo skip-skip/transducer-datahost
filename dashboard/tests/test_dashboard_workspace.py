@@ -296,6 +296,7 @@ def test_the_rail_overrides_the_panel_minimum_width(tmp_path) -> None:
 
 class FakeAdminClient:
     def __init__(self) -> None:
+        self.dataset_sync_calls: list[dict[str, Any]] = []
         self.items: dict[str, dict[str, Any]] = {
             "mace-a": {
                 "config_id": "mace-a",
@@ -452,6 +453,9 @@ class FakeAdminClient:
 
     def list_dataset_demands(self): return []
     def list_dataset_demand_status(self): return []
+    def sync_dataset_demands(self, body):
+        self.dataset_sync_calls.append(body)
+        return {"dataset_id": body.get("dataset_id"), "upserted": [], "deleted_count": 0}
 
 
 def _all_text(obj: Any) -> str:
@@ -3502,14 +3506,21 @@ def test_owner_datasets_page_renders_sources_sync_filters_sections(tmp_path) -> 
     assert "Sync Settings" in text
     assert "Filters" in text
     assert "API endpoint instances" in text
+    assert "Window length (days)" in text
+    assert "Window end" in text
+    assert "End date" in text
     assert "Refresh (hours)" in text
     assert "Aggregation method" in text
-    assert "Window size" in text
-    assert "Window unit" in text
+    assert "Frame size" in text
+    assert "Frame unit" in text
     assert "Demand-driven API pulls" not in text
     assert "Create / update dataset demand" not in text
     assert "dataset demand" not in text.lower()
-    assert text.find("Sources") < text.find("Sync Settings") < text.find("Filters")
+    sources_heading = "<h3 style='margin:0 0 0.25rem 0;'>Sources</h3>"
+    sync_heading = "<h3 style='margin:0 0 0.25rem 0;'>Sync Settings</h3>"
+    filters_heading = "<h3 style='margin:0 0 0.25rem 0;'>Filters</h3>"
+    assert sources_heading in text and sync_heading in text and filters_heading in text
+    assert text.find(sources_heading) < text.find(sync_heading) < text.find(filters_heading)
 
 
 def test_dataset_sources_multichoice_persists_instance_ids(tmp_path) -> None:
@@ -3550,6 +3561,148 @@ def test_dataset_sync_settings_persist(tmp_path) -> None:
         "frame": {"size": 15, "unit": "minute"},
     }
     assert "aggregation_window" not in stored["sync"]
+
+
+def test_datasets_page_creation_form_exposes_window_and_frame_controls(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.page_selector.value = "datasets"
+
+    text = _all_text(shell.view)
+    for label in (
+        "Create dataset",
+        "Window length (days)",
+        "Window end",
+        "End date",
+        "Refresh (hours)",
+        "Aggregation method",
+        "Frame size",
+        "Frame unit",
+    ):
+        assert label in text
+
+    assert shell.dataset_create_end_mode.value == "Today (sliding)"
+    assert shell.dataset_create_end_date.disabled is True
+    assert shell.dataset_create_end_date.value is None
+    assert shell.dataset_create_window_days.value == 1
+    assert shell.dataset_create_refresh_hours.value == 1
+    assert shell.dataset_create_frame_size.value == 1
+    assert shell.dataset_create_frame_unit.value == "hour"
+
+
+def test_dataset_creation_form_persists_sync_and_sends_demand_sync(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell.page_selector.value = "datasets"
+
+    shell.dataset_create_name.value = "Windowed"
+    shell.dataset_create_window_days.value = 14
+    shell.dataset_create_end_mode.value = "Fixed date"
+    assert shell.dataset_create_end_date.disabled is False
+    shell.dataset_create_end_date.value = date(2026, 8, 1)
+    shell.dataset_create_refresh_hours.value = 6
+    shell.dataset_create_aggregation.value = "sum"
+    shell.dataset_create_frame_size.value = 15
+    shell.dataset_create_frame_unit.value = "minute"
+
+    shell._on_add_dataset()
+
+    assert shell.selected_dataset_id is not None
+    stored = next(
+        d for d in shell.store.load()["datasets"] if d["id"] == shell.selected_dataset_id
+    )
+    assert stored["name"] == "Windowed"
+    assert stored["sync"] == {
+        "enabled": True,
+        "refresh_interval_hours": 6,
+        "aggregation_method": "sum",
+        "window_days": 14,
+        "window_end_mode": "fixed_date",
+        "window_end_date": "2026-08-01",
+        "frame": {"size": 15, "unit": "minute"},
+    }
+    assert admin.dataset_sync_calls[-1]["sync"] == stored["sync"]
+
+
+def test_dataset_creation_requires_end_date_only_for_fixed_mode(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.page_selector.value = "datasets"
+
+    shell.dataset_create_name.value = "No date"
+    shell.dataset_create_end_mode.value = "Fixed date"
+    assert shell.dataset_create_end_date.disabled is False
+
+    shell._on_add_dataset()
+    assert store.load()["datasets"] == []
+    assert "end date is required" in _all_text(shell.notice).lower()
+    assert "end date is required" in (shell.dataset_create_error.object or "").lower()
+
+    shell.dataset_create_end_mode.value = "Today (sliding)"
+    assert shell.dataset_create_end_date.disabled is True
+    assert shell.dataset_create_end_date.value is None
+
+    shell._on_add_dataset()
+    created = store.load()["datasets"]
+    assert len(created) == 1
+    assert created[0]["sync"]["window_end_mode"] == "today"
+    assert created[0]["sync"]["window_end_date"] is None
+
+
+def test_dataset_detail_sync_settings_persist_window_end_and_frame(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Detail")
+    assert ds is not None
+    did = ds["id"]
+
+    assert shell.dataset_sync_window_days is not None
+    assert shell.dataset_sync_end_mode.value == "Today (sliding)"
+    assert shell.dataset_sync_end_date.disabled is True
+
+    shell.dataset_sync_window_days.value = 7
+    shell.dataset_sync_end_mode.value = "Fixed date"
+    assert shell.dataset_sync_end_date.disabled is False
+    shell.dataset_sync_end_date.value = date(2026, 9, 2)
+    shell.dataset_sync_refresh_hours.value = 3
+    shell.dataset_sync_aggregation.value = "max"
+    shell.dataset_sync_frame_size.value = 15
+    shell.dataset_sync_frame_unit.value = "minute"
+
+    stored = next(d for d in shell.store.load()["datasets"] if d["id"] == did)
+    assert stored["sync"]["window_days"] == 7
+    assert stored["sync"]["window_end_mode"] == "fixed_date"
+    assert stored["sync"]["window_end_date"] == "2026-09-02"
+    assert stored["sync"]["refresh_interval_hours"] == 3
+    assert stored["sync"]["aggregation_method"] == "max"
+    assert stored["sync"]["frame"] == {"size": 15, "unit": "minute"}
+    assert admin.dataset_sync_calls[-1]["sync"] == stored["sync"]
+
+
+def test_dataset_detail_mode_switch_clears_date_when_returning_to_today(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Mode")
+    assert ds is not None
+    did = ds["id"]
+
+    shell.dataset_sync_end_mode.value = "Fixed date"
+    assert shell.dataset_sync_end_date.disabled is False
+    assert "end date is required" in (shell.dataset_sync_message.object or "").lower()
+    stored = next(d for d in store.load()["datasets"] if d["id"] == did)
+    assert stored["sync"]["window_end_mode"] == "today"  # not persisted without a date
+
+    shell.dataset_sync_end_date.value = date(2026, 9, 2)
+    stored = next(d for d in store.load()["datasets"] if d["id"] == did)
+    assert stored["sync"]["window_end_mode"] == "fixed_date"
+    assert stored["sync"]["window_end_date"] == "2026-09-02"
+    assert shell.dataset_sync_end_date.disabled is False
+
+    shell.dataset_sync_end_mode.value = "Today (sliding)"
+    assert shell.dataset_sync_end_date.disabled is True
+    assert shell.dataset_sync_end_date.value is None
+    stored = next(d for d in store.load()["datasets"] if d["id"] == did)
+    assert stored["sync"]["window_end_mode"] == "today"
+    assert stored["sync"]["window_end_date"] is None
 
 
 def test_api_endpoints_page_shows_templates_and_instances_to_owner_only(tmp_path) -> None:

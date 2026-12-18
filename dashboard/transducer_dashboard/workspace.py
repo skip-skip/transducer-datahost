@@ -92,6 +92,8 @@ from .read_client import ReadApiError, ReadClient
 from .settings import DashboardSettings
 from .state import (
     AGGREGATIONS,
+    AGGREGATION_WINDOWS,
+    DATASET_AGGREGATIONS,
     GRID_COLUMNS,
     GRID_ROW_HEIGHT,
     GRID_ROWS,
@@ -104,6 +106,7 @@ from .state import (
     PAGES,
     StateError,
     StateStore,
+    default_dataset_sync,
     normalize_chart_settings,
     validate_chart_settings,
     validate_figure_date_range,
@@ -138,6 +141,55 @@ DATASET_READING_FIELDS = [
 DATASET_COLUMN_FILTER_FIELDS = DATASET_READING_FIELDS
 DATASET_DATE_FIELDS = ["ts", "ts_utc", "download_time"]
 DATASET_VALUE_FIELDS = ["value"]
+DATASET_END_MODE_OPTIONS = {
+    "Today (sliding)": "today",
+    "Fixed date": "fixed_date",
+}
+DATASET_END_MODE_LABELS = {
+    value: label for label, value in DATASET_END_MODE_OPTIONS.items()
+}
+
+
+def _dataset_end_mode_value(label: Any) -> str:
+    """Return the state value for a visible label or an already-normalized value."""
+
+    text = str(label)
+    if text in DATASET_END_MODE_LABELS:
+        return text
+    return DATASET_END_MODE_OPTIONS.get(text, "today")
+
+
+def _dataset_end_mode_label(value: Any) -> str:
+    """Translate a state window-end value into its visible label."""
+
+    return DATASET_END_MODE_LABELS.get(str(value), "Today (sliding)")
+
+
+def _dataset_end_date_value(raw: Any) -> str | None:
+    """Return a canonical YYYY-MM-DD value for state, or None for no date."""
+
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, datetime):
+        raw = raw.date()
+    if isinstance(raw, date):
+        return raw.isoformat()
+    if isinstance(raw, str):
+        parsed = date.fromisoformat(raw)
+        if parsed.isoformat() != raw:
+            raise ValueError("End date must be YYYY-MM-DD")
+        return parsed.isoformat()
+    raise ValueError("End date must be a valid date")
+
+
+def _dataset_date_picker_value(raw: Any) -> date | None:
+    """Return a DatePicker value for a canonical state date string."""
+
+    try:
+        value = _dataset_end_date_value(raw)
+    except ValueError:
+        return None
+    return date.fromisoformat(value) if value is not None else None
 
 SHELL_CSS = """
 .td-shell { background: #f5f6f8; }
@@ -600,6 +652,25 @@ class DashboardShell:
         self._dial_open = False
         self._legend_delete_confirm_id: str | None = None
         self._dataset_delete_confirm_id: str | None = None
+        # Dataset creation form widgets, refreshed with the datasets list page.
+        self.dataset_create_name: pn.widgets.TextInput | None = None
+        self.dataset_create_window_days: pn.widgets.IntInput | None = None
+        self.dataset_create_end_mode: pn.widgets.Select | None = None
+        self.dataset_create_end_date: pn.widgets.DatePicker | None = None
+        self.dataset_create_refresh_hours: pn.widgets.IntInput | None = None
+        self.dataset_create_aggregation: pn.widgets.Select | None = None
+        self.dataset_create_frame_size: pn.widgets.IntInput | None = None
+        self.dataset_create_frame_unit: pn.widgets.Select | None = None
+        self.dataset_create_error: pn.pane.HTML | None = None
+        # Dataset detail Sync Settings widgets, refreshed with the detail page.
+        self.dataset_sync_window_days: pn.widgets.IntInput | None = None
+        self.dataset_sync_end_mode: pn.widgets.Select | None = None
+        self.dataset_sync_end_date: pn.widgets.DatePicker | None = None
+        self.dataset_sync_refresh_hours: pn.widgets.IntInput | None = None
+        self.dataset_sync_aggregation: pn.widgets.Select | None = None
+        self.dataset_sync_frame_size: pn.widgets.IntInput | None = None
+        self.dataset_sync_frame_unit: pn.widgets.Select | None = None
+        self.dataset_sync_message: pn.pane.HTML | None = None
         # Channels the read API says the linked figure actually produces. Keyed
         # by figure and settings so a mapping change asks the API again.
         self._legend_channel_support: dict[tuple[str, tuple[Any, ...]], tuple[str, ...]] = {}
@@ -1653,6 +1724,11 @@ class DashboardShell:
             f'<p class="{css}" data-seq="{self._notice_seq}">{html.escape(message)}</p>'
         )
         self.notice.visible = True
+
+    def _show_notice(self, message: str, level: str = "error") -> None:
+        """Show a dataset notice. ``level`` accepts ``"error"`` or ``"info"``."""
+
+        self._notify(message, error=level == "error")
 
     def _clear_notice(self) -> None:
         self.notice.object = ""
@@ -3370,14 +3446,98 @@ class DashboardShell:
 
     # -- dataset actions ---------------------------------------------------
 
-    def _on_add_dataset(self, event: Any = None) -> None:
-        self.create_dataset()
+    def _set_dataset_form_error(self, message: str) -> None:
+        error = self.dataset_create_error
+        if error is not None:
+            error.object = (
+                "<p style='margin:0;color:#a11616;'>"
+                f"{html.escape(message)}</p>"
+            )
+            error.visible = True
+        self._show_notice(message)
 
-    def create_dataset(self, name: str | None = None) -> dict[str, Any] | None:
+    def _dataset_create_form_sync(self) -> dict[str, Any] | None:
+        """Read the creation form, returning state-ready sync settings."""
+
+        name = self.dataset_create_name
+        window_days = self.dataset_create_window_days
+        end_mode = self.dataset_create_end_mode
+        end_date = self.dataset_create_end_date
+        refresh = self.dataset_create_refresh_hours
+        aggregation = self.dataset_create_aggregation
+        frame_size = self.dataset_create_frame_size
+        frame_unit = self.dataset_create_frame_unit
+        if any(
+            widget is None
+            for widget in (
+                name,
+                window_days,
+                end_mode,
+                end_date,
+                refresh,
+                aggregation,
+                frame_size,
+                frame_unit,
+            )
+        ):
+            # Form not rendered yet (e.g. a direct create_dataset() call).
+            return default_dataset_sync()
+
+        assert window_days is not None and refresh is not None
+        assert end_mode is not None and end_date is not None
+        assert aggregation is not None and frame_size is not None and frame_unit is not None
+
+        try:
+            days = int(window_days.value or 1)
+            hours = int(refresh.value or 1)
+            size = int(frame_size.value or 1)
+            mode = _dataset_end_mode_value(end_mode.value)
+            selected_date = _dataset_end_date_value(end_date.value)
+        except (TypeError, ValueError):
+            self._set_dataset_form_error(
+                "Enter valid window length, refresh, frame size, and end date."
+            )
+            return None
+
+        if days < 1 or hours < 1 or size < 1:
+            self._set_dataset_form_error(
+                "Window length, refresh, and frame size must be at least 1."
+            )
+            return None
+        if mode == "fixed_date" and selected_date is None:
+            self._set_dataset_form_error("End date is required for fixed-date mode.")
+            return None
+        if mode == "today":
+            selected_date = None
+
+        return {
+            "enabled": True,
+            "refresh_interval_hours": hours,
+            "aggregation_method": str(aggregation.value or "mean"),
+            "window_days": days,
+            "window_end_mode": mode,
+            "window_end_date": selected_date,
+            "frame": {"size": size, "unit": str(frame_unit.value or "hour")},
+        }
+
+    def _on_add_dataset(self, event: Any = None) -> None:
+        sync = self._dataset_create_form_sync()
+        if sync is None:
+            return
+        name = (
+            str(self.dataset_create_name.value or "").strip()
+            if self.dataset_create_name
+            else ""
+        )
+        self.create_dataset(name or None, sync)
+
+    def create_dataset(
+        self, name: str | None = None, sync: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
         label = self.session.label
 
         def operation(data: dict[str, Any]) -> dict[str, Any]:
-            dataset = datasets.create_dataset(data, name)
+            dataset = datasets.create_dataset(data, name, sync)
             scenes.set_ui(
                 data,
                 label,
@@ -3395,7 +3555,12 @@ class DashboardShell:
         self._selected_dataset_id = dataset["id"]
         self._selected_page = PAGE_DATASETS
         self._dataset_delete_confirm_id = None
-        self._clear_notice()
+        if self.dataset_create_error is not None:
+            self.dataset_create_error.object = ""
+            self.dataset_create_error.visible = False
+        ok = self._sync_dataset_demands(dataset["id"])
+        if ok:
+            self._clear_notice()
         self.refresh()
         return dataset
 
@@ -3477,6 +3642,131 @@ class DashboardShell:
         self._clear_notice()
         self.refresh()
 
+    def _render_dataset_create_section(self) -> pn.Column:
+        defaults = default_dataset_sync()
+
+        name = pn.widgets.TextInput(
+            name="Dataset name",
+            value="",
+            placeholder="Leave blank for a generated name",
+            width=260,
+            margin=0,
+        )
+        self.dataset_create_name = name
+        window_days = pn.widgets.IntInput(
+            name="Window length (days)",
+            value=int(defaults["window_days"]),
+            start=1,
+            step=1,
+            width=150,
+            margin=0,
+        )
+        self.dataset_create_window_days = window_days
+        end_mode = pn.widgets.Select(
+            name="Window end",
+            options=DATASET_END_MODE_OPTIONS,
+            value=_dataset_end_mode_label(defaults["window_end_mode"]),
+            width=170,
+            margin=0,
+        )
+        self.dataset_create_end_mode = end_mode
+        end_date = pn.widgets.DatePicker(
+            name="End date",
+            value=None,
+            disabled=True,
+            width=160,
+            margin=0,
+        )
+        self.dataset_create_end_date = end_date
+        refresh_hours = pn.widgets.IntInput(
+            name="Refresh (hours)",
+            value=int(defaults["refresh_interval_hours"]),
+            start=1,
+            step=1,
+            width=140,
+            margin=0,
+        )
+        self.dataset_create_refresh_hours = refresh_hours
+        aggregation = pn.widgets.Select(
+            name="Aggregation method",
+            options=list(DATASET_AGGREGATIONS),
+            value=str(defaults["aggregation_method"]),
+            width=160,
+            margin=0,
+        )
+        self.dataset_create_aggregation = aggregation
+        frame_size = pn.widgets.IntInput(
+            name="Frame size",
+            value=int(defaults["frame"]["size"]),
+            start=1,
+            step=1,
+            width=120,
+            margin=0,
+        )
+        self.dataset_create_frame_size = frame_size
+        frame_unit = pn.widgets.Select(
+            name="Frame unit",
+            options=list(AGGREGATION_WINDOWS),
+            value=str(defaults["frame"]["unit"]),
+            width=120,
+            margin=0,
+        )
+        self.dataset_create_frame_unit = frame_unit
+        error = pn.pane.HTML("", visible=False, sizing_mode="stretch_width", margin=0)
+        self.dataset_create_error = error
+
+        def on_end_mode(event: Any) -> None:
+            if event.type != "changed" or event.name != "value":
+                return
+            fixed = _dataset_end_mode_value(event.new) == "fixed_date"
+            end_date.disabled = not fixed
+            if not fixed:
+                end_date.value = None
+            error.object = ""
+            error.visible = False
+
+        end_mode.param.watch(on_end_mode, "value", onlychanged=True)
+
+        create_button = pn.widgets.Button(
+            name="Create dataset",
+            button_type="primary",
+            width=140,
+            margin=0,
+            on_click=self._on_add_dataset,
+        )
+
+        return pn.Column(
+            pn.pane.HTML(
+                "<h3 style='margin:0 0 0.25rem 0;'>Create dataset</h3>"
+                "<p class='td-muted' style='margin:0 0 0.5rem 0;color:#5b6472;'>"
+                "Sync settings are saved with the dataset and applied to all its sources. "
+                "End date is required only for a fixed date window.</p>",
+                sizing_mode="stretch_width",
+            ),
+            pn.Row(
+                name,
+                window_days,
+                end_mode,
+                end_date,
+                sizing_mode="stretch_width",
+                styles={"align-items": "end"},
+                margin=0,
+            ),
+            pn.Row(
+                refresh_hours,
+                aggregation,
+                frame_size,
+                frame_unit,
+                sizing_mode="stretch_width",
+                styles={"align-items": "end"},
+                margin=(4, 0, 0, 0),
+            ),
+            error,
+            create_button,
+            sizing_mode="stretch_width",
+            margin=(0, 0, 16, 0),
+        )
+
     def _render_datasets_page(self) -> pn.Column:
         if self._selected_dataset_id is not None:
             dataset = datasets.find_dataset(self._state, self._selected_dataset_id)
@@ -3509,7 +3799,10 @@ class DashboardShell:
             margin=(0, 0, 16, 0),
         )
 
-        rows: list[Any] = [self._render_dataset_list_header()]
+        rows: list[Any] = [
+            self._render_dataset_create_section(),
+            self._render_dataset_list_header(),
+        ]
         dataset_items = datasets.list_datasets(self._state)
         if not dataset_items:
             rows.append(
@@ -3657,36 +3950,119 @@ class DashboardShell:
         if not frame and isinstance(sync.get("aggregation_window"), dict):
             frame = sync["aggregation_window"]
 
-        refresh_hours = pn.widgets.IntInput(
-            name="Refresh (hours)",
-            value=int(sync.get("refresh_interval_hours") or 1),
+        window_days = pn.widgets.IntInput(
+            name="Window length (days)",
+            value=int(sync.get("window_days") or 1),
             start=1,
             step=1,
             width=160,
             margin=0,
         )
-        agg_method = pn.widgets.Select(
-            name="Aggregation method",
-            options=["mean", "min", "max", "count", "sum", "latest", "none"],
-            value=str(sync.get("aggregation_method") or "mean"),
-            width=180,
+        self.dataset_sync_window_days = window_days
+        end_mode = pn.widgets.Select(
+            name="Window end",
+            options=DATASET_END_MODE_OPTIONS,
+            value=_dataset_end_mode_label(sync.get("window_end_mode")),
+            width=170,
             margin=0,
         )
-        window_size = pn.widgets.IntInput(
-            name="Window size",
-            value=int(frame.get("size") or 1),
+        self.dataset_sync_end_mode = end_mode
+        end_date = pn.widgets.DatePicker(
+            name="End date",
+            value=_dataset_date_picker_value(sync.get("window_end_date")),
+            disabled=_dataset_end_mode_value(end_mode.value) != "fixed_date",
+            width=160,
+            margin=0,
+        )
+        self.dataset_sync_end_date = end_date
+        refresh_hours = pn.widgets.IntInput(
+            name="Refresh (hours)",
+            value=int(sync.get("refresh_interval_hours") or 1),
             start=1,
             step=1,
             width=140,
             margin=0,
         )
-        window_unit = pn.widgets.Select(
-            name="Window unit",
-            options=["minute", "hour", "day"],
-            value=str(frame.get("unit") or "hour"),
-            width=140,
+        self.dataset_sync_refresh_hours = refresh_hours
+        agg_method = pn.widgets.Select(
+            name="Aggregation method",
+            options=list(DATASET_AGGREGATIONS),
+            value=str(sync.get("aggregation_method") or "mean"),
+            width=170,
             margin=0,
         )
+        self.dataset_sync_aggregation = agg_method
+        frame_size = pn.widgets.IntInput(
+            name="Frame size",
+            value=int(frame.get("size") or 1),
+            start=1,
+            step=1,
+            width=120,
+            margin=0,
+        )
+        self.dataset_sync_frame_size = frame_size
+        frame_unit = pn.widgets.Select(
+            name="Frame unit",
+            options=list(AGGREGATION_WINDOWS),
+            value=str(frame.get("unit") or "hour"),
+            width=120,
+            margin=0,
+        )
+        self.dataset_sync_frame_unit = frame_unit
+        message = pn.pane.HTML("", visible=False, sizing_mode="stretch_width", margin=0)
+        self.dataset_sync_message = message
+
+        def show_error(text: str) -> None:
+            message.object = (
+                "<p style='margin:0;color:#a11616;'>" f"{html.escape(text)}</p>"
+            )
+            message.visible = True
+
+        def clear_error() -> None:
+            message.object = ""
+            message.visible = False
+
+        def on_window_days(event: Any, did: str = dataset_id) -> None:
+            if event.type == "changed" and event.name == "value":
+                self._save_dataset_sync(did, window_days=int(event.new or 1))
+
+        def on_end_mode(event: Any, did: str = dataset_id) -> None:
+            if event.type != "changed" or event.name != "value":
+                return
+            mode = _dataset_end_mode_value(event.new)
+            if mode == "fixed_date":
+                # Keep the mode change local until a date is selected: state
+                # validation requires a date in fixed-date mode.
+                end_date.disabled = False
+                show_error("End date is required for fixed-date mode.")
+                return
+            end_date.disabled = True
+            end_date.value = None
+            clear_error()
+            self._save_dataset_sync(
+                did, window_end_mode="today", window_end_date=None
+            )
+
+        def on_end_date(event: Any, did: str = dataset_id) -> None:
+            if event.type != "changed" or event.name != "value":
+                return
+            if _dataset_end_mode_value(end_mode.value) != "fixed_date":
+                return
+            if event.new is None:
+                show_error("End date is required for fixed-date mode.")
+                return
+            try:
+                selected = _dataset_end_date_value(event.new)
+            except ValueError:
+                show_error("End date must be a valid date.")
+                return
+            if selected is None:
+                show_error("End date is required for fixed-date mode.")
+                return
+            clear_error()
+            self._save_dataset_sync(
+                did, window_end_mode="fixed_date", window_end_date=selected
+            )
 
         def on_refresh(event: Any, did: str = dataset_id) -> None:
             if event.type == "changed" and event.name == "value":
@@ -3696,33 +4072,61 @@ class DashboardShell:
             if event.type == "changed" and event.name == "value":
                 self._save_dataset_sync(did, aggregation_method=str(event.new))
 
-        def on_window_size(event: Any, did: str = dataset_id, unit: pn.widgets.Select = window_unit) -> None:
+        def on_frame_size(
+            event: Any, did: str = dataset_id, unit: pn.widgets.Select = frame_unit
+        ) -> None:
             if event.type == "changed" and event.name == "value":
                 self._save_dataset_sync(
                     did,
                     frame={"size": int(event.new or 1), "unit": str(unit.value or "hour")},
                 )
 
-        def on_window_unit(event: Any, did: str = dataset_id, size: pn.widgets.IntInput = window_size) -> None:
+        def on_frame_unit(
+            event: Any, did: str = dataset_id, size: pn.widgets.IntInput = frame_size
+        ) -> None:
             if event.type == "changed" and event.name == "value":
                 self._save_dataset_sync(
                     did,
                     frame={"size": int(size.value or 1), "unit": str(event.new or "hour")},
                 )
 
+        window_days.param.watch(on_window_days, "value", onlychanged=True)
+        end_mode.param.watch(on_end_mode, "value", onlychanged=True)
+        end_date.param.watch(on_end_date, "value", onlychanged=True)
         refresh_hours.param.watch(on_refresh, "value", onlychanged=True)
         agg_method.param.watch(on_agg, "value", onlychanged=True)
-        window_size.param.watch(on_window_size, "value", onlychanged=True)
-        window_unit.param.watch(on_window_unit, "value", onlychanged=True)
+        frame_size.param.watch(on_frame_size, "value", onlychanged=True)
+        frame_unit.param.watch(on_frame_unit, "value", onlychanged=True)
 
         return pn.Column(
-            pn.pane.HTML("<h3 style='margin:0 0 0.25rem 0;'>Sync Settings</h3>", sizing_mode="stretch_width"),
             pn.pane.HTML(
-                "<p class='td-muted' style='margin:0 0 0.5rem 0;color:#5b6472;'>"
-                "Applied universally to all selected sources in this dataset. Refresh is in 1-hour increments.</p>",
+                "<h3 style='margin:0 0 0.25rem 0;'>Sync Settings</h3>",
                 sizing_mode="stretch_width",
             ),
-            pn.Row(refresh_hours, agg_method, window_size, window_unit, sizing_mode="stretch_width", styles={"align-items": "end"}, margin=0),
+            pn.pane.HTML(
+                "<p class='td-muted' style='margin:0 0 0.5rem 0;color:#5b6472;'>"
+                "Applied universally to all selected sources in this dataset. Refresh is in "
+                "1-hour increments; end date is used only for a fixed date window.</p>",
+                sizing_mode="stretch_width",
+            ),
+            pn.Row(
+                window_days,
+                end_mode,
+                end_date,
+                refresh_hours,
+                agg_method,
+                sizing_mode="stretch_width",
+                styles={"align-items": "end"},
+                margin=0,
+            ),
+            pn.Row(
+                frame_size,
+                frame_unit,
+                sizing_mode="stretch_width",
+                styles={"align-items": "end"},
+                margin=(4, 0, 0, 0),
+            ),
+            message,
             sizing_mode="stretch_width",
             margin=(0, 0, 14, 0),
         )
