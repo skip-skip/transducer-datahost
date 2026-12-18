@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from transducer_ingest.datasources.dataset_demand_store import (
+    default_capability_for_source,
     validate_dataset_demand_payload,
     validate_filter_definition,
 )
@@ -121,3 +122,7 @@ def test_validate_rejects_disabled_source():
     with pytest.raises(ConfigError) as exc:
         validate_dataset_demand_payload(_payload(), config_store=FakeConfigStore(FakeCfg(enabled=False)))
     assert "disabled" in str(exc.value)
+
+def test_default_capability_prefers_non_side_effect_window():
+    cfg = FakeCfg()
+    assert default_capability_for_source(cfg) == "download_window"

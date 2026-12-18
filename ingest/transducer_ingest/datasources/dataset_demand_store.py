@@ -138,6 +138,10 @@ class DatasetDemandRecord:
     created_by: str | None = None
     updated_by: str | None = None
 
+    @property
+    def demand_key(self) -> str:
+        return f"{self.dataset_id}::{self.target_source_id}"
+
     def to_api_dict(self) -> dict[str, Any]:
         return {
             "dataset_id": self.dataset_id,
@@ -242,6 +246,22 @@ class DatasetDemandStore(Protocol):
     def delete(self, dataset_id: str) -> bool: ...
 
 
+def default_capability_for_source(cfg) -> str | None:
+    source = parse_source_config(cfg.to_source_dict(), path=f"db:{cfg.config_id}")
+    caps = [c for c in source.endpoint.capabilities if c.enabled and c.kind != "push_receive"]
+    if not caps:
+        return None
+    preferred_kinds = ("pull_window", "get_latest", "pull_discrete")
+    for kind in preferred_kinds:
+        for cap in caps:
+            if cap.kind == kind and not cap.side_effects:
+                return cap.id
+    for cap in caps:
+        if not cap.side_effects:
+            return cap.id
+    return caps[0].id
+
+
 class DbDatasetDemandStore:
     def __init__(self, conn):  # psycopg connection
         self.conn = conn
@@ -269,33 +289,30 @@ class DbDatasetDemandStore:
             updated_by=row[18],
         )
 
+    _SELECT = """
+                SELECT dataset_id, name, enabled, owner, description, tags, target_source_id,
+                       target_capability_id, refresh_interval_hours, aggregation_method,
+                       aggregation_window, filter_definition, freshness_policy, retention_policy,
+                       metadata, created_at, updated_at, created_by, updated_by
+                FROM ingest.dataset_demand
+    """
+
     def list(self) -> list[DatasetDemandRecord]:
         with self.conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT dataset_id, name, enabled, owner, description, tags, target_source_id,
-                       target_capability_id, refresh_interval_hours, aggregation_method,
-                       aggregation_window, filter_definition, freshness_policy, retention_policy,
-                       metadata, created_at, updated_at, created_by, updated_by
-                FROM ingest.dataset_demand
-                ORDER BY dataset_id
-                """
-            )
+            cur.execute(self._SELECT + " ORDER BY dataset_id, target_source_id")
             return [self._row_to_record(r) for r in cur.fetchall()]
 
-    def get(self, dataset_id: str) -> DatasetDemandRecord | None:
+    def list_for_dataset(self, dataset_id: str) -> list[DatasetDemandRecord]:
         with self.conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT dataset_id, name, enabled, owner, description, tags, target_source_id,
-                       target_capability_id, refresh_interval_hours, aggregation_method,
-                       aggregation_window, filter_definition, freshness_policy, retention_policy,
-                       metadata, created_at, updated_at, created_by, updated_by
-                FROM ingest.dataset_demand
-                WHERE dataset_id=%s
-                """,
-                (dataset_id,),
-            )
+            cur.execute(self._SELECT + " WHERE dataset_id=%s ORDER BY target_source_id", (dataset_id,))
+            return [self._row_to_record(r) for r in cur.fetchall()]
+
+    def get(self, dataset_id: str, target_source_id: str | None = None) -> DatasetDemandRecord | None:
+        with self.conn.cursor() as cur:
+            if target_source_id is None:
+                cur.execute(self._SELECT + " WHERE dataset_id=%s ORDER BY target_source_id LIMIT 1", (dataset_id,))
+            else:
+                cur.execute(self._SELECT + " WHERE dataset_id=%s AND target_source_id=%s", (dataset_id, target_source_id))
             row = cur.fetchone()
             return self._row_to_record(row) if row else None
 
@@ -312,13 +329,12 @@ class DbDatasetDemandStore:
                 ) VALUES (
                     %s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb,%s,%s,%s,%s
                 )
-                ON CONFLICT (dataset_id) DO UPDATE SET
+                ON CONFLICT (dataset_id, target_source_id) DO UPDATE SET
                     name=EXCLUDED.name,
                     enabled=EXCLUDED.enabled,
                     owner=EXCLUDED.owner,
                     description=EXCLUDED.description,
                     tags=EXCLUDED.tags,
-                    target_source_id=EXCLUDED.target_source_id,
                     target_capability_id=EXCLUDED.target_capability_id,
                     refresh_interval_hours=EXCLUDED.refresh_interval_hours,
                     aggregation_method=EXCLUDED.aggregation_method,
@@ -358,7 +374,72 @@ class DbDatasetDemandStore:
             )
             return self._row_to_record(cur.fetchone())
 
-    def delete(self, dataset_id: str) -> bool:
+    def delete(self, dataset_id: str, target_source_id: str | None = None) -> bool:
         with self.conn.cursor() as cur:
-            cur.execute("DELETE FROM ingest.dataset_demand WHERE dataset_id=%s", (dataset_id,))
+            if target_source_id is None:
+                cur.execute("DELETE FROM ingest.dataset_demand WHERE dataset_id=%s", (dataset_id,))
+            else:
+                cur.execute("DELETE FROM ingest.dataset_demand WHERE dataset_id=%s AND target_source_id=%s", (dataset_id, target_source_id))
             return cur.rowcount > 0
+
+    def sync_dataset_sources(self, *, dataset_id: str, name: str, sources: list[str], sync: dict[str, Any], config_store: Any, actor: str | None = None) -> dict[str, Any]:
+        dataset_id = _expect_str(dataset_id, 'dataset_id')
+        name = _expect_str(name, 'name')
+        if not isinstance(sources, list):
+            raise ConfigError('sources must be a list', field='sources')
+        norm_sources: list[str] = []
+        seen: set[str] = set()
+        for i, item in enumerate(sources):
+            sid = _expect_str(item, f'sources[{i}]')
+            if sid in seen:
+                continue
+            seen.add(sid)
+            norm_sources.append(sid)
+        sync = _expect_dict(sync, 'sync')
+        enabled = _expect_bool(sync.get('enabled', True), 'sync.enabled')
+        refresh_interval_hours = _expect_int(sync.get('refresh_interval_hours', 1), 'sync.refresh_interval_hours', min_value=1)
+        aggregation_method = _expect_str(sync.get('aggregation_method', 'mean'), 'sync.aggregation_method')
+        if aggregation_method not in ALLOWED_AGGREGATION_METHODS:
+            raise ConfigError(f"aggregation_method must be one of {sorted(ALLOWED_AGGREGATION_METHODS)}", field='sync.aggregation_method')
+        aggregation_window = validate_aggregation_window(sync.get('aggregation_window', {'size':1,'unit':'hour'}))
+
+        upserted: list[dict[str, Any]] = []
+        for source_id in norm_sources:
+            cfg = config_store.get(source_id)
+            if cfg is None:
+                raise ConfigError(f'target_source_id {source_id!r} does not exist', field='sources')
+            if (cfg.kind or 'instance') != 'instance':
+                raise ConfigError(f'target_source_id {source_id!r} is not a runnable instance', field='sources')
+            if not cfg.enabled:
+                raise ConfigError(f'target_source_id {source_id!r} is disabled', field='sources')
+            capability_id = default_capability_for_source(cfg)
+            if not capability_id:
+                raise ConfigError(f'no suitable capability found for source {source_id!r}', field='sources')
+            rec = validate_dataset_demand_payload({
+                'dataset_id': dataset_id,
+                'name': name,
+                'enabled': enabled,
+                'tags': {'managed_by': 'dataset_sync'},
+                'target_source_id': source_id,
+                'target_capability_id': capability_id,
+                'refresh_interval_hours': refresh_interval_hours,
+                'aggregation_method': aggregation_method,
+                'aggregation_window': aggregation_window,
+                'filter_definition': [],
+                'freshness_policy': {},
+                'retention_policy': {},
+                'metadata': {'managed_by': 'dataset_sync'},
+            }, config_store=config_store)
+            saved = self.upsert(rec, actor=actor)
+            upserted.append(saved.to_api_dict())
+
+        with self.conn.cursor() as cur:
+            if norm_sources:
+                cur.execute(
+                    "DELETE FROM ingest.dataset_demand WHERE dataset_id=%s AND NOT (target_source_id = ANY(%s))",
+                    (dataset_id, norm_sources),
+                )
+            else:
+                cur.execute("DELETE FROM ingest.dataset_demand WHERE dataset_id=%s", (dataset_id,))
+            deleted = cur.rowcount
+        return {'dataset_id': dataset_id, 'upserted': upserted, 'deleted_count': int(deleted), 'source_count': len(norm_sources)}

@@ -59,6 +59,12 @@ class DatasetDemandIn(BaseModel):
     retention_policy: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+class DatasetDemandSyncIn(BaseModel):
+    dataset_id: str
+    name: str
+    sources: list[str] = Field(default_factory=list)
+    sync: dict[str, Any] = Field(default_factory=dict)
+
 
 def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
     settings = settings or AdminApiSettings.from_env()
@@ -432,8 +438,8 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
             "FROM ingest.dataset_demand d "
             "LEFT JOIN ingest.datasource_state s ON s.config_id = d.target_source_id "
             "LEFT JOIN LATERAL (SELECT cw.last_refreshed_at, cw.window_start, cw.window_end, cw.stale, cw.retired_at, cw.active_ref "
-            "FROM cache.dataset_window cw WHERE cw.dataset_id = d.dataset_id ORDER BY cw.updated_at DESC LIMIT 1) w ON true "
-            "ORDER BY d.dataset_id"
+            "FROM cache.dataset_window cw WHERE cw.dataset_id = d.dataset_id AND cw.source_id = d.target_source_id ORDER BY cw.updated_at DESC LIMIT 1) w ON true "
+            "ORDER BY d.dataset_id, d.target_source_id"
         )
         with conn.cursor() as cur:
             cur.execute(sql)
@@ -455,6 +461,32 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
                 "active_ref": r[18],
             })
         return {"items": items, "count": len(items)}
+
+    @app.post("/admin/v1/dataset-demands/sync")
+    def sync_dataset_demands(
+        body: DatasetDemandSyncIn, _identity=Depends(require_admin), conn=Depends(get_conn)
+    ):
+        from ..datasources.config_store import DbConfigStore
+        from ..datasources.dataset_demand_store import DbDatasetDemandStore
+        from ..datasources.errors import ConfigError
+
+        cfg_store = DbConfigStore(conn)
+        store = DbDatasetDemandStore(conn)
+        try:
+            with conn.transaction():
+                result = store.sync_dataset_sources(
+                    dataset_id=body.dataset_id,
+                    name=body.name,
+                    sources=body.sources,
+                    sync=body.sync,
+                    config_store=cfg_store,
+                    actor=_identity.label,
+                )
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return result
 
     @app.post("/admin/v1/dataset-demands", status_code=201)
     def create_dataset_demand(
@@ -479,12 +511,15 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
 
     @app.get("/admin/v1/dataset-demands/{dataset_id}")
     def get_dataset_demand(
-        dataset_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)
+        dataset_id: str,
+        target_source_id: str | None = Query(None),
+        _identity=Depends(require_admin),
+        conn=Depends(get_conn),
     ):
         from ..datasources.dataset_demand_store import DbDatasetDemandStore
 
         store = DbDatasetDemandStore(conn)
-        rec = store.get(dataset_id)
+        rec = store.get(dataset_id, target_source_id=target_source_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="dataset demand not found")
         return rec.to_api_dict()
@@ -517,15 +552,18 @@ def create_admin_app(settings: AdminApiSettings | None = None) -> FastAPI:
 
     @app.delete("/admin/v1/dataset-demands/{dataset_id}")
     def delete_dataset_demand(
-        dataset_id: str, _identity=Depends(require_admin), conn=Depends(get_conn)
+        dataset_id: str,
+        target_source_id: str | None = Query(None),
+        _identity=Depends(require_admin),
+        conn=Depends(get_conn),
     ):
         from ..datasources.dataset_demand_store import DbDatasetDemandStore
 
         store = DbDatasetDemandStore(conn)
         with conn.transaction():
-            deleted = store.delete(dataset_id)
+            deleted = store.delete(dataset_id, target_source_id=target_source_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="dataset demand not found")
-        return {"deleted": True, "dataset_id": dataset_id}
+        return {"deleted": True, "dataset_id": dataset_id, "target_source_id": target_source_id}
 
     return app

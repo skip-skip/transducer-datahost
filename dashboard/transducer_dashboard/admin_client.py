@@ -148,6 +148,11 @@ class AdminClient:
         payload = self._request("PUT", f"/admin/v1/dataset-demands/{dataset_id}", json=body)
         return payload if isinstance(payload, dict) else {}
 
-    def delete_dataset_demand(self, dataset_id: str) -> dict[str, Any]:
-        payload = self._request("DELETE", f"/admin/v1/dataset-demands/{dataset_id}")
+    def delete_dataset_demand(self, dataset_id: str, *, target_source_id: str | None = None) -> dict[str, Any]:
+        params = {"target_source_id": target_source_id} if target_source_id else None
+        payload = self._request("DELETE", f"/admin/v1/dataset-demands/{dataset_id}", params=params)
+        return payload if isinstance(payload, dict) else {}
+
+    def sync_dataset_demands(self, body: dict[str, Any]) -> dict[str, Any]:
+        payload = self._request("POST", "/admin/v1/dataset-demands/sync", json=body)
         return payload if isinstance(payload, dict) else {}

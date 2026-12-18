@@ -562,9 +562,9 @@ for new data. The loader rejects ambiguous or nonexistent local times explicitly
 of relying on PostgreSQL's conversion rules. ADR-005 remains the historical record for
 `transducer.reading.ts` and the API's local/UTC conversion; it is not retroactively changed.
 
-## 12. Planned demand-controlled cache model (tickets 015-019)
+## 12. Demand-controlled cache model (tickets 015-019, 031+)
 
-**Ticket 016 (implemented):** `ingest.dataset_demand` stores DB-backed dataset demand declarations (target source/capability, refresh_interval_hours >=1, aggregation method/window, canonical filter_definition JSON, policy metadata, audit fields). Scheduler/materialization/GC tables below remain planned.
+**Ticket 016/031 (implemented):** `ingest.dataset_demand` stores DB-backed inferred dataset-source demand declarations (PK `(dataset_id, target_source_id)`: target source/capability, refresh_interval_hours >=1, aggregation method/window, canonical filter_definition JSON, policy metadata, audit fields). Rows are synced from dashboard dataset config (`sources` + `sync`) via admin sync endpoint; capability is auto-picked deterministically per source. Manual per-row UI CRUD is not the primary workflow.
 
 **Ticket 018 (implemented, first slice):** `cache.dataset_window` / `cache.dataset_window_payload` / `cache.gc_run` (+ `cache.v_materialized_window`) store demand-window materialization metadata/provenance and GC audit. GC retires stale unreferenced cache metadata/links only; it never deletes `observation.*` source/result rows.
 

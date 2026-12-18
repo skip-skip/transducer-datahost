@@ -7,7 +7,7 @@ CREATE SCHEMA IF NOT EXISTS cache AUTHORIZATION CURRENT_USER;
 
 CREATE TABLE IF NOT EXISTS cache.dataset_window (
     dataset_window_id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    dataset_id            text NOT NULL REFERENCES ingest.dataset_demand (dataset_id) ON DELETE CASCADE,
+    dataset_id            text NOT NULL,
     source_id             text NOT NULL REFERENCES ingest.datasource_config (config_id) ON DELETE RESTRICT,
     capability_id         text NOT NULL,
     window_start          timestamptz NOT NULL,

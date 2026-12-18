@@ -98,15 +98,48 @@ class FakeDemandStore:
         self.conn = conn
     def list(self):
         return list(self.items.values())
-    def get(self, dataset_id):
-        return self.items.get(dataset_id)
+    def list_for_dataset(self, dataset_id):
+        return [v for k,v in self.items.items() if getattr(v,'dataset_id',None)==dataset_id]
+    def get(self, dataset_id, target_source_id=None):
+        if target_source_id is None:
+            for k,v in self.items.items():
+                if getattr(v,'dataset_id',None)==dataset_id:
+                    return v
+            return None
+        return self.items.get((dataset_id, target_source_id))
     def upsert(self, rec, actor=None):
         rec.updated_by = actor
         rec.created_by = rec.created_by or actor
-        self.items[rec.dataset_id] = rec
+        self.items[(rec.dataset_id, rec.target_source_id)] = rec
         return rec
-    def delete(self, dataset_id):
-        return self.items.pop(dataset_id, None) is not None
+    def delete(self, dataset_id, target_source_id=None):
+        if target_source_id is None:
+            keys=[k for k in list(self.items.keys()) if isinstance(k,tuple) and k[0]==dataset_id]
+            for k in keys: self.items.pop(k,None)
+            return bool(keys)
+        return self.items.pop((dataset_id, target_source_id), None) is not None
+    def sync_dataset_sources(self, *, dataset_id, name, sources, sync, config_store, actor=None):
+        # minimal fake: upsert one record per source
+        from transducer_ingest.datasources.dataset_demand_store import validate_dataset_demand_payload
+        upserted=[]
+        for sid in sources:
+            rec = validate_dataset_demand_payload({
+                'dataset_id': dataset_id,
+                'name': name,
+                'enabled': bool(sync.get('enabled', True)),
+                'target_source_id': sid,
+                'target_capability_id': 'download_window',
+                'refresh_interval_hours': int(sync.get('refresh_interval_hours',1)),
+                'aggregation_method': str(sync.get('aggregation_method','mean')),
+                'aggregation_window': sync.get('aggregation_window', {'size':1,'unit':'hour'}),
+                'filter_definition': [],
+            }, config_store=config_store)
+            upserted.append(self.upsert(rec, actor=actor).to_api_dict())
+        # delete missing
+        keep=set(sources)
+        for k in [k for k in list(self.items.keys()) if isinstance(k,tuple) and k[0]==dataset_id and k[1] not in keep]:
+            self.items.pop(k,None)
+        return {'dataset_id': dataset_id, 'upserted': upserted, 'deleted_count': 0, 'source_count': len(sources)}
 
 
 def test_dataset_demand_crud(monkeypatch):
@@ -145,3 +178,61 @@ def test_dataset_demand_crud(monkeypatch):
 
     r = client.delete("/admin/v1/dataset-demands/ds1", headers=headers)
     assert r.status_code == 200
+
+
+def test_dataset_demand_sync(monkeypatch):
+    monkeypatch.setattr("psycopg.connect", lambda *a, **k: FakeConn())
+    monkeypatch.setattr("transducer_ingest.datasources.config_store.DbConfigStore", FakeConfigStore)
+    monkeypatch.setattr("transducer_ingest.datasources.dataset_demand_store.DbDatasetDemandStore", FakeDemandStore)
+    FakeDemandStore.items = {}
+
+    app = create_admin_app(make_settings())
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer secret-token"}
+    payload = {
+        "dataset_id": "ds1",
+        "name": "DS1",
+        "sources": ["mace-example"],
+        "sync": {"enabled": True, "refresh_interval_hours": 2, "aggregation_method": "max", "aggregation_window": {"size": 15, "unit": "minute"}},
+    }
+    r = client.post("/admin/v1/dataset-demands/sync", json=payload, headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["dataset_id"] == "ds1"
+    assert body["source_count"] == 1
+    assert body["upserted"][0]["target_source_id"] == "mace-example"
+    assert body["upserted"][0]["refresh_interval_hours"] == 2
+    assert body["upserted"][0]["aggregation_method"] == "max"
+
+    # idempotent
+    r = client.post("/admin/v1/dataset-demands/sync", json=payload, headers=headers)
+    assert r.status_code == 200
+    r = client.get("/admin/v1/dataset-demands", headers=headers)
+    assert r.json()["count"] == 1
+
+    # clear sources deletes demand rows
+    payload["sources"] = []
+    r = client.post("/admin/v1/dataset-demands/sync", json=payload, headers=headers)
+    assert r.status_code == 200
+    r = client.get("/admin/v1/dataset-demands", headers=headers)
+    assert r.json()["count"] == 0
+
+
+def test_dataset_demand_sync_rejects_unknown_source(monkeypatch):
+    monkeypatch.setattr("psycopg.connect", lambda *a, **k: FakeConn())
+    monkeypatch.setattr("transducer_ingest.datasources.config_store.DbConfigStore", FakeConfigStore)
+    monkeypatch.setattr("transducer_ingest.datasources.dataset_demand_store.DbDatasetDemandStore", FakeDemandStore)
+    FakeDemandStore.items = {}
+
+    app = create_admin_app(make_settings())
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer secret-token"}
+    payload = {
+        "dataset_id": "ds1",
+        "name": "DS1",
+        "sources": ["missing-source"],
+        "sync": {"enabled": True, "refresh_interval_hours": 1, "aggregation_method": "mean", "aggregation_window": {"size": 1, "unit": "hour"}},
+    }
+    r = client.post("/admin/v1/dataset-demands/sync", json=payload, headers=headers)
+    assert r.status_code == 400
+    assert "target_source_id" in str(r.json())

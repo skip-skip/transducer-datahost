@@ -3448,6 +3448,13 @@ class DashboardShell:
             self._recover(str(exc))
             return
 
+        # Best-effort: remove inferred demand rows for deleted dataset.
+        if self.admin_client is not None:
+            try:
+                self.admin_client.delete_dataset_demand(dataset_id)
+            except Exception:
+                pass
+
         if was_selected:
             self._selected_dataset_id = None
         self._dataset_delete_confirm_id = None
@@ -3553,6 +3560,26 @@ class DashboardShell:
         # stable by label
         return dict(sorted(options.items(), key=lambda item: item[0].lower())), None
 
+    def _sync_dataset_demands(self, dataset_id: str) -> bool:
+        # Best-effort control-plane sync: dataset config is source of truth.
+        if self.admin_client is None:
+            return True
+        dataset = datasets.find_dataset(self._state, dataset_id)
+        if dataset is None:
+            return True
+        body = {
+            "dataset_id": str(dataset.get("id") or dataset_id),
+            "name": str(dataset.get("name") or dataset_id),
+            "sources": [str(v) for v in (dataset.get("sources") or []) if isinstance(v, str)],
+            "sync": dataset.get("sync") or {},
+        }
+        try:
+            self.admin_client.sync_dataset_demands(body)
+        except Exception as exc:
+            self._show_notice(f"Dataset saved, but demand sync failed: {exc}", "error")
+            return False
+        return True
+
     def _save_dataset_sources(self, dataset_id: str, sources: list[str]) -> None:
         def operation(data: dict[str, Any]) -> None:
             datasets.update_sources(data, dataset_id, sources)
@@ -3562,7 +3589,9 @@ class DashboardShell:
         except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
             self._show_notice(str(exc), "error")
             return
-        self._clear_notice()
+        ok = self._sync_dataset_demands(dataset_id)
+        if ok:
+            self._clear_notice()
         self.refresh()
 
     def _save_dataset_sync(self, dataset_id: str, **changes: Any) -> None:
@@ -3574,7 +3603,9 @@ class DashboardShell:
         except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
             self._show_notice(str(exc), "error")
             return
-        self._clear_notice()
+        ok = self._sync_dataset_demands(dataset_id)
+        if ok:
+            self._clear_notice()
         self.refresh()
 
     def _render_dataset_sources_section(self, dataset: dict[str, Any]) -> pn.Column:
@@ -4213,6 +4244,7 @@ class DashboardShell:
         except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
             self._recover(str(exc))
             return
+        self._sync_dataset_demands(dataset_id)
         self._clear_notice()
         self.refresh()
 
