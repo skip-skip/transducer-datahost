@@ -3533,122 +3533,167 @@ class DashboardShell:
             },
         )
 
-    def _render_dataset_demand_section(self) -> pn.Column | None:
-        # Owner/admin surface only; no secrets displayed.
-        if not self._is_owner() or self.admin_client is None:
-            return None
-        notice = getattr(self, "_demand_notice", "")
+    def _dataset_source_options(self) -> tuple[dict[str, str], str | None]:
+        if self.admin_client is None:
+            return {}, "API source options unavailable; dataset config is still saved locally."
         try:
-            demands = self.admin_client.list_dataset_demand_status()
-            sources = self.admin_client.list_datasources()
-        except Exception as exc:
-            return pn.Column(pn.pane.HTML(f"<p class='td-status td-status-error'>Failed to load dataset demand: {html.escape(str(exc))}</p>"), sizing_mode='stretch_width')
+            rows = self.admin_client.list_datasources(kind="instance")
+        except Exception:
+            return {}, "API source options unavailable; dataset config is still saved locally."
+        options: dict[str, str] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            config_id = str(row.get("config_id") or "").strip()
+            if not config_id:
+                continue
+            name = str(row.get("name") or config_id).strip() or config_id
+            label = f"{name} ({config_id})"
+            options[label] = config_id
+        # stable by label
+        return dict(sorted(options.items(), key=lambda item: item[0].lower())), None
 
-        cap_options = []
-        source_ids = []
-        for srec in sources:
-            sid = str(srec.get("config_id") or "")
-            if sid:
-                source_ids.append(sid)
-            caps = (((srec.get("endpoint_config") or {}).get("capabilities")) or [])
-            for c in caps:
-                if isinstance(c, dict) and c.get("id"):
-                    cap_options.append(str(c.get("id")))
-        source_ids = sorted(set(source_ids)) or [""]
-        cap_options = sorted(set(cap_options)) or [""]
+    def _save_dataset_sources(self, dataset_id: str, sources: list[str]) -> None:
+        def operation(data: dict[str, Any]) -> None:
+            datasets.update_sources(data, dataset_id, sources)
 
-        dataset_id = pn.widgets.TextInput(name="Dataset demand ID", placeholder="ds-example", width=220)
-        name = pn.widgets.TextInput(name="Name", placeholder="SC-2560 level hourly", width=260)
-        target_source = pn.widgets.Select(name="Target source", options=source_ids, width=220)
-        target_cap = pn.widgets.Select(name="Capability", options=cap_options, width=220)
-        refresh_hours = pn.widgets.IntInput(name="Refresh (hours)", value=1, start=1, step=1, width=140)
-        agg_method = pn.widgets.Select(name="Aggregation", options=["mean","min","max","count","sum","latest","none"], value="mean", width=140)
-        win_size = pn.widgets.IntInput(name="Window size", value=1, start=1, step=1, width=120)
-        win_unit = pn.widgets.Select(name="Window unit", options=["hour","day","minute"], value="hour", width=120)
-        enabled = pn.widgets.Checkbox(name="Enabled", value=True)
-        filters_json = pn.widgets.TextAreaInput(name="Canonical filters JSON (list)", value='[]', height=90, sizing_mode='stretch_width')
+        try:
+            self._state, _ = self.store.mutate(operation)
+        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+            self._show_notice(str(exc), "error")
+            return
+        self._clear_notice()
+        self.refresh()
 
-        def create(_=None):
-            import json as _json
-            try:
-                filt = _json.loads(filters_json.value or "[]")
-                body = {
-                    "dataset_id": dataset_id.value.strip(),
-                    "name": name.value.strip() or dataset_id.value.strip(),
-                    "enabled": bool(enabled.value),
-                    "target_source_id": target_source.value,
-                    "target_capability_id": target_cap.value,
-                    "refresh_interval_hours": int(refresh_hours.value or 1),
-                    "aggregation_method": agg_method.value,
-                    "aggregation_window": {"size": int(win_size.value or 1), "unit": win_unit.value},
-                    "filter_definition": filt,
-                }
-                self.admin_client.create_dataset_demand(body)
-                self._demand_notice = "Dataset demand saved."
-            except Exception as exc:
-                self._demand_notice = f"Dataset demand save failed: {exc}"
-            self.refresh()
+    def _save_dataset_sync(self, dataset_id: str, **changes: Any) -> None:
+        def operation(data: dict[str, Any]) -> None:
+            datasets.update_sync(data, dataset_id, changes)
 
-        add_btn = pn.widgets.Button(name="Save demand", button_type="primary", width=120)
-        add_btn.on_click(create)
+        try:
+            self._state, _ = self.store.mutate(operation)
+        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+            self._show_notice(str(exc), "error")
+            return
+        self._clear_notice()
+        self.refresh()
 
-        rows = []
-        for d in demands:
-            status = "stale" if d.get("stale") else ("active" if d.get("active_ref") else "unknown")
-            if d.get("retired_at"):
-                status = "retired"
-            meta = (
-                f"<div style='font-weight:600'>{html.escape(str(d.get('name') or d.get('dataset_id')))}</div>"
-                f"<div class='td-muted'>id={html.escape(str(d.get('dataset_id')))} src={html.escape(str(d.get('target_source_id')))} cap={html.escape(str(d.get('target_capability_id')))} refresh={html.escape(str(d.get('refresh_interval_hours')))}h agg={html.escape(str(d.get('aggregation_method')))} win={html.escape(str((d.get('aggregation_window') or {})))}</div>"
-                f"<div class='td-muted'>last success={html.escape(str(d.get('last_success_at') or 'never'))} last error={html.escape(str(d.get('last_error_at') or ''))} status={html.escape(status)}</div>"
-                f"<div class='td-muted'>last materialized={html.escape(str(d.get('last_materialized_at') or 'never'))} window={html.escape(str(d.get('last_window_start') or ''))}..{html.escape(str(d.get('last_window_end') or ''))}</div>"
-            )
-            if d.get("last_error"):
-                meta += f"<div class='td-muted'>error={html.escape(str(d.get('last_error'))[:200])}</div>"
-            btns = pn.Row(sizing_mode='stretch_width')
-            def _toggle(event, rec=d):
-                try:
-                    payload = {
-                        "dataset_id": rec.get("dataset_id"),
-                        "name": rec.get("name"),
-                        "enabled": not bool(rec.get("enabled")),
-                        "target_source_id": rec.get("target_source_id"),
-                        "target_capability_id": rec.get("target_capability_id"),
-                        "refresh_interval_hours": rec.get("refresh_interval_hours"),
-                        "aggregation_method": rec.get("aggregation_method"),
-                        "aggregation_window": rec.get("aggregation_window") or {"size":1,"unit":"hour"},
-                        "filter_definition": rec.get("filter_definition") or [],
-                        "freshness_policy": {},
-                        "retention_policy": {},
-                        "metadata": {},
-                    }
-                    self.admin_client.update_dataset_demand(str(rec.get("dataset_id")), payload)
-                    self._demand_notice = "Dataset demand updated."
-                except Exception as exc:
-                    self._demand_notice = f"Dataset demand update failed: {exc}"
-                self.refresh()
-            def _delete(event, dataset_id=str(d.get("dataset_id"))):
-                try:
-                    self.admin_client.delete_dataset_demand(dataset_id)
-                    self._demand_notice = "Dataset demand deleted."
-                except Exception as exc:
-                    self._demand_notice = f"Dataset demand delete failed: {exc}"
-                self.refresh()
-            b_toggle = pn.widgets.Button(name=("Disable" if d.get("enabled") else "Enable"), width=90)
-            b_toggle.on_click(_toggle)
-            b_del = pn.widgets.Button(name="Delete", button_type="danger", width=90)
-            b_del.on_click(_delete)
-            btns.extend([b_toggle, b_del])
-            rows.append(pn.Column(pn.pane.HTML(meta), btns, pn.layout.Divider(), sizing_mode='stretch_width'))
+    def _render_dataset_sources_section(self, dataset: dict[str, Any]) -> pn.Column:
+        dataset_id = str(dataset.get("id"))
+        selected = [str(v) for v in (dataset.get("sources") or []) if isinstance(v, str) and v.strip()]
+        options, options_error = self._dataset_source_options()
+        # Preserve unknown/legacy IDs so they remain visible/editable.
+        for source_id in selected:
+            if source_id not in options.values():
+                options[f"{source_id} (unavailable)"] = source_id
+        source_input = pn.widgets.MultiChoice(
+            name="API endpoint instances",
+            options=options,
+            value=[v for v in selected if v in set(options.values())],
+            placeholder="Select API endpoint instances...",
+            sizing_mode="stretch_width",
+            margin=(0, 0, 8, 0),
+        )
 
-        notice_html = f"<p class='td-status {'td-status-error' if 'failed' in str(notice).lower() else ''}'>{html.escape(str(notice))}</p>" if notice else ""
+        def on_sources(event: Any, did: str = dataset_id) -> None:
+            if event.type != "changed" or event.name != "value":
+                return
+            values = [str(v) for v in (event.new or []) if isinstance(v, str)]
+            self._save_dataset_sources(did, values)
+
+        source_input.param.watch(on_sources, "value", onlychanged=True)
+        help_text = (
+            "Select one or more API endpoint instances. Empty selection means no scheduled pulls for this dataset. "
+            "Sources and Sync determine what is pulled/materialized; Filters narrow canonical data after materialization."
+        )
+        if options_error:
+            help_text = f"{help_text} {options_error}"
+        elif not options:
+            help_text = f"{help_text} No API endpoint instances are available."
+
         return pn.Column(
-            pn.pane.HTML("<h3 style='margin:0 0 0.25rem 0;'>Demand-driven API pulls</h3><p class='td-muted' style='margin:0;'>DB-backed dataset demand declarations used by scheduler planning. Canonical filters are downstream of DB/cache materialization (not upstream fetch filters).</p>"),
-            pn.pane.HTML(notice_html) if notice_html else pn.layout.Spacer(height=0),
-            pn.Card(pn.Column(pn.Row(dataset_id, name, target_source, target_cap, sizing_mode='stretch_width'), pn.Row(refresh_hours, agg_method, win_size, win_unit, enabled, sizing_mode='stretch_width'), filters_json, add_btn, sizing_mode='stretch_width'), title='Create / update dataset demand (owner)', collapsed=False, sizing_mode='stretch_width'),
-            pn.pane.HTML("<h4 style='margin:0.5rem 0 0 0;'>Configured demand</h4>"),
-            *(rows or [pn.pane.HTML("<p class='td-muted'>No dataset demand definitions yet.</p>")]),
-            sizing_mode='stretch_width',
+            pn.pane.HTML("<h3 style='margin:0 0 0.25rem 0;'>Sources</h3>", sizing_mode="stretch_width"),
+            pn.pane.HTML(
+                f"<p class='td-muted' style='margin:0 0 0.5rem 0;color:#5b6472;'>{html.escape(help_text)}</p>",
+                sizing_mode="stretch_width",
+            ),
+            source_input,
+            sizing_mode="stretch_width",
+            margin=(0, 0, 14, 0),
+        )
+
+    def _render_dataset_sync_section(self, dataset: dict[str, Any]) -> pn.Column:
+        dataset_id = str(dataset.get("id"))
+        sync = dataset.get("sync") if isinstance(dataset.get("sync"), dict) else {}
+        window = sync.get("aggregation_window") if isinstance(sync.get("aggregation_window"), dict) else {}
+
+        refresh_hours = pn.widgets.IntInput(
+            name="Refresh (hours)",
+            value=int(sync.get("refresh_interval_hours") or 1),
+            start=1,
+            step=1,
+            width=160,
+            margin=0,
+        )
+        agg_method = pn.widgets.Select(
+            name="Aggregation method",
+            options=["mean", "min", "max", "count", "sum", "latest", "none"],
+            value=str(sync.get("aggregation_method") or "mean"),
+            width=180,
+            margin=0,
+        )
+        window_size = pn.widgets.IntInput(
+            name="Window size",
+            value=int(window.get("size") or 1),
+            start=1,
+            step=1,
+            width=140,
+            margin=0,
+        )
+        window_unit = pn.widgets.Select(
+            name="Window unit",
+            options=["minute", "hour", "day"],
+            value=str(window.get("unit") or "hour"),
+            width=140,
+            margin=0,
+        )
+
+        def on_refresh(event: Any, did: str = dataset_id) -> None:
+            if event.type == "changed" and event.name == "value":
+                self._save_dataset_sync(did, refresh_interval_hours=int(event.new or 1))
+
+        def on_agg(event: Any, did: str = dataset_id) -> None:
+            if event.type == "changed" and event.name == "value":
+                self._save_dataset_sync(did, aggregation_method=str(event.new))
+
+        def on_window_size(event: Any, did: str = dataset_id, unit: pn.widgets.Select = window_unit) -> None:
+            if event.type == "changed" and event.name == "value":
+                self._save_dataset_sync(
+                    did,
+                    aggregation_window={"size": int(event.new or 1), "unit": str(unit.value or "hour")},
+                )
+
+        def on_window_unit(event: Any, did: str = dataset_id, size: pn.widgets.IntInput = window_size) -> None:
+            if event.type == "changed" and event.name == "value":
+                self._save_dataset_sync(
+                    did,
+                    aggregation_window={"size": int(size.value or 1), "unit": str(event.new or "hour")},
+                )
+
+        refresh_hours.param.watch(on_refresh, "value", onlychanged=True)
+        agg_method.param.watch(on_agg, "value", onlychanged=True)
+        window_size.param.watch(on_window_size, "value", onlychanged=True)
+        window_unit.param.watch(on_window_unit, "value", onlychanged=True)
+
+        return pn.Column(
+            pn.pane.HTML("<h3 style='margin:0 0 0.25rem 0;'>Sync Settings</h3>", sizing_mode="stretch_width"),
+            pn.pane.HTML(
+                "<p class='td-muted' style='margin:0 0 0.5rem 0;color:#5b6472;'>"
+                "Applied universally to all selected sources in this dataset. Refresh is in 1-hour increments.</p>",
+                sizing_mode="stretch_width",
+            ),
+            pn.Row(refresh_hours, agg_method, window_size, window_unit, sizing_mode="stretch_width", styles={"align-items": "end"}, margin=0),
+            sizing_mode="stretch_width",
+            margin=(0, 0, 14, 0),
         )
 
     def _render_dataset_detail_page(self, dataset: dict[str, Any]) -> pn.Column:
@@ -3699,11 +3744,32 @@ class DashboardShell:
             op_rows.append(
                 pn.pane.HTML(
                     "<div style='padding:0.75rem;border:1px dashed #b8c0cc;border-radius:0.4rem;color:#5b6472;'>"
-                    "No operations yet. Add a column filter or range to define this subset.</div>",
+                    "No filters yet. Add a column filter or range to narrow canonical data for this dataset.</div>",
                     sizing_mode="stretch_width",
                     margin=0,
                 )
             )
+
+        filters_section = pn.Column(
+            pn.pane.HTML("<h3 style='margin:0 0 0.25rem 0;'>Filters</h3>", sizing_mode="stretch_width"),
+            pn.pane.HTML(
+                f"<p class='td-muted' style='margin:0 0 0.75rem 0;color:#5b6472;'>"
+                f"{len(operations)} filter operation{'s' if len(operations) != 1 else ''}. "
+                "Applied downstream to canonical DB/cache data after materialization. "
+                "Operations are ANDed in order and save immediately.</p>",
+                sizing_mode="stretch_width",
+            ),
+            pn.Row(
+                add_type,
+                add_button,
+                sizing_mode="stretch_width",
+                styles={"align-items": "end"},
+                margin=(0, 0, 12, 0),
+            ),
+            pn.Column(*op_rows, sizing_mode="stretch_width", margin=0),
+            sizing_mode="stretch_width",
+            margin=0,
+        )
 
         return pn.Column(
             pn.Row(
@@ -3720,20 +3786,9 @@ class DashboardShell:
                 "<h2 style='margin:0 0 0.5rem 0;'>Dataset</h2>", sizing_mode="stretch_width"
             ),
             name_input,
-            pn.Row(
-                add_type,
-                add_button,
-                sizing_mode="stretch_width",
-                styles={"align-items": "end"},
-                margin=(0, 0, 12, 0),
-            ),
-            pn.pane.HTML(
-                f"<p class='td-muted' style='margin:0 0 0.75rem 0;color:#5b6472;'>"
-                f"{len(operations)} operation{'s' if len(operations) != 1 else ''}. "
-                "Operations are ANDed in order and save immediately.</p>",
-                sizing_mode="stretch_width",
-            ),
-            pn.Column(*op_rows, sizing_mode="stretch_width", margin=0),
+            self._render_dataset_sources_section(dataset),
+            self._render_dataset_sync_section(dataset),
+            filters_section,
             css_classes=["td-canvas"],
             sizing_mode="stretch_both",
             styles={

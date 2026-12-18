@@ -535,27 +535,30 @@ The selected page and selected dataset are persisted per token label
   count, a `Delete` control, and a `Download` control. Rows are ordered by the
   shared `datasets` list order.
 - `+ Add dataset` creates a dataset with a default generated name, persists it,
-  selects it, and opens its operations sub-page.
-- Clicking a dataset name opens its operations sub-page (see below). The list is
-  hidden while a dataset is open, and a back control returns to the list.
+  selects it, and opens its detail page.
+- Clicking a dataset name opens its detail page (see below). The list is hidden
+  while a dataset is open, and a back control returns to the list.
 - `Delete` takes two clicks (delete, then `Confirm`), matching scene and figure
   deletion. Deleting a dataset does not delete any reading rows.
 - Reference count is always `0` for now: no figure-to-dataset binding exists in
   this phase. The count is shown for the eventual binding feature.
-- All reference counts are `0`; datasets are shared state and do not depend on a
-  scene.
 
-Dataset operations sub-page:
+Dataset detail page (ordered sections):
 
-- The title is editable and saves immediately; a blank name is rejected.
-- `+ Add operation` offers `column_filter`, `date_range`, and `value_range`.
-  Operations are ANDed in list order and edits save immediately (no Publish step).
-- `column_filter`: a field selector (currently every potential reading column),
-  plus a CrossSelector. Every unique server value discovered for the field starts
-  in the Include pane; moving values to Exclude removes matching rows.
-- `date_range`: a field selector (default `ts`) with start and end timestamps.
-- `value_range`: a `value` field selector with minimum and maximum numbers.
-- Each operation can be moved up/down in the order and deleted.
+1. **Sources** (top): a `MultiChoice` list of API endpoint instances (server-side
+   admin API options, labeled `name (config_id)`, value = instance config ID).
+   Empty selection is valid and means no scheduled pulls for this dataset.
+2. **Sync Settings**: universal settings applied to all selected sources for the
+   dataset: refresh interval (hours, 1-hour increments), aggregation method,
+   aggregation window size, and aggregation window unit.
+3. **Filters** (bottom): existing dataset operations (`column_filter`,
+   `date_range`, `value_range`) applied downstream to canonical DB/cache data
+   after materialization. Filters do not create upstream pull filters.
+
+Edits save immediately (no Publish step). Dataset demand is inferred from
+dataset configuration; users do not manage demand rows directly in the UI.
+Editors can edit dataset config for now (server-side admin/API authz still
+applies where used).
 
 Download:
 

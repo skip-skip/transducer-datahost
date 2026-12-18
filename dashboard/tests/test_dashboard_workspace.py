@@ -3491,10 +3491,61 @@ def _owner_shell(tmp_path, admin):
     )
 
 
-def test_owner_datasets_page_renders_demand_section(tmp_path) -> None:
+def test_owner_datasets_page_renders_sources_sync_filters_sections(tmp_path) -> None:
     shell = _owner_shell(tmp_path, FakeAdminClient())
     shell.page_selector.value = "datasets"
-    assert "Demand-driven API pulls" in _all_text(shell.view)
+    ds = shell.create_dataset("Sources")
+    assert ds is not None
+
+    text = _all_text(shell.view)
+    assert "Sources" in text
+    assert "Sync Settings" in text
+    assert "Filters" in text
+    assert "API endpoint instances" in text
+    assert "Refresh (hours)" in text
+    assert "Aggregation method" in text
+    assert "Window size" in text
+    assert "Window unit" in text
+    assert "Demand-driven API pulls" not in text
+    assert "Create / update dataset demand" not in text
+    assert "dataset demand" not in text.lower()
+    assert text.find("Sources") < text.find("Sync Settings") < text.find("Filters")
+
+
+def test_dataset_sources_multichoice_persists_instance_ids(tmp_path) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    _, ds = store.mutate(lambda data: datasets.create_dataset(data, "Sources"))
+    did = ds["id"]
+    store.mutate(lambda data: datasets.update_sources(data, did, ["mace-a"]))
+    stored = next(d for d in store.load()["datasets"] if d["id"] == did)
+    assert stored["sources"] == ["mace-a"]
+
+
+def test_dataset_sync_settings_persist(tmp_path) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    _, ds = store.mutate(lambda data: datasets.create_dataset(data, "Sync"))
+    did = ds["id"]
+    store.mutate(
+        lambda data: datasets.update_sync(
+            data,
+            did,
+            {
+                "enabled": False,
+                "refresh_interval_hours": 6,
+                "aggregation_method": "max",
+                "aggregation_window": {"size": 15, "unit": "minute"},
+            },
+        )
+    )
+    stored = next(d for d in store.load()["datasets"] if d["id"] == did)
+    assert stored["sync"] == {
+        "enabled": False,
+        "refresh_interval_hours": 6,
+        "aggregation_method": "max",
+        "aggregation_window": {"size": 15, "unit": "minute"},
+    }
 
 
 def test_api_endpoints_page_shows_templates_and_instances_to_owner_only(tmp_path) -> None:
