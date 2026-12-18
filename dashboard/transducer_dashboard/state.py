@@ -8,9 +8,9 @@ atomically replaces ``state.json``.
 Version 1 documents (personal/shared figures) are archived to ``state.v1.json``.
 Version 2 documents (series-based figures) are archived to ``state.v2.json``.
 Version 3 documents (mappings without an aggregation method) are archived to
-``state.v3.json``. Any of them is replaced with a fresh version 5 document.
-Version 4 documents are migrated additively to version 5 (scenes preserved,
-``datasets`` added).
+``state.v3.json``. Any of them is replaced with a fresh version 6 document.
+Version 4 documents are migrated additively to version 5, then v6 (scenes
+preserved, ``datasets`` added/extended).
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from typing import Any
 
 from filelock import FileLock
 
-STATE_VERSION = 5
+STATE_VERSION = 6
 STATE_FILENAME = "state.json"
 BACKUP_FILENAME = "state.json.bak"
 ARCHIVE_V1_FILENAME = "state.v1.json"
@@ -56,6 +56,14 @@ DEFAULT_FIGURE_HEIGHT = 2
 X_COLUMNS = ("ts", "ts_utc")
 Y_COLUMNS = ("value",)
 AGGREGATIONS = ("mean", "min", "max", "count", "sum")
+DATASET_AGGREGATIONS = ("mean", "min", "max", "count", "sum", "latest", "none")
+AGGREGATION_WINDOWS = ("minute", "hour", "day")
+DEFAULT_DATASET_SYNC = {
+    "enabled": True,
+    "refresh_interval_hours": 1,
+    "aggregation_method": "mean",
+    "aggregation_window": {"size": 1, "unit": "hour"},
+}
 COLOR_COLUMNS = (
     None,
     "location",
@@ -166,8 +174,14 @@ UI_KEYS = frozenset(
     }
 )
 
-DATASET_KEYS = frozenset({"id", "name", "operations", "created_at", "updated_at"})
-REQUIRED_DATASET_KEYS = DATASET_KEYS
+DATASET_KEYS = frozenset(
+    {"id", "name", "operations", "sources", "sync", "created_at", "updated_at"}
+)
+REQUIRED_DATASET_KEYS = frozenset({"id", "name", "operations", "created_at", "updated_at"})
+DATASET_SYNC_KEYS = frozenset(
+    {"enabled", "refresh_interval_hours", "aggregation_method", "aggregation_window"}
+)
+DATASET_AGGREGATION_WINDOW_KEYS = frozenset({"size", "unit"})
 OPERATION_KEYS = frozenset(
     {"id", "type", "field", "include", "exclude", "start", "end", "min", "max"}
 )
@@ -192,11 +206,22 @@ def default_ui() -> dict[str, Any]:
     }
 
 
+def default_dataset_sync() -> dict[str, Any]:
+    return {
+        "enabled": bool(DEFAULT_DATASET_SYNC["enabled"]),
+        "refresh_interval_hours": int(DEFAULT_DATASET_SYNC["refresh_interval_hours"]),
+        "aggregation_method": str(DEFAULT_DATASET_SYNC["aggregation_method"]),
+        "aggregation_window": dict(DEFAULT_DATASET_SYNC["aggregation_window"]),
+    }
+
+
 def default_dataset(name: str, dataset_id: str, now: str) -> dict[str, Any]:
     return {
         "id": dataset_id,
         "name": name,
         "operations": [],
+        "sources": [],
+        "sync": default_dataset_sync(),
         "created_at": now,
         "updated_at": now,
     }
@@ -459,7 +484,7 @@ def normalize_state(data: dict[str, Any]) -> dict[str, Any]:
         }
         for scene in data["scenes"]
     ]
-    normalized["datasets"] = list(data.get("datasets", []))
+    normalized["datasets"] = [normalize_dataset(dataset) for dataset in data.get("datasets", [])]
     ui: dict[str, Any] = {}
     for label, entry in data.get("ui", {}).items():
         if isinstance(entry, dict):
@@ -644,6 +669,99 @@ def _validate_operation(operation: Any, where: str) -> None:
         _number(operation["max"], f"{where}.max")
 
 
+def normalize_dataset_sync(sync: Any) -> dict[str, Any]:
+    """Return dataset sync settings with defaults filled in."""
+
+    normalized = default_dataset_sync()
+    if not isinstance(sync, dict):
+        return normalized
+    for key in DATASET_SYNC_KEYS:
+        if key in sync and sync[key] is not None:
+            normalized[key] = sync[key]
+    window = sync.get("aggregation_window") if isinstance(sync, dict) else None
+    if isinstance(window, dict):
+        merged_window = dict(DEFAULT_DATASET_SYNC["aggregation_window"])
+        for key in DATASET_AGGREGATION_WINDOW_KEYS:
+            if key in window and window[key] is not None:
+                merged_window[key] = window[key]
+        normalized["aggregation_window"] = merged_window
+    return normalized
+
+
+def validate_dataset_sync(sync: Any, where: str = "sync") -> dict[str, Any]:
+    if not isinstance(sync, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(sync, DATASET_SYNC_KEYS, where, required=False)
+
+    if "enabled" in sync and not isinstance(sync["enabled"], bool):
+        raise StateError(f"{where}.enabled must be a boolean")
+
+    if "refresh_interval_hours" in sync:
+        refresh = _integer(sync["refresh_interval_hours"], f"{where}.refresh_interval_hours")
+        if refresh < 1:
+            raise StateError(f"{where}.refresh_interval_hours must be at least 1")
+
+    if "aggregation_method" in sync:
+        method = sync["aggregation_method"]
+        if method not in DATASET_AGGREGATIONS:
+            allowed = ", ".join(DATASET_AGGREGATIONS)
+            raise StateError(f"{where}.aggregation_method must be one of {allowed}")
+
+    if "aggregation_window" in sync:
+        window = sync["aggregation_window"]
+        if not isinstance(window, dict):
+            raise StateError(f"{where}.aggregation_window must be an object")
+        _check_keys(window, DATASET_AGGREGATION_WINDOW_KEYS, f"{where}.aggregation_window", required=False)
+        if "size" in window:
+            size = _integer(window["size"], f"{where}.aggregation_window.size")
+            if size < 1:
+                raise StateError(f"{where}.aggregation_window.size must be at least 1")
+        if "unit" in window:
+            unit = window["unit"]
+            if unit not in AGGREGATION_WINDOWS:
+                allowed = ", ".join(AGGREGATION_WINDOWS)
+                raise StateError(f"{where}.aggregation_window.unit must be one of {allowed}")
+    return sync
+
+
+def normalize_dataset_sources(sources: Any) -> list[str]:
+    if not isinstance(sources, list):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in sources:
+        if not isinstance(item, str):
+            continue
+        value = item.strip()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        cleaned.append(value)
+    return cleaned
+
+
+def validate_dataset_sources(sources: Any, where: str = "sources") -> list[str]:
+    if not isinstance(sources, list):
+        raise StateError(f"{where} must be a list")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for index, item in enumerate(sources):
+        value = _non_empty_string(item, f"{where}[{index}]")
+        if value in seen:
+            raise StateError(f"{where}[{index}] is a duplicate")
+        seen.add(value)
+        cleaned.append(value)
+    return cleaned
+
+
+def normalize_dataset(dataset: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(dataset)
+    normalized["operations"] = list(dataset.get("operations", []))
+    normalized["sources"] = normalize_dataset_sources(dataset.get("sources", []))
+    normalized["sync"] = normalize_dataset_sync(dataset.get("sync"))
+    return normalized
+
+
 def _validate_dataset(dataset: Any, where: str) -> None:
     if not isinstance(dataset, dict):
         raise StateError(f"{where} must be an object")
@@ -668,6 +786,11 @@ def _validate_dataset(dataset: Any, where: str) -> None:
         if op_id in seen:
             raise StateError(f"{op_where}.id is a duplicate")
         seen.add(op_id)
+
+    if "sources" in dataset:
+        validate_dataset_sources(dataset["sources"], f"{where}.sources")
+    if "sync" in dataset:
+        validate_dataset_sync(dataset["sync"], f"{where}.sync")
 
 
 def validate_ui(entry: Any, where: str = "ui") -> None:
@@ -818,6 +941,13 @@ class StateStore:
                 self._write_unlocked(fresh)
                 return fresh
             if version == 4:
+                migrated = dict(data)
+                migrated["version"] = 5
+                migrated.setdefault("datasets", [])
+                migrated.setdefault("ui", {})
+                data = migrated
+                version = 5
+            if version == 5:
                 migrated = dict(data)
                 migrated["version"] = STATE_VERSION
                 migrated.setdefault("datasets", [])

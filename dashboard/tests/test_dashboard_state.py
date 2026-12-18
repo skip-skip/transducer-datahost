@@ -57,7 +57,7 @@ def make_document(
     *scenes: dict[str, Any],
     ui: dict[str, Any] | None = None,
     datasets: list[dict[str, Any]] | None = None,
-    version: int = 5,
+    version: int = 6,
 ) -> dict[str, Any]:
     return {
         "version": version,
@@ -78,7 +78,7 @@ def test_ensure_creates_default_state(tmp_path) -> None:
 
     assert (tmp_path / "state.json").exists()
     assert store.load() == default_state()
-    assert default_state()["version"] == 5
+    assert default_state()["version"] == 6
 
 
 def test_roundtrip_and_backup(tmp_path) -> None:
@@ -196,7 +196,7 @@ def test_legacy_figure_fields_are_normalized_and_v4_is_migrated(tmp_path) -> Non
         "color": "identification",
     }
     persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
-    assert persisted["version"] == 5
+    assert persisted["version"] == 6
     assert persisted["datasets"] == []
     assert persisted["scenes"][0]["figures"][0]["template"] == "timeseries"
     assert persisted["scenes"][0]["figures"][0]["aggregation"] == "sum"
@@ -282,7 +282,7 @@ def test_v4_document_migrates_to_v5_without_rewriting_unknown_chart_settings(
     }
     assert loaded["template_settings"] == {"bivariate": {"line_width": 3.5}}
     persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
-    assert persisted["version"] == 5
+    assert persisted["version"] == 6
     assert persisted["datasets"] == []
 
 
@@ -636,7 +636,7 @@ def test_a_legend_without_hidden_channels_is_normalized_in_memory(tmp_path) -> N
 
     assert loaded["hidden_channels"] == []
     persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
-    assert persisted["version"] == 5
+    assert persisted["version"] == 6
     assert persisted["datasets"] == []
 
 
@@ -757,7 +757,7 @@ def make_dataset(dataset_id: str = "ds1", **overrides: Any) -> dict[str, Any]:
     return dataset
 
 
-def test_v4_state_migrates_to_v5_with_datasets_default(tmp_path) -> None:
+def test_v4_state_migrates_to_v6_with_dataset_defaults(tmp_path) -> None:
     store = StateStore(tmp_path)
     store.ensure()
     write_document(
@@ -767,7 +767,7 @@ def test_v4_state_migrates_to_v5_with_datasets_default(tmp_path) -> None:
 
     loaded = store.load()
 
-    assert loaded["version"] == 5
+    assert loaded["version"] == 6
     assert loaded["datasets"] == []
     assert loaded["scenes"][0]["id"] == "s1"
     assert loaded["ui"]["alice"]["selected_scene_id"] == "s1"
@@ -796,6 +796,56 @@ def test_dataset_state_validation_accepts_operations() -> None:
     assert validated["datasets"][0]["operations"][0]["type"] == "column_filter"
 
 
+def test_v5_state_migrates_to_v6_with_dataset_sources_and_sync(tmp_path) -> None:
+    store = StateStore(tmp_path)
+    store.ensure()
+    write_document(
+        tmp_path,
+        {
+            "version": 5,
+            "scenes": [make_scene()],
+            "datasets": [make_dataset()],
+            "ui": {"alice": {"selected_scene_id": "s1", "page": "datasets", "selected_dataset_id": "ds1"}},
+        },
+    )
+
+    loaded = store.load()
+
+    assert loaded["version"] == 6
+    assert loaded["datasets"][0]["sources"] == []
+    assert loaded["datasets"][0]["sync"] == {
+        "enabled": True,
+        "refresh_interval_hours": 1,
+        "aggregation_method": "mean",
+        "aggregation_window": {"size": 1, "unit": "hour"},
+    }
+    assert loaded["ui"]["alice"]["selected_dataset_id"] == "ds1"
+
+
+def test_dataset_state_validation_accepts_sources_and_sync() -> None:
+    from transducer_dashboard.state import validate_state
+
+    document = make_document(
+        datasets=[
+            make_dataset(
+                sources=["inst-a", "inst-b"],
+                sync={
+                    "enabled": False,
+                    "refresh_interval_hours": 6,
+                    "aggregation_method": "max",
+                    "aggregation_window": {"size": 15, "unit": "minute"},
+                },
+            )
+        ],
+        ui={"alice": {"page": "datasets", "selected_dataset_id": "ds1"}},
+        version=6,
+    )
+
+    validated = validate_state(document)
+    assert validated["datasets"][0]["sources"] == ["inst-a", "inst-b"]
+    assert validated["datasets"][0]["sync"]["aggregation_window"] == {"size": 15, "unit": "minute"}
+
+
 @pytest.mark.parametrize(
     "dataset, match",
     [
@@ -805,6 +855,20 @@ def test_dataset_state_validation_accepts_operations() -> None:
         (
             {"id": "ds1", "name": "D", "operations": [{"id": "op1", "type": "bad", "field": "x"}], "created_at": "t", "updated_at": "t"},
             "type must be one of",
+        ),
+        ({"id": "ds1", "name": "D", "operations": [], "sources": "nope", "created_at": "t", "updated_at": "t"}, "sources must be a list"),
+        ({"id": "ds1", "name": "D", "operations": [], "sources": ["a", "a"], "created_at": "t", "updated_at": "t"}, "duplicate"),
+        (
+            {"id": "ds1", "name": "D", "operations": [], "sync": {"refresh_interval_hours": 0}, "created_at": "t", "updated_at": "t"},
+            "refresh_interval_hours must be at least 1",
+        ),
+        (
+            {"id": "ds1", "name": "D", "operations": [], "sync": {"aggregation_method": "median"}, "created_at": "t", "updated_at": "t"},
+            "aggregation_method must be one of",
+        ),
+        (
+            {"id": "ds1", "name": "D", "operations": [], "sync": {"aggregation_window": {"size": 1, "unit": "week"}}, "created_at": "t", "updated_at": "t"},
+            "aggregation_window.unit must be one of",
         ),
         (
             {

@@ -11,7 +11,15 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from .state import OPERATION_TYPES, StateError, validate_state
+from .state import (
+    OPERATION_TYPES,
+    STATE_VERSION,
+    StateError,
+    default_dataset_sync,
+    normalize_dataset_sources,
+    normalize_dataset_sync,
+    validate_state,
+)
 
 DEFAULT_DATASET_PREFIX = "Dataset"
 
@@ -75,6 +83,8 @@ def create_dataset(state: dict[str, Any], name: str | None = None) -> dict[str, 
         "id": new_id("ds"),
         "name": cleaned,
         "operations": [],
+        "sources": [],
+        "sync": default_dataset_sync(),
         "created_at": now,
         "updated_at": now,
     }
@@ -164,7 +174,7 @@ def _validate_dataset_state(dataset: dict[str, Any]) -> None:
     try:
         validate_state(
             {
-                "version": 5,
+                "version": STATE_VERSION,
                 "scenes": [],
                 "ui": {},
                 "datasets": [dataset],
@@ -262,6 +272,63 @@ def reorder_operation(
     operations.insert(new_index, operation)
     dataset["updated_at"] = _now()
     return operation
+
+
+def update_sources(
+    state: dict[str, Any], dataset_id: str, sources: list[str]
+) -> dict[str, Any]:
+    dataset = get_dataset(state, dataset_id)
+    before = list(dataset.get("sources", []))
+    # Validate strictly (no silent drops) then store normalized unique values.
+    if not isinstance(sources, list):
+        raise DatasetError("sources must be a list")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for index, item in enumerate(sources):
+        if not isinstance(item, str) or not item.strip():
+            raise DatasetError(f"sources[{index}] must be a non-empty string")
+        value = item.strip()
+        if value in seen:
+            raise DatasetError(f"sources[{index}] is a duplicate")
+        seen.add(value)
+        cleaned.append(value)
+    dataset["sources"] = cleaned
+    dataset["updated_at"] = _now()
+    try:
+        _validate_dataset_state(dataset)
+    except DatasetError:
+        dataset["sources"] = before
+        raise
+    return dataset
+
+
+def update_sync(
+    state: dict[str, Any], dataset_id: str, sync: dict[str, Any]
+) -> dict[str, Any]:
+    dataset = get_dataset(state, dataset_id)
+    before = dict(dataset.get("sync") or {})
+    if not isinstance(sync, dict):
+        raise DatasetError("sync must be an object")
+    candidate = normalize_dataset_sync(before)
+    for key in ("enabled", "refresh_interval_hours", "aggregation_method"):
+        if key in sync:
+            candidate[key] = sync[key]
+    if "aggregation_window" in sync:
+        window = sync["aggregation_window"]
+        if isinstance(window, dict):
+            base_window = dict(candidate.get("aggregation_window") or {})
+            base_window.update(window)
+            candidate["aggregation_window"] = base_window
+        else:
+            candidate["aggregation_window"] = window
+    dataset["sync"] = normalize_dataset_sync(candidate)
+    dataset["updated_at"] = _now()
+    try:
+        _validate_dataset_state(dataset)
+    except DatasetError:
+        dataset["sync"] = before
+        raise
+    return dataset
 
 
 def count_operations(dataset: dict[str, Any]) -> int:

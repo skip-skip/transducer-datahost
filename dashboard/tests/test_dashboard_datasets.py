@@ -14,6 +14,13 @@ def test_create_rename_delete_dataset() -> None:
     ds = datasets.create_dataset(state, "Subset A")
     assert ds["name"] == "Subset A"
     assert ds["operations"] == []
+    assert ds["sources"] == []
+    assert ds["sync"] == {
+        "enabled": True,
+        "refresh_interval_hours": 1,
+        "aggregation_method": "mean",
+        "aggregation_window": {"size": 1, "unit": "hour"},
+    }
     assert state["datasets"][0]["id"] == ds["id"]
 
     datasets.rename_dataset(state, ds["id"], "Subset B")
@@ -111,3 +118,43 @@ def test_reference_count_is_zero_for_now() -> None:
     state = make_state()
     ds = datasets.create_dataset(state)
     assert datasets.count_references(state, ds["id"]) == 0
+
+
+def test_update_sources_and_sync_preserve_operations_and_validate() -> None:
+    state = make_state()
+    ds = datasets.create_dataset(state, "Subset A")
+    op = datasets.add_operation(
+        state,
+        ds["id"],
+        datasets.make_column_filter("location", include=["A"], exclude=[]),
+    )
+    before_updated = ds["updated_at"]
+
+    datasets.update_sources(state, ds["id"], ["inst-a", "inst-b"])
+    assert ds["sources"] == ["inst-a", "inst-b"]
+    assert [o["id"] for o in ds["operations"]] == [op["id"]]
+    assert ds["updated_at"] >= before_updated
+
+    datasets.update_sync(
+        state,
+        ds["id"],
+        {
+            "enabled": False,
+            "refresh_interval_hours": 6,
+            "aggregation_method": "max",
+            "aggregation_window": {"size": 15, "unit": "minute"},
+        },
+    )
+    assert ds["sync"]["enabled"] is False
+    assert ds["sync"]["refresh_interval_hours"] == 6
+    assert ds["sync"]["aggregation_method"] == "max"
+    assert ds["sync"]["aggregation_window"] == {"size": 15, "unit": "minute"}
+    assert [o["id"] for o in ds["operations"]] == [op["id"]]
+
+    with pytest.raises(datasets.DatasetError, match="sources"):
+        datasets.update_sources(state, ds["id"], ["inst-a", "inst-a"])
+    assert ds["sources"] == ["inst-a", "inst-b"]
+
+    with pytest.raises(datasets.DatasetError, match="refresh_interval_hours"):
+        datasets.update_sync(state, ds["id"], {"refresh_interval_hours": 0})
+    assert ds["sync"]["refresh_interval_hours"] == 6

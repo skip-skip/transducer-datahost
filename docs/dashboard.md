@@ -207,7 +207,7 @@ Datasets page.
 
 ```json
 {
-  "version": 5,
+  "version": 6,
   "scenes": [
     {
       "id": "6b1e0c...",
@@ -322,11 +322,11 @@ Rules:
 - Figure and scene IDs are UUIDs because there is no database identity column.
   Dataset IDs are UUIDs for the same reason.
 
-A version 4 state document is migrated additively to version 5 on first load (scenes
-preserved; `datasets` and new UI defaults added). Version 1/2/3 documents are
-archived as `state.v1.json` / `state.v2.json` / `state.v3.json` and replaced with a
-fresh empty version 5 document. No settings from any archive are imported into the
-shared scenes; they can only be recreated by hand.
+A version 4/5 state document is migrated additively to version 6 on first load
+(scenes preserved; `datasets` and new dataset UI/default fields added). Version
+1/2/3 documents are archived as `state.v1.json` / `state.v2.json` / `state.v3.json`
+and replaced with a fresh empty version 6 document. No settings from any archive
+are imported into the shared scenes; they can only be recreated by hand.
 
 Write safety:
 
