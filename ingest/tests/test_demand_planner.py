@@ -2,7 +2,14 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from transducer_ingest.datasources.demand_planner import is_due, make_job_key, plan_dataset_pull, window_for_hourly_cadence
+from transducer_ingest.datasources.demand_planner import (
+    is_due,
+    make_bucket_job_key,
+    make_job_key,
+    plan_dataset_pull,
+    plan_reduced_source_pulls,
+    window_for_hourly_cadence,
+)
 from transducer_ingest.datasources.dataset_demand_store import DatasetDemandRecord
 
 
@@ -79,3 +86,56 @@ def test_job_key_changes_with_window():
     a = make_job_key(dataset_id="ds1", source_id="s", capability_id="c", window={"start":"a","end":"b"}, aggregation_method="mean", aggregation_window={"size":1,"unit":"hour"})
     b = make_job_key(dataset_id="ds1", source_id="s", capability_id="c", window={"start":"a","end":"c"}, aggregation_method="mean", aggregation_window={"size":1,"unit":"hour"})
     assert a != b
+
+
+def test_bucket_job_key_ignores_dataset_and_normalizes():
+    a = make_bucket_job_key(source_id="s", capability_id="c", window={"start":"a","end":"b"}, aggregation_method="MEAN", aggregation_window={"size":1,"unit":"HOUR"})
+    b = make_bucket_job_key(source_id="s", capability_id="c", window={"start":"a","end":"b"}, aggregation_method="mean", aggregation_window={"size":1,"unit":"hour"})
+    assert a == b
+
+
+def test_plan_reduced_source_pulls_collapses_same_bucket_and_min_refresh():
+    now = datetime(2026,1,2,15,5,tzinfo=UTC)
+    d1 = _demand(dataset_id="ds1", refresh_interval_hours=6)
+    d2 = _demand(dataset_id="ds2", refresh_interval_hours=2, filter_definition=[{"field":"location_code","op":"eq","value":"X"}])
+    cfg = FakeCfg()
+    reduced, skipped = plan_reduced_source_pulls([d1, d2], source_configs={"mace-example": cfg}, source_states={"mace-example": None}, now=now)
+    assert not skipped
+    assert len(reduced) == 1
+    p = reduced[0]
+    assert p.refresh_interval_hours == 2  # min wins
+    assert p.due is True
+    # Deterministic hourly window: end=floor(now)=15:00, start=end-2h-2h lookback=11:00
+    assert p.window == {"start": "2026-01-02T11:00:00Z", "end": "2026-01-02T15:00:00Z"}
+    assert sorted(p.contributing_dataset_ids or []) == ["ds1", "ds2"]
+    assert p.job_key == p.bucket_key
+
+
+def test_plan_reduced_source_pulls_separates_different_agg_window():
+    now = datetime(2026,1,2,15,5,tzinfo=UTC)
+    d1 = _demand(dataset_id="ds1", aggregation_method="mean", aggregation_window={"size":1,"unit":"hour"})
+    d2 = _demand(dataset_id="ds2", aggregation_method="max", aggregation_window={"size":1,"unit":"hour"})
+    cfg = FakeCfg()
+    reduced, skipped = plan_reduced_source_pulls([d1, d2], source_configs={"mace-example": cfg}, source_states={"mace-example": None}, now=now)
+    assert not skipped
+    assert len(reduced) == 2
+    assert {p.aggregation_method for p in reduced} == {"mean", "max"}
+
+
+def test_plan_reduced_source_pulls_no_active_demands():
+    reduced, skipped = plan_reduced_source_pulls([], source_configs={}, source_states={}, now=datetime(2026,1,2,15,5,tzinfo=UTC))
+    assert reduced == []
+    assert skipped == []
+
+
+def test_plan_reduced_source_pulls_is_idempotent():
+    now = datetime(2026,1,2,15,5,tzinfo=UTC)
+    d1 = _demand(dataset_id="ds1", refresh_interval_hours=2)
+    d2 = _demand(dataset_id="ds2", refresh_interval_hours=6)
+    cfg = FakeCfg()
+    a, sa = plan_reduced_source_pulls([d1, d2], source_configs={"mace-example": cfg}, source_states={"mace-example": None}, now=now)
+    b, sb = plan_reduced_source_pulls([d1, d2], source_configs={"mace-example": cfg}, source_states={"mace-example": None}, now=now)
+    assert [p.to_dict() for p in a] == [p.to_dict() for p in b]
+    assert sa == sb == []
+    assert len(a) == 1
+    assert a[0].job_key == b[0].job_key

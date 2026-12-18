@@ -87,6 +87,61 @@ class FakeCredStore:
         pass
 
 
+def test_scheduler_reduces_same_bucket_to_one_pull(monkeypatch):
+    conn = FakeConn()
+    class TwoDemand:
+        def __init__(self, conn): pass
+        def list(self):
+            return [
+                _demand(),
+                DatasetDemandRecord(
+                    dataset_id="ds2", name="DS2", enabled=True, owner=None, description=None, tags={},
+                    target_source_id="src1", target_capability_id="cap1", refresh_interval_hours=6,
+                    aggregation_method="mean", aggregation_window={"type":"rolling_hours","hours":24},
+                    filter_definition=[{"field":"location_code","op":"eq","value":"X"}],
+                    freshness_policy={}, retention_policy={}, metadata={},
+                ),
+            ]
+    monkeypatch.setattr("transducer_ingest.datasources.scheduler.DbDatasetDemandStore", TwoDemand)
+    monkeypatch.setattr("transducer_ingest.datasources.scheduler.DbConfigStore", FakeConfigStore)
+    monkeypatch.setattr("transducer_ingest.datasources.scheduler.DatasourceCredentialStore", FakeCredStore)
+    monkeypatch.setattr("transducer_ingest.datasources.scheduler.SecretResolver", lambda credential_store=None: object())
+
+    res = run_demand_scheduler_once(conn, now=datetime(2026,1,2,15,5,tzinfo=UTC), dry_run=True).to_dict()
+    assert len(res["planned"]) == 1
+    assert len(res["executed"]) == 1
+    p = res["planned"][0]
+    assert p["refresh_interval_hours"] == 6  # min wins
+    assert sorted(p["contributing_dataset_ids"]) == ["ds1", "ds2"]
+    assert p["contributing_dataset_count"] == 2
+
+
+def test_scheduler_separates_buckets_for_different_agg_window(monkeypatch):
+    conn = FakeConn()
+    class TwoDemand:
+        def __init__(self, conn): pass
+        def list(self):
+            return [
+                _demand(),
+                DatasetDemandRecord(
+                    dataset_id="ds2", name="DS2", enabled=True, owner=None, description=None, tags={},
+                    target_source_id="src1", target_capability_id="cap1", refresh_interval_hours=24,
+                    aggregation_method="max", aggregation_window={"type":"rolling_hours","hours":1},
+                    filter_definition=[], freshness_policy={}, retention_policy={}, metadata={},
+                ),
+            ]
+    monkeypatch.setattr("transducer_ingest.datasources.scheduler.DbDatasetDemandStore", TwoDemand)
+    monkeypatch.setattr("transducer_ingest.datasources.scheduler.DbConfigStore", FakeConfigStore)
+    monkeypatch.setattr("transducer_ingest.datasources.scheduler.DatasourceCredentialStore", FakeCredStore)
+    monkeypatch.setattr("transducer_ingest.datasources.scheduler.SecretResolver", lambda credential_store=None: object())
+
+    res = run_demand_scheduler_once(conn, now=datetime(2026,1,2,15,5,tzinfo=UTC), dry_run=True).to_dict()
+    assert len(res["planned"]) == 2
+    # same source tick limit means second is deferred by source rate limit
+    assert len([e for e in res["executed"] if e.get("status") == "planned"]) == 1
+    assert any(s.get("reason") == "source_rate_limited" for s in res["skipped"])
+
+
 def test_scheduler_dry_run_plans_due_job(monkeypatch):
     conn = FakeConn()
     monkeypatch.setattr("transducer_ingest.datasources.scheduler.DbDatasetDemandStore", FakeDemandStore)

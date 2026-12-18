@@ -9,7 +9,7 @@ from .config_store import DbConfigStore
 from .credential_store import DatasourceCredentialStore
 from .dataset_demand_store import DbDatasetDemandStore
 from .cache_store import DbCacheStore
-from .demand_planner import PlannedPull, plan_dataset_pull
+from .demand_planner import PlannedPull, make_bucket_identity, plan_reduced_source_pulls
 from .runner import load_source as run_load_source
 from .secrets import SecretResolver
 
@@ -115,6 +115,28 @@ def _existing_success_for_job(conn, *, config_id: str, job_key: str) -> bool:
         return cur.fetchone() is not None
 
 
+def _last_success_for_bucket(conn, *, config_id: str, bucket_identity: str) -> str | None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT MAX(finished_at)
+              FROM ingest.datasource_run
+             WHERE config_id=%s
+               AND status='success'
+               AND COALESCE(summary->>'bucket_identity', summary->>'job_key')=%s
+            """,
+            (config_id, bucket_identity),
+        )
+        row = cur.fetchone()
+    if not row or row[0] is None:
+        return None
+    val = row[0]
+    try:
+        return val.isoformat()
+    except Exception:
+        return str(val)
+
+
 def run_demand_scheduler_once(
     conn,
     *,
@@ -125,62 +147,117 @@ def run_demand_scheduler_once(
 ) -> SchedulerResult:
     """Plan and optionally execute datasource pulls from active dataset demand.
 
-    No active demand => no pull. Side-effecting capabilities are skipped unless explicitly allowed.
+    No active demand => no pull. Demands are reduced per source/capability/aggregation/window bucket
+    before execution (min refresh interval wins). Filters are downstream-only.
+    Side-effecting capabilities are skipped unless explicitly allowed.
     """
     now = now or datetime.now(UTC)
     demands = DbDatasetDemandStore(conn).list()
     cfg_store = DbConfigStore(conn)
     resolver = SecretResolver(credential_store=DatasourceCredentialStore(conn))
-
     cache_store = DbCacheStore(conn)
-    planned: list[dict[str, Any]] = []
-    executed: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
 
-    due_plans: list[tuple[PlannedPull, Any, dict[str, Any] | None]] = []
     active_dataset_ids: list[str] = [d.dataset_id for d in demands if d.enabled]
-    for demand in demands:
-        cfg = cfg_store.get(demand.target_source_id)
-        if cfg is not None and cfg.kind != "instance":
-            skipped.append({
-                "dataset_id": demand.dataset_id,
-                "source_id": demand.target_source_id,
-                "capability_id": demand.target_capability_id,
-                "reason": "template_not_runnable",
-                "due": False,
-            })
-            continue
-        state = cfg_store.get_status(demand.target_source_id) if cfg is not None else None
-        plan = plan_dataset_pull(
-            demand,
-            source_config=cfg,
-            source_state=state,
-            now=now,
-            allow_side_effects=allow_side_effects,
-        )
-        if plan is None:
-            continue
-        item = plan.to_dict()
-        planned.append(item)
-        if not plan.due or not plan.job_key:
-            skipped.append(item)
-            continue
-        try:
-            cache_store.record_planned_window(plan, now=now)
-        except Exception:
-            # cache metadata is best-effort in this slice; pull planning still proceeds
-            pass
-        due_plans.append((plan, cfg, state))
+    source_configs = {d.target_source_id: cfg_store.get(d.target_source_id) for d in demands}
+    source_states = {sid: (cfg_store.get_status(sid) if cfg is not None else None) for sid, cfg in source_configs.items()}
 
-    # mark windows for datasets no longer active in demand table as stale/unreferenced
+    # Initial reduction uses source-level state for cheap window/due estimation.
+    reduced_plans, skipped_plans = plan_reduced_source_pulls(
+        demands,
+        source_configs=source_configs,
+        source_states=source_states,
+        now=now,
+        allow_side_effects=allow_side_effects,
+    )
+
+    # Refine due per reduced bucket using bucket-specific last success (not whole-source last success).
+    # This prevents one bucket from starving another bucket for the same source and also prevents a
+    # recent success in a different bucket from suppressing a never-pulled bucket.
+    refined: list[PlannedPull] = []
+    for plan in reduced_plans:
+        if not plan.job_key:
+            refined.append(plan)
+            continue
+        bucket_identity = make_bucket_identity(
+            source_id=plan.source_id,
+            capability_id=plan.capability_id,
+            aggregation_method=plan.aggregation_method,
+            aggregation_window=plan.aggregation_window,
+        )
+        last = _last_success_for_bucket(conn, config_id=plan.source_id, bucket_identity=bucket_identity)
+        from .demand_planner import is_due, window_for_hourly_cadence, make_bucket_job_key
+        refresh_hours = max(1, int(plan.refresh_interval_hours or 1))
+        window = window_for_hourly_cadence(now=now, refresh_interval_hours=refresh_hours)
+        due = is_due(now=now, refresh_interval_hours=refresh_hours, last_success_at=last)
+        job_key = make_bucket_job_key(
+            source_id=plan.source_id,
+            capability_id=plan.capability_id,
+            window=window,
+            aggregation_method=plan.aggregation_method,
+            aggregation_window=plan.aggregation_window,
+        )
+        plan = PlannedPull(
+            job_key=job_key,
+            dataset_id=plan.dataset_id,
+            source_id=plan.source_id,
+            capability_id=plan.capability_id,
+            window=window,
+            aggregation_method=plan.aggregation_method,
+            aggregation_window=plan.aggregation_window,
+            due=due,
+            reason="due" if due else "not_due",
+            refresh_interval_hours=refresh_hours,
+            bucket_key=job_key,
+            contributing_dataset_ids=plan.contributing_dataset_ids,
+        )
+        setattr(plan, "_bucket_identity", bucket_identity)
+        refined.append(plan)
+    reduced_plans = refined
+
+    planned: list[dict[str, Any]] = [p.to_dict() for p in reduced_plans]
+    executed: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = [p.to_dict() for p in skipped_plans]
+
+    # Mark stale/unreferenced windows before planning/execution bookkeeping.
     try:
         stale_marked = cache_store.mark_unreferenced_stale(active_dataset_ids=sorted(set(active_dataset_ids)), now=now)
     except Exception:
         stale_marked = 0
 
-    # one job per source per tick (simple per-source rate limit)
+    due_plans: list[tuple[PlannedPull, Any]] = []
+    for plan in reduced_plans:
+        if not plan.due or not plan.job_key:
+            skipped.append(plan.to_dict())
+            continue
+        cfg = source_configs.get(plan.source_id)
+        # Record planned window per contributing dataset (provenance linkage) while executing once per bucket.
+        for ds_id in (plan.contributing_dataset_ids or [plan.dataset_id]):
+            if not ds_id:
+                continue
+            per_ds_plan = PlannedPull(
+                job_key=plan.job_key,
+                dataset_id=ds_id,
+                source_id=plan.source_id,
+                capability_id=plan.capability_id,
+                window=plan.window,
+                aggregation_method=plan.aggregation_method,
+                aggregation_window=plan.aggregation_window,
+                due=plan.due,
+                reason=plan.reason,
+                refresh_interval_hours=plan.refresh_interval_hours,
+                bucket_key=plan.bucket_key,
+                contributing_dataset_ids=plan.contributing_dataset_ids,
+            )
+            try:
+                cache_store.record_planned_window(per_ds_plan, now=now)
+            except Exception:
+                pass
+        due_plans.append((plan, cfg))
+
+    # One job per source per tick (simple per-source rate limit). Distinct required buckets
+    # that are deferred remain due and will be picked up on subsequent ticks (no starvation).
     seen_sources: set[str] = set()
-    for plan, cfg, _state in due_plans:
+    for plan, cfg in due_plans:
         if limit is not None and len(executed) >= limit:
             skipped.append({**plan.to_dict(), "reason": "limit_reached"})
             continue
@@ -201,10 +278,15 @@ def run_demand_scheduler_once(
         summary: dict[str, Any] = {
             "mode": "demand_scheduler",
             "job_key": plan.job_key,
+            "bucket_key": plan.bucket_key,
+            "bucket_identity": getattr(plan, "_bucket_identity", plan.bucket_key),
             "dataset_id": plan.dataset_id,
+            "dataset_ids": list(plan.contributing_dataset_ids or []),
+            "contributing_dataset_count": len(plan.contributing_dataset_ids or []),
             "capability_id": plan.capability_id,
             "aggregation_method": plan.aggregation_method,
             "aggregation_window": plan.aggregation_window,
+            "refresh_interval_hours": plan.refresh_interval_hours,
             "window": plan.window,
         }
         try:
@@ -212,7 +294,7 @@ def run_demand_scheduler_once(
                 "window": dict(plan.window),
                 "cursor": {"last_observed_at": plan.window.get("start"), "start": plan.window.get("start"), "end": plan.window.get("end")},
                 "demand": {
-                    "dataset_id": plan.dataset_id,
+                    "dataset_ids": list(plan.contributing_dataset_ids or []),
                     "capability_id": plan.capability_id,
                     "aggregation_method": plan.aggregation_method,
                     "aggregation_window": plan.aggregation_window,
@@ -240,15 +322,18 @@ def run_demand_scheduler_once(
             )
             try:
                 load = result.get("load") or {}
-                cache_store.mark_refreshed(
-                    dataset_id=plan.dataset_id,
-                    job_key=plan.job_key,
-                    payload_sha256=(result.get("fetch") or {}).get("sha256"),
-                    source_file_id=load.get("source_file_id"),
-                    rows_materialized=load.get("created_results"),
-                    bytes_materialized=(result.get("fetch") or {}).get("byte_size"),
-                    now=finished,
-                )
+                for ds_id in (plan.contributing_dataset_ids or [plan.dataset_id]):
+                    if not ds_id:
+                        continue
+                    cache_store.mark_refreshed(
+                        dataset_id=ds_id,
+                        job_key=plan.job_key,
+                        payload_sha256=(result.get("fetch") or {}).get("sha256"),
+                        source_file_id=load.get("source_file_id"),
+                        rows_materialized=load.get("created_results"),
+                        bytes_materialized=(result.get("fetch") or {}).get("byte_size"),
+                        now=finished,
+                    )
             except Exception:
                 pass
             conn.commit()
@@ -260,7 +345,6 @@ def run_demand_scheduler_once(
                 conn.rollback()
             except Exception:
                 pass
-            # best-effort failure audit record in a fresh transaction
             try:
                 _record_run(
                     conn,
@@ -281,4 +365,6 @@ def run_demand_scheduler_once(
                     pass
             executed.append({**plan.to_dict(), "status": "failed", "error": err[:500]})
 
-    return SchedulerResult(planned=planned, executed=executed, skipped=skipped + ([{"reason":"stale_marked","count":stale_marked}] if stale_marked else []))
+    if stale_marked:
+        skipped.append({"reason": "stale_marked", "count": stale_marked})
+    return SchedulerResult(planned=planned, executed=executed, skipped=skipped)

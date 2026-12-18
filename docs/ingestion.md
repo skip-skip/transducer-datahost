@@ -64,6 +64,8 @@ fields to canonical observation targets (type/unit/timezone metadata). See
 
 **Ticket 018 (implemented, first slice):** scheduler records planned/refreshed demand windows in `cache.dataset_window` and marks windows for disabled/absent demand as stale/unreferenced. `transducer-ingest cache-gc [--dry-run]` retires stale unreferenced cache metadata/link rows (`cache.*` only; no `observation.*` deletions) and records `cache.gc_run` audit rows. Non-replayable candidates are skipped by GC.
 
+**Ticket 032 (implemented):** scheduler reduces inferred dataset-source demands before execution. Demands are grouped by bucket (`target_source_id` + `target_capability_id` + normalized aggregation method/window); different agg/window/method stay separate. Per bucket: `refresh_interval_hours` is the minimum across contributing datasets, due/window is computed from that reduced interval, and one pull executes per due bucket window (bucket job key, not dataset id). Run summaries/cache metadata record contributing dataset IDs/count; per-dataset cache windows are recorded for provenance/materialization linkage. Filters are downstream-only and do not affect pull planning.
+
 Planned behavior (not implemented yet):
 
 - **Datasets declare demand**: target API endpoint/capability, refresh frequency in 1-hour
