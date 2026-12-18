@@ -112,9 +112,10 @@ in PostgreSQL.
 > **Planned (tickets 015-019):** Datasets will evolve from UI-only subset definitions into
 > DB-backed demand declarations that drive external API pull planning/materialization.
 > Planned dataset fields include target API endpoint/capability, refresh frequency (1-hour
-> increments), aggregation method, aggregation window size, and downstream filter definitions
-> evaluated against canonical DB schema. Dataset filtering remains downstream of main DB/cache
-> materialization; scheduler pulls are planned from dataset demand declarations only.
+> increments), aggregation method, coverage window (days + end mode/date), aggregation frame
+> (bucket size/unit), and downstream filter definitions evaluated against canonical DB schema.
+> Dataset filtering remains downstream of main DB/cache materialization; scheduler pulls are
+> planned from dataset demand declarations only.
 
 ## 3.1 API Endpoints page (owner-only)
 

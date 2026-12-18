@@ -3544,8 +3544,12 @@ def test_dataset_sync_settings_persist(tmp_path) -> None:
         "enabled": False,
         "refresh_interval_hours": 6,
         "aggregation_method": "max",
-        "aggregation_window": {"size": 15, "unit": "minute"},
+        "window_days": 1,
+        "window_end_mode": "today",
+        "window_end_date": None,
+        "frame": {"size": 15, "unit": "minute"},
     }
+    assert "aggregation_window" not in stored["sync"]
 
 
 def test_api_endpoints_page_shows_templates_and_instances_to_owner_only(tmp_path) -> None:

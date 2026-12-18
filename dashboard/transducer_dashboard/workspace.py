@@ -3652,7 +3652,10 @@ class DashboardShell:
     def _render_dataset_sync_section(self, dataset: dict[str, Any]) -> pn.Column:
         dataset_id = str(dataset.get("id"))
         sync = dataset.get("sync") if isinstance(dataset.get("sync"), dict) else {}
-        window = sync.get("aggregation_window") if isinstance(sync.get("aggregation_window"), dict) else {}
+        frame = sync.get("frame") if isinstance(sync.get("frame"), dict) else {}
+        # Compat read for pre-v7 in-memory docs.
+        if not frame and isinstance(sync.get("aggregation_window"), dict):
+            frame = sync["aggregation_window"]
 
         refresh_hours = pn.widgets.IntInput(
             name="Refresh (hours)",
@@ -3671,7 +3674,7 @@ class DashboardShell:
         )
         window_size = pn.widgets.IntInput(
             name="Window size",
-            value=int(window.get("size") or 1),
+            value=int(frame.get("size") or 1),
             start=1,
             step=1,
             width=140,
@@ -3680,7 +3683,7 @@ class DashboardShell:
         window_unit = pn.widgets.Select(
             name="Window unit",
             options=["minute", "hour", "day"],
-            value=str(window.get("unit") or "hour"),
+            value=str(frame.get("unit") or "hour"),
             width=140,
             margin=0,
         )
@@ -3697,14 +3700,14 @@ class DashboardShell:
             if event.type == "changed" and event.name == "value":
                 self._save_dataset_sync(
                     did,
-                    aggregation_window={"size": int(event.new or 1), "unit": str(unit.value or "hour")},
+                    frame={"size": int(event.new or 1), "unit": str(unit.value or "hour")},
                 )
 
         def on_window_unit(event: Any, did: str = dataset_id, size: pn.widgets.IntInput = window_size) -> None:
             if event.type == "changed" and event.name == "value":
                 self._save_dataset_sync(
                     did,
-                    aggregation_window={"size": int(size.value or 1), "unit": str(event.new or "hour")},
+                    frame={"size": int(size.value or 1), "unit": str(event.new or "hour")},
                 )
 
         refresh_hours.param.watch(on_refresh, "value", onlychanged=True)

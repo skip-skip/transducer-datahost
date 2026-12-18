@@ -8,9 +8,9 @@ atomically replaces ``state.json``.
 Version 1 documents (personal/shared figures) are archived to ``state.v1.json``.
 Version 2 documents (series-based figures) are archived to ``state.v2.json``.
 Version 3 documents (mappings without an aggregation method) are archived to
-``state.v3.json``. Any of them is replaced with a fresh version 6 document.
-Version 4 documents are migrated additively to version 5, then v6 (scenes
-preserved, ``datasets`` added/extended).
+``state.v3.json``. Any of them is replaced with a fresh version 7 document.
+Version 4/5/6 documents are migrated additively to version 7 (scenes preserved;
+datasets gain window/frame sync fields and drop legacy aggregation_window).
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from typing import Any
 
 from filelock import FileLock
 
-STATE_VERSION = 6
+STATE_VERSION = 7
 STATE_FILENAME = "state.json"
 BACKUP_FILENAME = "state.json.bak"
 ARCHIVE_V1_FILENAME = "state.v1.json"
@@ -58,11 +58,16 @@ Y_COLUMNS = ("value",)
 AGGREGATIONS = ("mean", "min", "max", "count", "sum")
 DATASET_AGGREGATIONS = ("mean", "min", "max", "count", "sum", "latest", "none")
 AGGREGATION_WINDOWS = ("minute", "hour", "day")
+WINDOW_END_MODES = ("today", "fixed_date")
+DEFAULT_DATASET_FRAME = {"size": 1, "unit": "hour"}
 DEFAULT_DATASET_SYNC = {
     "enabled": True,
     "refresh_interval_hours": 1,
     "aggregation_method": "mean",
-    "aggregation_window": {"size": 1, "unit": "hour"},
+    "window_days": 1,
+    "window_end_mode": "today",
+    "window_end_date": None,
+    "frame": dict(DEFAULT_DATASET_FRAME),
 }
 COLOR_COLUMNS = (
     None,
@@ -179,8 +184,19 @@ DATASET_KEYS = frozenset(
 )
 REQUIRED_DATASET_KEYS = frozenset({"id", "name", "operations", "created_at", "updated_at"})
 DATASET_SYNC_KEYS = frozenset(
-    {"enabled", "refresh_interval_hours", "aggregation_method", "aggregation_window"}
+    {
+        "enabled",
+        "refresh_interval_hours",
+        "aggregation_method",
+        "window_days",
+        "window_end_mode",
+        "window_end_date",
+        "frame",
+        # legacy compat read during migration only
+        "aggregation_window",
+    }
 )
+DATASET_FRAME_KEYS = frozenset({"size", "unit"})
 DATASET_AGGREGATION_WINDOW_KEYS = frozenset({"size", "unit"})
 OPERATION_KEYS = frozenset(
     {"id", "type", "field", "include", "exclude", "start", "end", "min", "max"}
@@ -211,7 +227,10 @@ def default_dataset_sync() -> dict[str, Any]:
         "enabled": bool(DEFAULT_DATASET_SYNC["enabled"]),
         "refresh_interval_hours": int(DEFAULT_DATASET_SYNC["refresh_interval_hours"]),
         "aggregation_method": str(DEFAULT_DATASET_SYNC["aggregation_method"]),
-        "aggregation_window": dict(DEFAULT_DATASET_SYNC["aggregation_window"]),
+        "window_days": int(DEFAULT_DATASET_SYNC["window_days"]),
+        "window_end_mode": str(DEFAULT_DATASET_SYNC["window_end_mode"]),
+        "window_end_date": DEFAULT_DATASET_SYNC["window_end_date"],
+        "frame": dict(DEFAULT_DATASET_SYNC["frame"]),
     }
 
 
@@ -669,23 +688,80 @@ def _validate_operation(operation: Any, where: str) -> None:
         _number(operation["max"], f"{where}.max")
 
 
+def _normalize_frame(frame: Any) -> dict[str, Any]:
+    normalized = dict(DEFAULT_DATASET_FRAME)
+    if not isinstance(frame, dict):
+        return normalized
+    for key in DATASET_FRAME_KEYS:
+        if key in frame and frame[key] is not None:
+            normalized[key] = frame[key]
+    return normalized
+
+
+def _legacy_frame_from_aggregation_window(sync: Mapping[str, Any]) -> dict[str, Any] | None:
+    window = sync.get("aggregation_window")
+    if not isinstance(window, dict):
+        return None
+    frame = dict(DEFAULT_DATASET_FRAME)
+    saw = False
+    for key in DATASET_FRAME_KEYS:
+        if key in window and window[key] is not None:
+            frame[key] = window[key]
+            saw = True
+    return frame if saw else None
+
+
 def normalize_dataset_sync(sync: Any) -> dict[str, Any]:
-    """Return dataset sync settings with defaults filled in."""
+    """Return dataset sync settings with defaults filled in.
+
+    Reads legacy ``aggregation_window`` for migration compatibility, but the
+    normalized result always emits ``frame``/window fields and never
+    ``aggregation_window``.
+    """
 
     normalized = default_dataset_sync()
     if not isinstance(sync, dict):
         return normalized
-    for key in DATASET_SYNC_KEYS:
+
+    for key in ("enabled", "refresh_interval_hours", "aggregation_method", "window_days", "window_end_mode"):
         if key in sync and sync[key] is not None:
             normalized[key] = sync[key]
-    window = sync.get("aggregation_window") if isinstance(sync, dict) else None
-    if isinstance(window, dict):
-        merged_window = dict(DEFAULT_DATASET_SYNC["aggregation_window"])
-        for key in DATASET_AGGREGATION_WINDOW_KEYS:
-            if key in window and window[key] is not None:
-                merged_window[key] = window[key]
-        normalized["aggregation_window"] = merged_window
+
+    # window_end_date may be explicitly null; preserve explicit key when present.
+    if "window_end_date" in sync:
+        normalized["window_end_date"] = sync["window_end_date"]
+
+    legacy_frame = _legacy_frame_from_aggregation_window(sync)
+    if "frame" in sync and sync["frame"] is not None:
+        normalized["frame"] = _normalize_frame(sync["frame"])
+    elif legacy_frame is not None:
+        normalized["frame"] = _normalize_frame(legacy_frame)
+    else:
+        normalized["frame"] = dict(DEFAULT_DATASET_FRAME)
+
+    # Preserve explicit values; validation enforces consistency. Defaults already
+    # provide a safe today/null window when fields are absent.
+    mode = normalized.get("window_end_mode")
+    if mode is None:
+        normalized["window_end_mode"] = "today"
+    if normalized.get("window_end_mode") == "today" and "window_end_date" not in sync:
+        normalized["window_end_date"] = None
     return normalized
+
+
+def _validate_frame(frame: Any, where: str) -> None:
+    if not isinstance(frame, dict):
+        raise StateError(f"{where} must be an object")
+    _check_keys(frame, DATASET_FRAME_KEYS, where, required=False)
+    if "size" in frame:
+        size = _integer(frame["size"], f"{where}.size")
+        if size < 1:
+            raise StateError(f"{where}.size must be at least 1")
+    if "unit" in frame:
+        unit = frame["unit"]
+        if unit not in AGGREGATION_WINDOWS:
+            allowed = ", ".join(AGGREGATION_WINDOWS)
+            raise StateError(f"{where}.unit must be one of {allowed}")
 
 
 def validate_dataset_sync(sync: Any, where: str = "sync") -> dict[str, Any]:
@@ -707,20 +783,52 @@ def validate_dataset_sync(sync: Any, where: str = "sync") -> dict[str, Any]:
             allowed = ", ".join(DATASET_AGGREGATIONS)
             raise StateError(f"{where}.aggregation_method must be one of {allowed}")
 
+    if "window_days" in sync:
+        window_days = _integer(sync["window_days"], f"{where}.window_days")
+        if window_days < 1:
+            raise StateError(f"{where}.window_days must be at least 1")
+
+    mode = sync.get("window_end_mode")
+    if "window_end_mode" in sync:
+        if mode not in WINDOW_END_MODES:
+            allowed = ", ".join(WINDOW_END_MODES)
+            raise StateError(f"{where}.window_end_mode must be one of {allowed}")
+
+    if "window_end_date" in sync:
+        end_date = sync["window_end_date"]
+        if end_date is not None:
+            if not isinstance(end_date, str):
+                raise StateError(f"{where}.window_end_date must be YYYY-MM-DD or null")
+            try:
+                parsed = date.fromisoformat(end_date)
+            except ValueError as exc:
+                raise StateError(f"{where}.window_end_date must be YYYY-MM-DD or null") from exc
+            if parsed.isoformat() != end_date:
+                raise StateError(f"{where}.window_end_date must be canonical YYYY-MM-DD")
+
+    if mode == "fixed_date":
+        if not isinstance(sync.get("window_end_date"), str):
+            raise StateError(f"{where}.window_end_date is required when window_end_mode is fixed_date")
+    elif "window_end_date" in sync and sync["window_end_date"] is not None and mode != "fixed_date":
+        # explicit date without fixed mode is inconsistent
+        raise StateError(f"{where}.window_end_date must be null when window_end_mode is today")
+
+    if "frame" in sync:
+        _validate_frame(sync["frame"], f"{where}.frame")
+
+    # Accept legacy aggregation_window for compat reads, but validate its shape.
     if "aggregation_window" in sync:
         window = sync["aggregation_window"]
         if not isinstance(window, dict):
             raise StateError(f"{where}.aggregation_window must be an object")
-        _check_keys(window, DATASET_AGGREGATION_WINDOW_KEYS, f"{where}.aggregation_window", required=False)
-        if "size" in window:
-            size = _integer(window["size"], f"{where}.aggregation_window.size")
-            if size < 1:
-                raise StateError(f"{where}.aggregation_window.size must be at least 1")
-        if "unit" in window:
-            unit = window["unit"]
-            if unit not in AGGREGATION_WINDOWS:
-                allowed = ", ".join(AGGREGATION_WINDOWS)
-                raise StateError(f"{where}.aggregation_window.unit must be one of {allowed}")
+        _check_keys(
+            window,
+            DATASET_AGGREGATION_WINDOW_KEYS,
+            f"{where}.aggregation_window",
+            required=False,
+        )
+        _validate_frame(window, f"{where}.aggregation_window")
+
     return sync
 
 
@@ -948,6 +1056,13 @@ class StateStore:
                 data = migrated
                 version = 5
             if version == 5:
+                migrated = dict(data)
+                migrated["version"] = 6
+                migrated.setdefault("datasets", [])
+                migrated.setdefault("ui", {})
+                data = migrated
+                version = 6
+            if version == 6:
                 migrated = dict(data)
                 migrated["version"] = STATE_VERSION
                 migrated.setdefault("datasets", [])

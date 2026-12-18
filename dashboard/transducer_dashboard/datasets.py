@@ -310,17 +310,33 @@ def update_sync(
     if not isinstance(sync, dict):
         raise DatasetError("sync must be an object")
     candidate = normalize_dataset_sync(before)
-    for key in ("enabled", "refresh_interval_hours", "aggregation_method"):
+    for key in (
+        "enabled",
+        "refresh_interval_hours",
+        "aggregation_method",
+        "window_days",
+        "window_end_mode",
+        "window_end_date",
+    ):
         if key in sync:
             candidate[key] = sync[key]
-    if "aggregation_window" in sync:
+    if "frame" in sync:
+        frame = sync["frame"]
+        if isinstance(frame, dict):
+            base_frame = dict(candidate.get("frame") or {})
+            base_frame.update(frame)
+            candidate["frame"] = base_frame
+        else:
+            candidate["frame"] = frame
+    # Legacy compat input: allow aggregation_window and map into frame.
+    if "aggregation_window" in sync and "frame" not in sync:
         window = sync["aggregation_window"]
         if isinstance(window, dict):
-            base_window = dict(candidate.get("aggregation_window") or {})
-            base_window.update(window)
-            candidate["aggregation_window"] = base_window
+            base_frame = dict(candidate.get("frame") or {})
+            base_frame.update(window)
+            candidate["frame"] = base_frame
         else:
-            candidate["aggregation_window"] = window
+            candidate["frame"] = window
     dataset["sync"] = normalize_dataset_sync(candidate)
     dataset["updated_at"] = _now()
     try:

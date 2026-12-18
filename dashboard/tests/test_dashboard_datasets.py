@@ -19,8 +19,12 @@ def test_create_rename_delete_dataset() -> None:
         "enabled": True,
         "refresh_interval_hours": 1,
         "aggregation_method": "mean",
-        "aggregation_window": {"size": 1, "unit": "hour"},
+        "window_days": 1,
+        "window_end_mode": "today",
+        "window_end_date": None,
+        "frame": {"size": 1, "unit": "hour"},
     }
+    assert "aggregation_window" not in ds["sync"]
     assert state["datasets"][0]["id"] == ds["id"]
 
     datasets.rename_dataset(state, ds["id"], "Subset B")
@@ -142,14 +146,26 @@ def test_update_sources_and_sync_preserve_operations_and_validate() -> None:
             "enabled": False,
             "refresh_interval_hours": 6,
             "aggregation_method": "max",
-            "aggregation_window": {"size": 15, "unit": "minute"},
+            "window_days": 30,
+            "window_end_mode": "fixed_date",
+            "window_end_date": "2026-08-01",
+            "frame": {"size": 15, "unit": "minute"},
         },
     )
     assert ds["sync"]["enabled"] is False
     assert ds["sync"]["refresh_interval_hours"] == 6
     assert ds["sync"]["aggregation_method"] == "max"
-    assert ds["sync"]["aggregation_window"] == {"size": 15, "unit": "minute"}
+    assert ds["sync"]["window_days"] == 30
+    assert ds["sync"]["window_end_mode"] == "fixed_date"
+    assert ds["sync"]["window_end_date"] == "2026-08-01"
+    assert ds["sync"]["frame"] == {"size": 15, "unit": "minute"}
+    assert "aggregation_window" not in ds["sync"]
     assert [o["id"] for o in ds["operations"]] == [op["id"]]
+
+    # legacy compat input maps to frame
+    datasets.update_sync(state, ds["id"], {"aggregation_window": {"size": 5, "unit": "day"}})
+    assert ds["sync"]["frame"] == {"size": 5, "unit": "day"}
+    assert "aggregation_window" not in ds["sync"]
 
     with pytest.raises(datasets.DatasetError, match="sources"):
         datasets.update_sources(state, ds["id"], ["inst-a", "inst-a"])
@@ -158,3 +174,11 @@ def test_update_sources_and_sync_preserve_operations_and_validate() -> None:
     with pytest.raises(datasets.DatasetError, match="refresh_interval_hours"):
         datasets.update_sync(state, ds["id"], {"refresh_interval_hours": 0})
     assert ds["sync"]["refresh_interval_hours"] == 6
+
+    with pytest.raises(datasets.DatasetError, match="window_days"):
+        datasets.update_sync(state, ds["id"], {"window_days": 0})
+    assert ds["sync"]["window_days"] == 30
+
+    with pytest.raises(datasets.DatasetError, match="window_end_date is required"):
+        datasets.update_sync(state, ds["id"], {"window_end_mode": "fixed_date", "window_end_date": None})
+    assert ds["sync"]["window_end_mode"] == "fixed_date"
