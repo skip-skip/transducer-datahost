@@ -3525,9 +3525,6 @@ class DashboardShell:
                 rows.append(self._render_dataset_row(dataset))
 
         sections = [header, pn.Column(*rows, sizing_mode="stretch_width", margin=0)]
-        demand = self._render_dataset_demand_section()
-        if demand is not None:
-            sections.extend([pn.layout.Divider(margin=(16,0,16,0)), demand])
         return pn.Column(
             *sections,
             css_classes=["td-canvas"],
