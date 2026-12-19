@@ -291,10 +291,32 @@ docker compose logs --since 30m ingest-worker
 docker compose up -d --build
 docker compose ps
 docker compose logs -f --tail 100 ingest-worker
+docker compose logs -f --tail 100 demand-scheduler
 docker compose stop            # keeps containers and volumes
 docker compose down            # keeps named volumes
 docker compose down -v         # DESTROYS pgdata, spool, and dashboard state
 ```
+
+### Demand scheduler (datasource pulls)
+
+The `demand-scheduler` service runs `transducer-ingest scheduler --loop` in the ingest
+image/runtime. It starts after `migrate` completes, uses the existing ingest DB role and
+datasource secret resolver (master key mounted as a Docker secret), and does **not** couple
+to the spool upload worker loop.
+
+- **Cadence (default hourly):** `SCHEDULER_INTERVAL_SECONDS=3600` in `.env` / compose env.
+  Change the value and recreate the service to adjust (e.g. `300` for 5-minute local testing).
+- **View logs / tick summaries:** `docker compose logs -f --tail 200 demand-scheduler`.
+  Logs are JSONL tick events (`scheduler_tick`) with planned/executed/skipped counts and
+  redacted scheduler result summaries (no plaintext secrets/tokens/master key).
+- **Manual run (one tick):** `docker compose run --rm demand-scheduler python -m transducer_ingest.cli scheduler --once [--dry-run] [--json] [--limit N]`
+  (or run the same command in a shell where ingest env/DB access is configured).
+- **Dry-run planning only:** add `--dry-run` (no datasource pulls executed).
+- **Disable:** `docker compose stop demand-scheduler` (temporary) or remove/omit the service
+  from deployment; manual `scheduler --once` remains available.
+- **Enable/restart:** `docker compose up -d --build demand-scheduler`.
+- **Failure behavior:** a failed tick is logged and the loop continues; the next interval
+  acts as retry. Compose restarts the long-running service (`restart: unless-stopped`).
 
 Never use `down -v` unless you intend to delete the database.
 

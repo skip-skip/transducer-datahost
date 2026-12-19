@@ -60,7 +60,9 @@ fields to canonical observation targets (type/unit/timezone metadata). See
 
 ### 2.2 Planned demand-controlled pull model (tickets 015-019)
 
-**Ticket 017 (implemented, first slice):** `transducer-ingest scheduler --once [--dry-run] [--json]` plans pulls from active DB dataset-demand rows (`ingest.dataset_demand`) and executes due jobs using existing datasource connector/transform/loader. It uses hourly-aligned windows, 1-hour cadence due checks, per-source single-job-per-tick limiting, deterministic job keys, and skips side-effecting capabilities by default. Runs are recorded in `ingest.datasource_run/state` (no secrets). Daemonized service mode, cache/materialization, staleness/GC, and dashboard UI remain planned.
+**Ticket 017 (implemented, first slice):** `transducer-ingest scheduler --once [--dry-run] [--json]` plans pulls from active DB dataset-demand rows (`ingest.dataset_demand`) and executes due jobs using existing datasource connector/transform/loader. It uses hourly-aligned windows, 1-hour cadence due checks, per-source single-job-per-tick limiting, deterministic job keys, and skips side-effecting capabilities by default. Runs are recorded in `ingest.datasource_run/state` (no secrets).
+
+**Ticket 036 (implemented):** a separate long-running `demand-scheduler` compose service runs `transducer-ingest scheduler --loop` (default `SCHEDULER_INTERVAL_SECONDS=3600`, hourly). Each tick invokes the same scheduler-once logic and emits a JSONL tick summary (`planned/executed/skipped`, tick timestamps, dry-run flag; per-item details come from scheduler result and do not include secret values). The loop keeps running after a tick error (next interval acts as retry) and exits cleanly on SIGTERM/SIGINT. Manual `transducer-ingest scheduler --once [--dry-run] [--json] [--limit N]` remains supported for operators. The scheduler uses the ingest DB role and existing datasource secret resolver; no new secret types are introduced. Daemonized cache/materialization beyond current window metadata, staleness/GC automation, and dashboard UI remain planned.
 
 **Ticket 018 (implemented, first slice):** scheduler records planned/refreshed demand windows in `cache.dataset_window` and marks windows for disabled/absent demand as stale/unreferenced. `transducer-ingest cache-gc [--dry-run]` retires stale unreferenced cache metadata/link rows (`cache.*` only; no `observation.*` deletions) and records `cache.gc_run` audit rows. Non-replayable candidates are skipped by GC.
 
@@ -373,7 +375,7 @@ By default the uploader waits for each job and reports the final `import_status`
 newer than `INGEST_SETTLE_SECONDS` (120) or missing `</Body_xle>` are skipped. Transient
 HTTP 429/5xx and transport errors are retried with backoff; a 401 aborts immediately.
 
-Uploads are manual in v1. There is no Task Scheduler job.
+File uploads are manual in v1 (no Task Scheduler upload job). Demand-driven datasource pulls run automatically when the `demand-scheduler` compose service is enabled (hourly by default); see section 2.2.
 
 ## 12. Failure handling
 

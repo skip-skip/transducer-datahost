@@ -219,6 +219,35 @@ services:
     networks:
       - backend
 
+  demand-scheduler:
+    build:
+      context: .
+      dockerfile: ingest/Dockerfile
+    container_name: transducer-demand-scheduler
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *database-env
+      INGEST_USER: ${INGEST_USER:-transducer_ingest}
+      INGEST_PASSWORD: ${INGEST_PASSWORD:?set INGEST_PASSWORD in .env}
+      DATASOURCE_MASTER_KEY_FILE: /run/secrets/datasource_master_key
+      # Default hourly. Set to e.g. 300 for 5-minute cadence in dev.
+      SCHEDULER_INTERVAL_SECONDS: ${SCHEDULER_INTERVAL_SECONDS:-3600}
+    secrets:
+      - datasource_master_key
+    command:
+      [
+        "python",
+        "-m",
+        "transducer_ingest.cli",
+        "scheduler",
+        "--loop",
+      ]
+    networks:
+      - backend
+
   read-api:
     build:
       context: .

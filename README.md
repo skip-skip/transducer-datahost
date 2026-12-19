@@ -106,7 +106,7 @@ dashboard signs in with a read API token and never receives a database credentia
 | `certs/` | Local TLS certificate instructions (certificates not committed) | Instructions |
 | `scripts/` | Manual upload, migration, backup, restore, and healthcheck helpers | Implemented |
 | `deploy/systemd/` | Backup and healthcheck timers plus the ops environment template | Implemented |
-| `docker-compose.yml` | Full stack: db, migrate, ingest-api, ingest-worker, read-api, dashboard, caddy | Implemented |
+| `docker-compose.yml` | Full stack: db, migrate, ingest-api, ingest-worker, demand-scheduler, datasource-admin, read-api, dashboard, caddy | Implemented |
 | `.env.example` | Environment template | Template |
 
 ## Quick start (on the Linux VM)

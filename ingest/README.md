@@ -83,11 +83,19 @@ python -m transducer_ingest.cli upload --source <folder> --api <url> \
     [--client-name NAME] [--json] [--all]
 ```
 
+Demand scheduler (datasource pulls; manual tick or background loop):
+
+```
+python -m transducer_ingest.cli scheduler --once [--dry-run] [--json] [--limit N]
+python -m transducer_ingest.cli scheduler --loop [--dry-run] [--limit N] [--interval-seconds 3600]
+```
+
 Service processes (normally started by Compose):
 
 ```
 python -m transducer_ingest.service.migrate
 python -m transducer_ingest.service.worker
+python -m transducer_ingest.cli scheduler --loop
 uvicorn transducer_ingest.service.app:create_app --factory --host 0.0.0.0 --port 8080
 python -m transducer_ingest.service.healthcheck
 ```

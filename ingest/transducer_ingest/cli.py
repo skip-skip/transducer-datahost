@@ -242,8 +242,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Plan/execute datasource pulls from active dataset demand definitions",
     )
     scheduler.add_argument("--once", action="store_true", help="Run one scheduler tick and exit")
+    scheduler.add_argument(
+        "--loop",
+        action="store_true",
+        help="Run scheduler ticks continuously (default cadence: hourly)",
+    )
     scheduler.add_argument("--dry-run", action="store_true", help="Plan due jobs without executing pulls")
     scheduler.add_argument("--limit", type=int, default=None, help="Max jobs to execute this tick")
+    scheduler.add_argument(
+        "--interval-seconds",
+        type=int,
+        default=None,
+        help="Loop cadence in seconds (default: SCHEDULER_INTERVAL_SECONDS or 3600)",
+    )
     scheduler.add_argument("--json", action="store_true", help="Emit JSON")
 
     cache_gc = subparsers.add_parser(
@@ -444,33 +455,169 @@ def _render_summary(summary, console, *, show_all: bool, since) -> None:
         )
 
 
+def _scheduler_interval_seconds(args: argparse.Namespace) -> int:
+    raw = args.interval_seconds
+    if raw is None:
+        raw_env = os.environ.get("SCHEDULER_INTERVAL_SECONDS", "3600")
+        try:
+            raw = int(raw_env)
+        except ValueError as exc:
+            raise ValueError("SCHEDULER_INTERVAL_SECONDS must be an integer") from exc
+    if raw < 1:
+        raise ValueError("scheduler interval must be >= 1 second")
+    return raw
+
+
 def _run_scheduler(args) -> int:
+    import time
+    from datetime import UTC, datetime
+
     from .datasources.scheduler import run_demand_scheduler_once
     from .db import connect
 
-    if not args.once:
-        print("scheduler currently supports --once (daemon loop is a follow-up)", file=sys.stderr)
+    if args.once and args.loop:
+        print("scheduler accepts either --once or --loop, not both", file=sys.stderr)
         return 2
-    try:
-        conn = connect()
-    except Exception as exc:
-        print(f"database connection failed: {exc}", file=sys.stderr)
+    if not args.once and not args.loop:
+        print("scheduler requires --once or --loop", file=sys.stderr)
         return 2
-    try:
-        result = run_demand_scheduler_once(conn, dry_run=args.dry_run, limit=args.limit).to_dict()
-    finally:
-        conn.close()
-    if args.json:
-        print(json.dumps(result, indent=2))
-    else:
+
+    stop = {"value": False}
+
+    def _request_stop(signum, _frame):
+        stop["value"] = True
         print(
-            f"planned={len(result['planned'])} executed={len(result['executed'])} skipped={len(result['skipped'])} dry_run={args.dry_run}"
+            json.dumps(
+                {
+                    "event": "scheduler_stop_requested",
+                    "signal": int(signum),
+                    "ts": datetime.now(UTC).isoformat(),
+                }
+            ),
+            flush=True,
         )
-        for item in result["executed"]:
-            print(f"- {item.get('status')} dataset={item.get('dataset_id')} source={item.get('source_id')} window={item.get('window')}")
-        for item in result["skipped"]:
+
+    if args.loop:
+        try:
+            interval_seconds = _scheduler_interval_seconds(args)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        import signal
+
+        signal.signal(signal.SIGTERM, _request_stop)
+        signal.signal(signal.SIGINT, _request_stop)
+
+    def _run_tick() -> dict[str, object]:
+        conn = connect()
+        try:
+            return run_demand_scheduler_once(
+                conn, dry_run=args.dry_run, limit=args.limit
+            ).to_dict()
+        finally:
+            conn.close()
+
+    def _emit(result: dict[str, object], *, tick_started_at: str, tick_finished_at: str, ok: bool, error: str | None = None) -> None:
+        payload = {
+            "event": "scheduler_tick",
+            "ok": ok,
+            "dry_run": bool(args.dry_run),
+            "tick_started_at": tick_started_at,
+            "tick_finished_at": tick_finished_at,
+            "planned": len(result.get("planned", [])),
+            "executed": len(result.get("executed", [])),
+            "skipped": len(result.get("skipped", [])),
+            "result": result,
+        }
+        if error:
+            payload["error"] = error
+        if args.loop:
+            # Loop mode: JSONL event stream for operational logging.
+            print(json.dumps(payload, default=str), flush=True)
+            return
+        if args.json:
+            # Preserve historical --once --json shape (scheduler result object).
+            print(json.dumps(result, indent=2, default=str))
+            return
+        print(
+            f"planned={payload['planned']} executed={payload['executed']} skipped={payload['skipped']} dry_run={args.dry_run}"
+        )
+        for item in result.get("executed", []):
+            print(
+                f"- {item.get('status')} dataset={item.get('dataset_id')} source={item.get('source_id')} window={item.get('window')}"
+            )
+        for item in result.get("skipped", []):
             if item.get("reason") not in {"not_due"}:
-                print(f"- skip {item.get('reason')} dataset={item.get('dataset_id')} source={item.get('source_id')}")
+                print(
+                    f"- skip {item.get('reason')} dataset={item.get('dataset_id')} source={item.get('source_id')}"
+                )
+
+    if args.once:
+        tick_started = datetime.now(UTC)
+        try:
+            result = _run_tick()
+        except Exception as exc:
+            tick_finished = datetime.now(UTC)
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc), "planned": [], "executed": [], "skipped": []}, indent=2))
+            else:
+                print(f"scheduler tick failed: {exc}", file=sys.stderr)
+            return 2
+        tick_finished = datetime.now(UTC)
+        _emit(
+            result,
+            tick_started_at=tick_started.isoformat(),
+            tick_finished_at=tick_finished.isoformat(),
+            ok=True,
+        )
+        return 0
+
+    print(
+        json.dumps(
+            {
+                "event": "scheduler_loop_started",
+                "interval_seconds": interval_seconds,
+                "dry_run": bool(args.dry_run),
+                "limit": args.limit,
+                "ts": datetime.now(UTC).isoformat(),
+            }
+        ),
+        flush=True,
+    )
+    while not stop["value"]:
+        tick_started = datetime.now(UTC)
+        try:
+            result = _run_tick()
+            tick_finished = datetime.now(UTC)
+            _emit(
+                result,
+                tick_started_at=tick_started.isoformat(),
+                tick_finished_at=tick_finished.isoformat(),
+                ok=True,
+            )
+        except Exception as exc:
+            tick_finished = datetime.now(UTC)
+            _emit(
+                {"planned": [], "executed": [], "skipped": []},
+                tick_started_at=tick_started.isoformat(),
+                tick_finished_at=tick_finished.isoformat(),
+                ok=False,
+                error=str(exc),
+            )
+            # keep running; next tick acts as retry after sleep
+
+        if stop["value"]:
+            break
+        slept = 0
+        while slept < interval_seconds and not stop["value"]:
+            remaining = interval_seconds - slept
+            time.sleep(min(1.0, remaining))
+            slept += min(1.0, remaining)
+
+    print(
+        json.dumps({"event": "scheduler_loop_stopped", "ts": datetime.now(UTC).isoformat()}),
+        flush=True,
+    )
     return 0
 
 
