@@ -18,6 +18,9 @@ COOKIE_NAME = "transducer_dashboard"
 COOKIE_SALT = "transducer-dashboard-session"
 CSRF_COOKIE_NAME = "transducer_dashboard_csrf"
 CSRF_FORM_FIELD = "csrf_token"
+LOGIN_ROUTE = "/login"
+LOGOUT_ROUTE = "/logout"
+ALLOWED_ROLES = {"owner", "editor"}
 
 
 def normalize_email(email: str) -> str:
@@ -83,6 +86,41 @@ class Session:
         return self.role == "owner"
 
 
+def validate_user_record(user: Mapping[str, Any] | None) -> Session | None:
+    """Return a validated Session from a DB user record, or None when invalid.
+
+    Shared rule used by cookie revalidation and Panel-side mutation guards.
+    """
+    if user is None:
+        return None
+    if not user.get("is_active"):
+        return None
+    try:
+        user_id = int(user.get("user_id") or 0)
+        session_version = int(user.get("session_version") or 0)
+    except (TypeError, ValueError):
+        return None
+    email = str(user.get("email") or "")
+    role = str(user.get("role") or "")
+    if user_id <= 0 or not email:
+        return None
+    if role not in ALLOWED_ROLES:
+        return None
+    if session_version < 1:
+        return None
+    return Session(
+        user_id=user_id,
+        email=email,
+        role=role,
+        session_version=session_version,
+    )
+
+
+def _session_from_user_record(user: Mapping[str, Any] | None) -> Session | None:
+    # Back-compat name; prefer validate_user_record.
+    return validate_user_record(user)
+
+
 class SessionCodec:
     """Sign, verify, and decode the dashboard session cookie."""
 
@@ -118,7 +156,7 @@ class SessionCodec:
             return None
         if not isinstance(email, str) or not email:
             return None
-        if role not in {"owner", "editor"}:
+        if role not in ALLOWED_ROLES:
             return None
         if not isinstance(sv, int) or sv < 1:
             return None
@@ -126,6 +164,29 @@ class SessionCodec:
 
     def from_cookies(self, cookies: Mapping[str, str]) -> Session | None:
         return self.load(cookies.get(COOKIE_NAME))
+
+    def validated_session_from_cookies(
+        self,
+        cookies: Mapping[str, str],
+        auth_store: "DashboardAuthStore | None" = None,
+    ) -> Session | None:
+        """Decode cookie and, when a store is available, enforce current DB state.
+
+        Revalidation is the shared invalidation point for FastAPI and Panel:
+        deactivated users, role changes away from allowed roles, and
+        session_version bumps all invalidate an existing cookie.
+        """
+        session = self.from_cookies(cookies)
+        if session is None or auth_store is None:
+            return session
+        user = auth_store.get_by_id(session.user_id)
+        current = _session_from_user_record(user)
+        if current is None:
+            return None
+        if current.user_id != session.user_id or current.session_version != session.session_version:
+            return None
+        # Role/email may change; treat DB as source of truth after validation.
+        return current
 
 
 def new_csrf_token() -> str:

@@ -95,6 +95,8 @@ class WorkspaceScenesMixin:
 
 
     def create_scene(self, event: Any = None, *, name: str | None = None) -> dict[str, Any] | None:
+        if not self._require_active_session(action="create scene"):
+            return None
         label = self.session.label
 
         def operation(data: dict[str, Any]) -> dict[str, Any]:
@@ -140,6 +142,8 @@ class WorkspaceScenesMixin:
 
 
     def confirm_delete_scene(self, event: Any = None) -> None:
+        if not self._require_active_session(action="delete scene"):
+            return
         scene_id = self._selected_scene_id
         if scene_id is None:
             self._delete_confirm = False

@@ -31,7 +31,7 @@ dashboard service (one uvicorn worker)
   |-- FastAPI: login, logout, health, security headers
   |-- Panel app mounted at /
   |
-  | httpx + user's token          | JSON state
+  | httpx + service read token    | JSON state
   v                               v
 read-api:8080                 /var/lib/transducer-dashboard/state.json
 (read role, existing)         (dashboard_state volume)
@@ -40,33 +40,47 @@ read-api:8080                 /var/lib/transducer-dashboard/state.json
 Panel assets and its runtime JavaScript are served locally by the dashboard
 process. There is no client chart library, Node build, or external CDN request. The
 dashboard container has no
-`POSTGRES_*` environment variables; every data request carries the browser
-user's read API token.
+`POSTGRES_*` environment variables; read API requests use the dashboard's
+server-side service token, never a browser-stored credential.
 
 ## 2. Authentication
 
-The read API keys are the only credential.
+Dashboard users sign in with local email/password accounts stored in
+`dashboard_auth.user_account` (Argon2id password hashes; initial owner
+bootstrapped from `DASHBOARD_OWNER_EMAIL` / `DASHBOARD_OWNER_PASSWORD*`, or
+created via `DASHBOARD_BOOTSTRAP_OWNER=true`).
 
-1. `GET /dashboard/login` shows a token form.
-2. `POST /dashboard/login` calls `GET /api/whoami` with the submitted token.
-3. On `200`, the service stores `{label, token}` in a signed session cookie and
-   redirects to the Panel application.
-4. The Panel application reads the same cookie from `pn.state.cookies` and
-   forwards the token on every read API call.
-5. A missing or badly signed cookie shows the sign-in view instead of the
-   workspace.
+1. `GET /dashboard/login` renders the sign-in form with a CSRF token in a
+   `transducer_dashboard_csrf` cookie and a hidden `csrf_token` field.
+2. `POST /dashboard/login` verifies the CSRF token, applies per-IP/email login
+   rate limiting, and authenticates against the DB user store.
+3. On success, the service stores `{uid, email, role, sv}` in a signed
+   session cookie and redirects to the Panel application. The CSRF cookie is
+   rotated on login.
+4. FastAPI login-protected routes and the mounted Panel app both resolve the
+   session through `SessionCodec.validated_session_from_cookies`
+   (`dashboard/transducer_dashboard/auth.py`), which decodes the cookie and
+   revalidates the user record in the DB. Deactivating a user, changing their
+   role to an invalid value, or bumping `session_version` invalidates existing
+   sessions. Panel actions that can mutate dashboard state or users also
+   revalidate the session before acting; an invalidated session replaces the
+   view with a sign-in prompt.
+5. `POST /dashboard/logout` requires a matching CSRF field/cookie token; on
+   mismatch it redirects to login without clearing the session cookie. On a
+   valid token it clears the session and CSRF cookies (root-path scoped).
+   Login and logout forms use shared route/CSRF constants with relative
+   actions so they stay under `/dashboard/` behind Caddy.
 
 Cookie properties:
 
-- `HttpOnly`, `Secure` (configurable for local HTTP only), `SameSite=Strict`.
+- Session cookie: `HttpOnly`, `Secure` (configurable for local HTTP only),
+  `SameSite=lax`; CSRF cookie is readable by the page (`HttpOnly=false`),
+  `SameSite=lax`.
 - Signed with `DASHBOARD_SECRET_KEY`; changing the key invalidates all sessions.
 - Lifetime from `DASHBOARD_SESSION_MAX_AGE` (default 8 hours).
 - Path is the app root (`/dashboard` in production).
-- The token and `Authorization` header are never logged or rendered.
-
-If a read token is revoked at the read API, panel requests fail and the affected
-chart or settings action shows an inline error; sign out and sign in again with
-a valid token. The session cookie itself is not revalidated on every request.
+- Passwords, session tokens, and CSRF values are never logged or returned by
+  the read/admin API responses.
 
 The service sends `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
 `Referrer-Policy: same-origin`, and a self-only Content-Security-Policy. There are

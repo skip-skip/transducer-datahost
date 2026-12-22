@@ -117,7 +117,7 @@ class WorkspaceUsersMixin:
     def _admin_create_user(self, email: str, password: str, role: str) -> None:
         if self._user_action_pending:
             return
-        if not self._is_owner() or self.auth_store is None:
+        if not self._require_active_session(action="manage users") or not self._is_owner() or self.auth_store is None:
             self._user_notice = "Not authorized."
             self._render()
             return
@@ -154,7 +154,7 @@ class WorkspaceUsersMixin:
     def _admin_update_user(self, user_id: int, *, role: str, active: bool) -> None:
         if self._user_action_pending:
             return
-        if not self._is_owner() or self.auth_store is None:
+        if not self._require_active_session(action="manage users") or not self._is_owner() or self.auth_store is None:
             self._user_notice = "Not authorized."
             self._render()
             return
@@ -176,7 +176,7 @@ class WorkspaceUsersMixin:
     def _admin_reset_password(self, user_id: int, password: str) -> None:
         if self._user_action_pending:
             return
-        if not self._is_owner() or self.auth_store is None:
+        if not self._require_active_session(action="manage users") or not self._is_owner() or self.auth_store is None:
             self._user_notice = "Not authorized."
             self._render()
             return

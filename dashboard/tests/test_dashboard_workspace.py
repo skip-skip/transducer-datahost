@@ -5166,3 +5166,133 @@ def test_figure_publish_and_delete_pending_guards(tmp_path) -> None:
     assert shell._figure_delete_pending is False
     assert "Figure deleted" in shell.notice.object
     assert "td-banner-info" in shell.notice.object
+
+def test_workspace_save_ui_requires_revalidated_session(tmp_path) -> None:
+    class FakeAuth:
+        def __init__(self):
+            self.users = {
+                1: {
+                    "user_id": 1,
+                    "email": "alice@example.com",
+                    "role": "owner",
+                    "is_active": True,
+                    "session_version": 1,
+                }
+            }
+
+        def get_by_id(self, user_id):
+            u = self.users.get(int(user_id))
+            return dict(u) if u else None
+
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.auth_store = FakeAuth()
+    shell.create_scene(name="Demo")
+    # simulate deactivated user after session was established
+    shell.auth_store.users[1]["is_active"] = False
+
+    shell._selected_page = "datasets"
+    shell._save_ui()
+
+    texts = _pane_texts(shell.view)
+    assert any("session is no longer valid" in t.lower() for t in texts)
+    # state should not have been updated to datasets for this user
+    stored = store.load()
+    alice_ui = (stored.get("ui") or {}).get("alice", {})
+    assert alice_ui.get("page", "dashboards") == "dashboards"
+
+
+def test_header_logout_form_uses_shared_csrf_constants(tmp_path, monkeypatch) -> None:
+    import panel as pn
+
+    from transducer_dashboard.auth import CSRF_COOKIE_NAME, CSRF_FORM_FIELD, LOGOUT_ROUTE
+
+    shell, _ = make_shell(tmp_path, label="alice")
+    monkeypatch.setattr(
+        type(pn.state),
+        "cookies",
+        property(lambda self: {CSRF_COOKIE_NAME: "csrf-value-123"}),
+    )
+
+    shell.create_scene(name="Demo")
+    html = shell.header_right.object
+    assert f'action="{LOGOUT_ROUTE.lstrip("/")}"' in html
+    assert f'name="{CSRF_FORM_FIELD}" value="csrf-value-123"' in html
+    assert "csrf-value-123" not in str(shell.notice.object)
+
+
+@pytest.mark.parametrize("change", ["session_version", "role", "inactive"])
+def test_workspace_actions_reject_invalidated_session(tmp_path, change: str) -> None:
+    class FakeAuth:
+        def __init__(self):
+            self.users = {
+                1: {
+                    "user_id": 1,
+                    "email": "alice@example.com",
+                    "role": "owner",
+                    "is_active": True,
+                    "session_version": 1,
+                }
+            }
+
+        def get_by_id(self, user_id):
+            u = self.users.get(int(user_id))
+            return dict(u) if u else None
+
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.auth_store = FakeAuth()
+    shell.create_scene(name="Demo")
+    assert shell._require_active_session() is True
+
+    if change == "session_version":
+        shell.auth_store.users[1]["session_version"] = 2
+    elif change == "role":
+        shell.auth_store.users[1]["role"] = "viewer"
+    else:
+        shell.auth_store.users[1]["is_active"] = False
+
+    assert shell._require_active_session() is False
+    assert any("session is no longer valid" in t.lower() for t in _pane_texts(shell.view))
+    # sensitive action blocked, no state mutation
+    before = store.load()
+    assert shell.create_scene(name="After invalidation") is None
+    assert store.load() == before
+
+
+def test_datasource_and_dataset_mutations_reject_invalidated_session(tmp_path) -> None:
+    class FakeAuth:
+        def __init__(self):
+            self.users = {
+                1: {
+                    "user_id": 1,
+                    "email": "owner@example.com",
+                    "role": "owner",
+                    "is_active": True,
+                    "session_version": 1,
+                }
+            }
+
+        def get_by_id(self, user_id):
+            u = self.users.get(int(user_id))
+            return dict(u) if u else None
+
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell.auth_store = FakeAuth()
+    ds = shell.create_dataset("Protected dataset")
+    assert ds is not None
+    assert shell._require_active_session() is True
+
+    # Bump session version after the session was established.
+    shell.auth_store.users[1]["session_version"] = 2
+
+    shell._ds_delete("mace-a")
+    shell._ds_save_credential("cred-new", "new", "generic", "{}")
+    shell._confirm_delete_dataset(ds["id"])
+    shell._rename_dataset(ds["id"], "Renamed after invalidation")
+
+    assert "mace-a" in admin.items
+    assert admin.saved_creds == []
+    stored = datasets.find_dataset(shell._state, ds["id"])
+    assert stored is not None
+    assert stored.get("name") == "Protected dataset"
+    assert any("session is no longer valid" in t.lower() for t in _pane_texts(shell.view))

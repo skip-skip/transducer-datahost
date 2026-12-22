@@ -465,6 +465,8 @@ class WorkspaceDatasourcesMixin:
     def _ds_open_instance_modal(
         self, template_id: str, existing: dict[str, Any] | None = None
     ) -> None:
+        if not self._require_active_session(action="open instance modal"):
+            return
         if not self._is_owner() or self.admin_client is None:
             self._ds_notice = "Not authorized."
             self._render()
@@ -926,6 +928,8 @@ class WorkspaceDatasourcesMixin:
             with self._pending_button(test_btn, busy_label="Testing...") as already:
                 if already:
                     return
+                if not self._require_active_session(action="test instance connection"):
+                    return
                 try:
                     body, pending = self._ds_collect_instance_modal_body(tpl, existing)
                     name = str(body.get("name") or "").strip()
@@ -1006,6 +1010,8 @@ class WorkspaceDatasourcesMixin:
         def _on_save(_event: Any) -> None:
             with self._pending_button(save_btn, busy_label="Saving...") as already:
                 if already:
+                    return
+                if not self._require_active_session(action="save instance"):
                     return
                 created: list[str] = []
                 try:
@@ -1243,6 +1249,8 @@ class WorkspaceDatasourcesMixin:
 
 
     def _ds_save(self, update: bool, config_id_or_body, name=None, enabled=None, endpoint=None, transform=None, metadata=None, version=None) -> None:
+        if not self._require_active_session(action="save datasource"):
+            return
         if not self._is_owner() or self.admin_client is None:
             self._ds_notice = "Not authorized."; self._render(); return
         try:
@@ -1311,6 +1319,8 @@ class WorkspaceDatasourcesMixin:
 
 
     def _ds_template_save(self, update: bool, body_or_builder) -> None:
+        if not self._require_active_session(action="save datasource template"):
+            return
         if not self._is_owner() or self.admin_client is None:
             self._ds_notice = "Not authorized."
             self._render()
@@ -1358,6 +1368,8 @@ class WorkspaceDatasourcesMixin:
 
 
     def _ds_toggle_enabled(self, config_id: str) -> None:
+        if not self._require_active_session(action="toggle datasource"):
+            return
         if not self._is_owner() or self.admin_client is None: return
         try:
             rec = self.admin_client.get_datasource(config_id)
@@ -1371,6 +1383,8 @@ class WorkspaceDatasourcesMixin:
 
 
     def _ds_validate(self, config_id: str) -> None:
+        if not self._require_active_session(action="validate datasource"):
+            return
         if not self._is_owner() or self.admin_client is None: return
         try:
             res = self.admin_client.validate_datasource(config_id)
@@ -1402,6 +1416,8 @@ class WorkspaceDatasourcesMixin:
 
 
     def _ds_test(self, config_id: str) -> None:
+        if not self._require_active_session(action="test datasource connection"):
+            return
         if not self._is_owner() or self.admin_client is None: return
         try:
             res = self.admin_client.test_connection(config_id)
@@ -1414,6 +1430,8 @@ class WorkspaceDatasourcesMixin:
 
     def _ds_test_unsaved(self, config_id, name, enabled, endpoint, transform, metadata, version, secrets_raw) -> None:
         # Back-compat signature.
+        if not self._require_active_session(action="test datasource connection"):
+            return
         if not self._is_owner() or self.admin_client is None: return
         try:
             body = self._ds_body(config_id, name, enabled, endpoint, transform, metadata, version)
@@ -1427,6 +1445,8 @@ class WorkspaceDatasourcesMixin:
 
 
     def _ds_test_unsaved_body(self, body_or_builder, secrets_raw: str) -> None:
+        if not self._require_active_session(action="test datasource connection"):
+            return
         if not self._is_owner() or self.admin_client is None: return
         try:
             body = body_or_builder() if callable(body_or_builder) else body_or_builder
@@ -1480,6 +1500,8 @@ class WorkspaceDatasourcesMixin:
 
 
     def _ds_delete(self, config_id: str) -> None:
+        if not self._require_active_session(action="delete datasource"):
+            return
         if not self._is_owner() or self.admin_client is None: return
         try:
             self.admin_client.delete_datasource(config_id)
@@ -1492,6 +1514,8 @@ class WorkspaceDatasourcesMixin:
 
     def _ds_save_credential(self, cred_id: str, name: str, kind: str, payload_raw: str) -> None:
         if self._credential_action_pending:
+            return
+        if not self._require_active_session(action="save credential"):
             return
         if not self._is_owner() or self.admin_client is None: return
         self._credential_action_pending = True

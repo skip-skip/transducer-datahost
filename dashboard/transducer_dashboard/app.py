@@ -19,6 +19,8 @@ from .auth import (
     COOKIE_NAME,
     CSRF_COOKIE_NAME,
     CSRF_FORM_FIELD,
+    LOGIN_ROUTE,
+    LOGOUT_ROUTE,
     DashboardAuthStore,
     LoginRateLimiter,
     Session,
@@ -87,7 +89,7 @@ def _login_page(error: str | None, *, csrf_token: str) -> str:
     <h1>Transducer dashboard</h1>
     <p>Sign in with your dashboard account.</p>
     {alert}
-    <form method="post" action="login">
+    <form method="post" action="{LOGIN_ROUTE.lstrip('/')}">
       <input type="hidden" name="{CSRF_FORM_FIELD}" value="{html.escape(csrf_token)}">
       <label for="email">Email</label>
       <input id="email" name="email" type="email" autocomplete="username" required autofocus>
@@ -161,23 +163,8 @@ def create_app(
         return request.scope.get("root_path") or "/"
 
     def read_session(request: Request) -> Session | None:
-        sess = codec.from_cookies(request.cookies)
-        if sess is None:
-            return None
-        # Validate against DB so deactivation/role/session_version changes take effect.
-        user = auth.get_by_id(sess.user_id)
-        if user is None or not user.get("is_active"):
-            return None
-        if int(user.get("session_version") or 0) != sess.session_version:
-            return None
-        if str(user.get("role")) not in {"owner", "editor"}:
-            return None
-        return Session(
-            user_id=int(user["user_id"]),
-            email=str(user["email"]),
-            role=str(user["role"]),
-            session_version=int(user["session_version"]),
-        )
+        # Shared validation: decode cookie + enforce active role/session_version in DB.
+        return codec.validated_session_from_cookies(request.cookies, auth)
 
     def ensure_csrf_cookie(request: Request, response: Response, token: str | None = None) -> str:
         token = token or request.cookies.get(CSRF_COOKIE_NAME) or new_csrf_token()
@@ -201,7 +188,7 @@ def create_app(
         response.headers.setdefault("Content-Security-Policy", _csp_for(request))
         return response
 
-    @app.get("/login", name="login_page", response_class=HTMLResponse)
+    @app.get(LOGIN_ROUTE, name="login_page", response_class=HTMLResponse)
     def login_page(request: Request) -> Response:
         if read_session(request) is not None:
             return RedirectResponse(_dashboard_url(request), status_code=303)
@@ -210,7 +197,7 @@ def create_app(
         ensure_csrf_cookie(request, resp, csrf)
         return resp
 
-    @app.post("/login", name="login")
+    @app.post(LOGIN_ROUTE, name="login")
     def login(
         request: Request,
         email: str = Form(""),
@@ -280,14 +267,18 @@ def create_app(
         )
         return response
 
-    @app.post("/logout", name="logout")
+    @app.post(LOGOUT_ROUTE, name="logout")
     def logout(request: Request, csrf_token: str = Form("", alias=CSRF_FORM_FIELD)) -> Response:
         cookie_csrf = request.cookies.get(CSRF_COOKIE_NAME)
+        if not csrf_tokens_match(cookie_csrf, csrf_token):
+            # Reject mutation when CSRF is invalid: do not clear an authenticated session.
+            # This is not a validated logout action.
+            response = RedirectResponse(request.url_for("login_page"), status_code=303)
+            return response
+
         response = RedirectResponse(request.url_for("login_page"), status_code=303)
         response.delete_cookie(COOKIE_NAME, path=cookie_path(request))
         response.delete_cookie(CSRF_COOKIE_NAME, path=cookie_path(request))
-        # If CSRF is bad, still log out locally but do not error noisily.
-        _ = csrf_tokens_match(cookie_csrf, csrf_token)
         return response
 
     @app.get("/health", name="health")

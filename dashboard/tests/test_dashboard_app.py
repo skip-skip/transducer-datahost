@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from transducer_dashboard.app import CSP_PANEL, CSP_STRICT, _csp_for, create_app
-from transducer_dashboard.auth import COOKIE_NAME, CSRF_COOKIE_NAME, SessionCodec
+from transducer_dashboard.auth import COOKIE_NAME, CSRF_COOKIE_NAME, CSRF_FORM_FIELD, SessionCodec
 from transducer_dashboard.panel_app import build_view
 from transducer_dashboard.read_client import ReadApiError
 from transducer_dashboard.settings import DashboardSettings
@@ -466,3 +466,143 @@ def test_build_view_registers_the_shell_with_the_broker(tmp_path) -> None:
     )
 
     assert len(broker._subscribers) == 1
+
+def test_logout_rejects_bad_csrf_and_keeps_session(client: TestClient) -> None:
+    login(client)
+    before = client.cookies.get(COOKIE_NAME)
+    assert before
+
+    response = client.post("/logout", data={"csrf_token": "bad-csrf"}, follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"].endswith("/login")
+    # invalid CSRF must not be treated as a validated logout action
+    assert client.cookies.get(COOKIE_NAME) == before
+    # session still works
+    page = client.get("/login", follow_redirects=False)
+    assert page.status_code == 303
+    assert page.headers["location"] == "/"
+
+
+def test_logout_accepts_valid_csrf(client: TestClient) -> None:
+    login(client)
+    csrf = client.cookies.get(CSRF_COOKIE_NAME, "")
+    response = client.post("/logout", data={"csrf_token": csrf}, follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"].endswith("/login")
+    cookies = response.headers.get_list("set-cookie")
+    assert any(c.startswith(f'{COOKIE_NAME}=""') or c.startswith(f"{COOKIE_NAME}=;") for c in cookies)
+
+
+def test_session_cookie_is_invalidated_after_user_deactivation(tmp_path) -> None:
+    auth = FakeAuthStore()
+    with TestClient(create_app(make_settings(tmp_path), FakeReadClient(), auth_store=auth)) as test_client:
+        login(test_client)
+        codec = SessionCodec("x" * 32, 60)
+        raw = test_client.cookies.get(COOKIE_NAME)
+        assert codec.validated_session_from_cookies({COOKIE_NAME: raw}, auth) is not None
+
+        auth.users[1]["is_active"] = False
+        assert codec.validated_session_from_cookies({COOKIE_NAME: raw}, auth) is None
+        # login page should no longer treat cookie as authenticated
+        resp = test_client.get("/login", follow_redirects=False)
+        assert resp.status_code == 200
+
+
+def test_session_cookie_is_invalidated_after_session_version_bump(tmp_path) -> None:
+    auth = FakeAuthStore()
+    with TestClient(create_app(make_settings(tmp_path), FakeReadClient(), auth_store=auth)) as test_client:
+        login(test_client)
+        raw = test_client.cookies.get(COOKIE_NAME)
+        auth.users[1]["session_version"] = 2
+        resp = test_client.get("/login", follow_redirects=False)
+        assert resp.status_code == 200
+        assert raw is not None
+
+
+def test_session_cookie_is_invalidated_after_role_change_to_invalid(tmp_path) -> None:
+    auth = FakeAuthStore()
+    with TestClient(create_app(make_settings(tmp_path), FakeReadClient(), auth_store=auth)) as test_client:
+        login(test_client)
+        raw = test_client.cookies.get(COOKIE_NAME)
+        auth.users[1]["role"] = "viewer"
+        resp = test_client.get("/login", follow_redirects=False)
+        assert resp.status_code == 200
+        assert raw is not None
+
+
+def test_build_view_rejects_deactivated_session(tmp_path) -> None:
+    codec = SessionCodec("x" * 32, 60)
+    auth = FakeAuthStore()
+    auth.users[1]["is_active"] = False
+    view = build_view(
+        {COOKIE_NAME: codec.dump(user_id=1, email="owner@example.com", role="owner", session_version=1)},
+        codec,
+        make_store(tmp_path),
+        FakeReadClient(),
+        make_settings(tmp_path),
+        auth_store=auth,
+    )
+    assert "Sign in" in html_text(view)
+
+
+def test_build_view_rejects_session_version_mismatch(tmp_path) -> None:
+    codec = SessionCodec("x" * 32, 60)
+    auth = FakeAuthStore()
+    auth.users[1]["session_version"] = 99
+    view = build_view(
+        {COOKIE_NAME: codec.dump(user_id=1, email="owner@example.com", role="owner", session_version=1)},
+        codec,
+        make_store(tmp_path),
+        FakeReadClient(),
+        make_settings(tmp_path),
+        auth_store=auth,
+    )
+    assert "Sign in" in html_text(view)
+
+
+def test_build_view_rejects_role_change(tmp_path) -> None:
+    codec = SessionCodec("x" * 32, 60)
+    auth = FakeAuthStore()
+    auth.users[1]["role"] = "viewer"
+    view = build_view(
+        {COOKIE_NAME: codec.dump(user_id=1, email="owner@example.com", role="owner", session_version=1)},
+        codec,
+        make_store(tmp_path),
+        FakeReadClient(),
+        make_settings(tmp_path),
+        auth_store=auth,
+    )
+    assert "Sign in" in html_text(view)
+
+
+def test_forms_use_shared_csrf_field_constant(client: TestClient) -> None:
+    page = client.get("/login")
+    assert f'name="{CSRF_FORM_FIELD}"' in page.text
+    assert f'action="login"' in page.text
+
+
+def test_root_path_logout_rejects_bad_csrf(tmp_path) -> None:
+    import re
+
+    with make_client(tmp_path, root_path="/dashboard") as test_client:
+        login_page = test_client.get("/dashboard/login")
+        m = re.search(r'name="csrf_token" value="([^"]+)"', login_page.text)
+        assert m
+        signed_in = test_client.post(
+            "/dashboard/login",
+            data={"email": "owner@example.com", "password": "ownerpass12345", "csrf_token": m.group(1)},
+            follow_redirects=False,
+        )
+        assert signed_in.status_code == 303
+        before = test_client.cookies.get(COOKIE_NAME)
+        assert before
+
+        response = test_client.post(
+            "/dashboard/logout", data={CSRF_FORM_FIELD: "bad-csrf"}, follow_redirects=False
+        )
+        assert response.status_code == 303
+        assert response.headers["location"].endswith("/dashboard/login")
+        assert test_client.cookies.get(COOKIE_NAME) == before
+        assert test_client.get("/dashboard/login", follow_redirects=False).status_code == 303

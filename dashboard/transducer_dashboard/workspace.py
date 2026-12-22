@@ -512,6 +512,8 @@ class DashboardShell(
 
 
     def _save_ui(self) -> None:
+        if not self._require_active_session(action="update dashboard view state"):
+            return
         label = self.session.label
         scene_id = self._selected_scene_id
         figure_id = self._selected_figure_id

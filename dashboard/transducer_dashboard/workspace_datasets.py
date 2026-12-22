@@ -214,6 +214,8 @@ class WorkspaceDatasetsMixin:
     ) -> dict[str, Any] | None:
         if getattr(self, "_dataset_create_pending", False):
             return None
+        if not self._require_active_session(action="create dataset"):
+            return None
         self._dataset_create_pending = True
         try:
             label = self.session.label
@@ -278,6 +280,8 @@ class WorkspaceDatasetsMixin:
 
 
     def _request_delete_dataset(self, dataset_id: str) -> None:
+        if not self._require_active_session(action="request delete dataset"):
+            return
         self._dataset_delete_confirm_id = dataset_id
         self._clear_notice()
         self.refresh()
@@ -290,6 +294,8 @@ class WorkspaceDatasetsMixin:
 
     def _confirm_delete_dataset(self, dataset_id: str) -> None:
         if self._dataset_delete_pending:
+            return
+        if not self._require_active_session(action="delete dataset"):
             return
         label = self.session.label
         was_selected = self._selected_dataset_id == dataset_id
@@ -586,6 +592,8 @@ class WorkspaceDatasetsMixin:
     def _save_dataset_sources(self, dataset_id: str, sources: list[str]) -> None:
         if dataset_id in self._dataset_sync_pending:
             return
+        if not self._require_active_session(action="save dataset sources"):
+            return
         self._dataset_sync_pending.add(dataset_id)
         try:
             def operation(data: dict[str, Any]) -> None:
@@ -609,6 +617,8 @@ class WorkspaceDatasetsMixin:
 
     def _save_dataset_sync(self, dataset_id: str, **changes: Any) -> None:
         if dataset_id in self._dataset_sync_pending:
+            return
+        if not self._require_active_session(action="save dataset sync settings"):
             return
         self._dataset_sync_pending.add(dataset_id)
         try:
@@ -1449,6 +1459,8 @@ class WorkspaceDatasetsMixin:
 
 
     def _rename_dataset(self, dataset_id: str, name: str) -> None:
+        if not self._require_active_session(action="rename dataset"):
+            return
         label = self.session.label
 
         def operation(data: dict[str, Any]) -> None:
@@ -1466,6 +1478,8 @@ class WorkspaceDatasetsMixin:
 
 
     def _add_dataset_operation(self, dataset_id: str, op_type: str) -> None:
+        if not self._require_active_session(action="add dataset operation"):
+            return
         label = self.session.label
 
         # Compute defaults outside the state lock (may probe read API).
@@ -1499,6 +1513,8 @@ class WorkspaceDatasetsMixin:
 
 
     def _update_dataset_operation(self, dataset_id: str, operation_id: str, **changes: Any) -> None:
+        if not self._require_active_session(action="update dataset operation"):
+            return
         label = self.session.label
 
         def operation(data: dict[str, Any]) -> None:
@@ -1516,6 +1532,8 @@ class WorkspaceDatasetsMixin:
 
 
     def _delete_dataset_operation(self, dataset_id: str, operation_id: str) -> None:
+        if not self._require_active_session(action="delete dataset operation"):
+            return
         label = self.session.label
 
         def operation(data: dict[str, Any]) -> None:
@@ -1532,6 +1550,8 @@ class WorkspaceDatasetsMixin:
 
 
     def _move_dataset_operation(self, dataset_id: str, operation_id: str, new_index: int) -> None:
+        if not self._require_active_session(action="move dataset operation"):
+            return
         label = self.session.label
 
         def operation(data: dict[str, Any]) -> None:

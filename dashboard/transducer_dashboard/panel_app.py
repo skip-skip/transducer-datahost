@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 import panel as pn
 
 from .admin_client import AdminClient
-from .auth import DashboardAuthStore, SessionCodec
+from .auth import LOGIN_ROUTE, DashboardAuthStore, SessionCodec
 from .notifications import ChangeBroker
 from .read_client import ReadClient
 from .settings import DashboardSettings
@@ -22,7 +22,7 @@ def _sign_in_view() -> pn.Column:
         pn.pane.Markdown("# Transducer dashboard"),
         pn.pane.HTML(
             "<p>Sign in with your dashboard account to open the dashboard.</p>"
-            '<p><a href="login">Sign in</a></p>'
+            f'<p><a href="{LOGIN_ROUTE.lstrip("/")}">Sign in</a></p>'
         ),
     )
 
@@ -38,25 +38,10 @@ def build_view(
     admin_client: AdminClient | None = None,
 ) -> pn.Column:
     """Render the sign-in page or the scene workspace for the request's session."""
-    session = codec.from_cookies(cookies)
+    # Shared validation: decode cookie + enforce active role/session_version in DB.
+    session = codec.validated_session_from_cookies(cookies, auth_store)
     if session is None:
         return _sign_in_view()
-    # Re-validate session against DB (deactivation/session_version changes).
-    if auth_store is not None:
-        user = auth_store.get_by_id(session.user_id)
-        if (
-            user is None
-            or not user.get("is_active")
-            or int(user.get("session_version") or 0) != session.session_version
-            or str(user.get("role")) not in {"owner", "editor"}
-        ):
-            return _sign_in_view()
-        session = type(session)(
-            user_id=int(user["user_id"]),
-            email=str(user["email"]),
-            role=str(user["role"]),
-            session_version=int(user["session_version"]),
-        )
     return DashboardShell(
         store,
         client,

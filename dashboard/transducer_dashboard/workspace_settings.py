@@ -796,6 +796,8 @@ class WorkspaceSettingsMixin:
         draft = self._drafts.get(target_figure)
         if not draft:
             return
+        if not self._require_active_session(action="publish figure changes"):
+            return
         self._figure_publish_pending = True
         publish_button = getattr(self, "settings_publish", None)
         prev_label = getattr(publish_button, "label", None)
@@ -1040,6 +1042,8 @@ class WorkspaceSettingsMixin:
         figure_id = self._selected_figure_id
         if scene_id is None or figure_id is None:
             return
+        if not self._require_active_session(action="delete figure"):
+            return
         self._figure_delete_pending = True
         try:
             try:
@@ -1082,6 +1086,8 @@ class WorkspaceSettingsMixin:
         scene_id = self._selected_scene_id
         legend_id = self._selected_legend_id
         if scene_id is None or legend_id is None:
+            return
+        if not self._require_active_session(action="delete legend"):
             return
 
         try:
