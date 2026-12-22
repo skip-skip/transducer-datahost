@@ -1,0 +1,624 @@
+"""Shared workspace styling, layout constants, and UI helpers.
+
+These helpers are intentionally free of shell state so they can be reused by
+every page mixin and unit-tested directly.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+from contextlib import contextmanager
+from copy import deepcopy
+from typing import Any
+
+import panel as pn
+
+from . import scenes
+from . import ui_tokens as ui
+from .notifications import ChangeEvent
+from .state import (
+    PAGE_DASHBOARDS,
+    PAGE_DATASETS,
+    PAGE_DATASOURCES,
+    PAGE_USERS,
+    PAGES,
+)
+
+RAIL_TAB_WIDTH = 44
+
+
+DRAWER_WIDTH = 340
+
+
+HEADER_HEIGHT = 56
+
+
+SHELL_CSS = """
+.td-shell { background: #f5f6f8; }
+.td-rail { background: #fff; }
+.td-rail-card { border: 0; }
+.td-canvas { background: #fff; padding: 1rem 1.25rem; }
+.td-muted { color: #5b6472; }
+.td-empty {
+  border: 1px dashed #b8c0cc;
+  border-radius: 0.4rem;
+  padding: 2rem 1rem;
+  text-align: center;
+  color: #5b6472;
+}
+.td-status { margin: 0.25rem 0; }
+.td-status-error { color: #a11616; }
+.td-scene-button { text-align: left; }
+.td-pill { display:inline-block; }
+.td-banner { margin: 0.25rem 0; }
+"""
+
+
+HEADER_GRID_STYLE = (
+    "position:fixed;top:0;left:0;right:0;width:100vw;"
+    f"height:{HEADER_HEIGHT}px;box-sizing:border-box;z-index:5000;"
+    "display:grid;grid-template-columns:1fr auto 1fr;align-items:center;"
+    "gap:1rem;background:#fff;border-bottom:1px solid #d8dde6;"
+    "padding:0.65rem 1rem;"
+)
+
+
+HEADER_CENTER_STYLE = (
+    "justify-self:center;min-width:0;max-width:60vw;text-align:center;"
+    "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"
+)
+
+
+HEADER_RIGHT_STYLE = "justify-self:end;display:flex;align-items:center;gap:0.75rem;"
+
+
+MUTED_STYLE = "color:#5b6472;"
+
+
+AGGREGATION_OPTIONS = {
+    "Mean": "mean",
+    "Minimum": "min",
+    "Maximum": "max",
+    "Count": "count",
+    "Sum": "sum",
+}
+
+
+ASPECT_OPTIONS = {
+    "Auto": "auto",
+    "4:3": "4:3",
+    "3:2": "3:2",
+    "16:9": "16:9",
+    "1:1": "1:1",
+    "2:1": "2:1",
+}
+
+
+SCALE_OPTIONS = {"Linear": "linear", "Log": "log"}
+
+
+RENDERER_OPTIONS = {"Matplotlib (PNG)": "matplotlib", "Bokeh (interactive)": "bokeh"}
+
+
+PAGE_OPTIONS = {
+    "Dashboards": PAGE_DASHBOARDS,
+    "Datasets": PAGE_DATASETS,
+}
+
+
+PAGE_OPTIONS_OWNER = {
+    "Dashboards": PAGE_DASHBOARDS,
+    "Datasets": PAGE_DATASETS,
+    "API Endpoints": PAGE_DATASOURCES,
+    "Users": PAGE_USERS,
+}
+
+
+PAGE_LABELS = {value: label for label, value in PAGE_OPTIONS_OWNER.items()}
+
+
+NOTICE_CSS = """
+:host {
+  position: fixed;
+  right: 7.5rem;
+  bottom: 1rem;
+  z-index: 9999;
+  width: auto;
+  max-width: min(28rem, calc(100vw - 9rem));
+  pointer-events: none;
+}
+.td-notice {
+  margin: 0;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid #d8dde6;
+  border-radius: 0.4rem;
+  background: #fff;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+  color: #1d2433;
+  animation: td-notice-dismiss 3s forwards;
+}
+.td-notice-error { color: #a11616; border-color: #e3b4b4; }
+@keyframes td-notice-dismiss {
+  0%, 85% { opacity: 1; }
+  100% { opacity: 0; visibility: hidden; }
+}
+"""
+
+
+SPEEDDIAL_CSS = """
+:host {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  z-index: 9000;
+  width: max-content !important;
+  height: auto !important;
+}
+.td-speeddial {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.4rem;
+}
+.td-speeddial-options {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.35rem;
+}
+.td-speeddial .bk-btn {
+  border-radius: 999px;
+  padding: 0.45rem 0.9rem;
+  font-weight: 600;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+}
+.td-speeddial-main.bk-btn {
+  background: #1f6feb;
+  color: #fff;
+  border-color: #1f6feb;
+}
+"""
+
+
+TOOL_OPTIONS = {
+    "lock": {"label": "Lock", "icon": "lock"},
+    "figure": {"label": "Figure", "icon": "chart-line"},
+    "legend": {"label": "Legend", "icon": "list"},
+}
+
+
+LEGEND_CHANNEL_LABELS = {
+    "color": "Color",
+    "marker": "Marker",
+    "style": "Line style",
+}
+
+
+RAIL_CSS = """
+:host {
+  min-width: 0 !important;
+  max-width: none !important;
+  width: max-content !important;
+}
+"""
+
+
+DRAWER_CSS = f"""
+:host {{
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: stretch !important;
+  align-self: stretch !important;
+  flex: 0 0 auto !important;
+  gap: 0 !important;
+  overflow: visible !important;
+  height: auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  background: #fff;
+  box-shadow: none !important;
+  outline: none !important;
+}}
+.card-header {{
+  flex: 0 0 {RAIL_TAB_WIDTH}px !important;
+  width: {RAIL_TAB_WIDTH}px !important;
+  min-height: 0 !important;
+  height: auto !important;
+  align-self: stretch !important;
+  margin-right: 0 !important;
+  padding: 0.5rem 0 !important;
+  position: static !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  border: 0 !important;
+  border-right: 1px solid #d8dde6;
+  border-bottom: 1px solid #d8dde6;
+  border-radius: 0 !important;
+  background: #fff !important;
+}}
+.card-button {{
+  margin: 0 0 0.5rem 0 !important;
+  flex: none;
+}}
+.card-header-row {{
+  align-self: stretch !important;
+  justify-content: center !important;
+  align-items: center !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  width: auto !important;
+  height: auto !important;
+  max-height: none !important;
+}}
+.td-card-body {{
+  flex: 0 0 {DRAWER_WIDTH}px !important;
+  width: {DRAWER_WIDTH}px !important;
+  max-width: calc(100vw - {RAIL_TAB_WIDTH}px) !important;
+  min-width: 0 !important;
+  height: auto !important;
+  align-self: stretch !important;
+  overflow-y: auto !important;
+  background: #fff;
+  border: 1px solid #d8dde6;
+  border-left: 0;
+  padding: 0.75rem;
+  box-shadow: 6px 0 16px rgba(0, 0, 0, 0.12);
+}}
+"""
+
+
+DRAWER_TITLE_CSS = """
+:host {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  align-self: center !important;
+  font-size: 1rem;
+  font-weight: 600;
+  white-space: nowrap;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+"""
+
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, indent=2, sort_keys=False)
+
+
+def _json_loads_maybe(raw: str, default: Any) -> Any:
+    raw = (raw or '').strip()
+    if not raw:
+        return deepcopy(default)
+    return json.loads(raw)
+
+
+def _tags_to_text(tags: Any) -> str:
+    if not isinstance(tags, dict):
+        return ''
+    lines = []
+    for k, v in tags.items():
+        lines.append(f"{k}={v}")
+    return '\n'.join(lines)
+
+
+def _tags_from_text(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in (text or '').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if '=' in line:
+            k, v = line.split('=', 1)
+        elif ':' in line:
+            k, v = line.split(':', 1)
+        else:
+            k, v = line, ''
+        k = k.strip(); v = v.strip()
+        if k:
+            out[k] = v
+    return out
+
+
+class PublishConflict(Exception):
+    """Raised inside a state mutation when publishing would overwrite a change."""
+
+
+def drawer_title(text: str) -> pn.pane.HTML:
+    """A vertical tab label that reads bottom-to-top."""
+
+    return pn.pane.HTML(
+        f"<span>{html.escape(text)}</span>",
+        css_classes=["td-drawer-title"],
+        stylesheets=[DRAWER_TITLE_CSS],
+        margin=0,
+    )
+
+
+@contextmanager
+def pending_button_guard(button: Any, *, busy_label: str | None = None):
+    """Disable a button during an action and restore its original state.
+
+    Yields ``True`` when the button is already guarded against duplicate
+    submission, ``False`` when this caller owns the pending action.
+    """
+
+    if button is None:
+        yield False
+        return
+    if bool(getattr(button, "disabled", False)) and bool(getattr(button, "_td_pending", False)):
+        yield True
+        return
+    prev_disabled = bool(getattr(button, "disabled", False))
+    prev_name = getattr(button, "name", None)
+    prev_label = getattr(button, "label", None)
+    setattr(button, "_td_pending", True)
+    try:
+        button.disabled = True
+        if busy_label:
+            if hasattr(button, "name") and prev_name is not None:
+                button.name = busy_label
+            if hasattr(button, "label") and prev_label is not None:
+                button.label = busy_label
+        yield False
+    finally:
+        if hasattr(button, "name") and prev_name is not None:
+            button.name = prev_name
+        if hasattr(button, "label") and prev_label is not None:
+            button.label = prev_label
+        button.disabled = prev_disabled
+        setattr(button, "_td_pending", False)
+
+
+class WorkspaceCommonMixin:
+    """Workspace mixin: common helpers and callbacks."""
+
+    def _notify(self, message: str, *, error: bool = False) -> None:
+        # The sequence number restarts the CSS fade when the same message is
+        # shown again before the pane's value would otherwise be unchanged.
+        seq = self._view_state.notice.next()
+        banner = ui.banner(message, kind="error" if error else "info")
+        self.notice.object = banner.replace("<div ", f'<div data-seq="{seq}" ', 1)
+        self.notice.visible = True
+
+
+    def _show_notice(self, message: str, level: str = "error") -> None:
+        """Show an inline notice near the affected workflow."""
+        self._notify(message, error=str(level).lower() == "error")
+
+
+    def _clear_notice(self) -> None:
+        self.notice.object = ""
+        self.notice.visible = False
+
+
+    def _recover(self, message: str) -> None:
+        """Reload the latest state after a failed operation and show the error."""
+
+        previous = self._selected_scene_id
+        self._state = self.store.load()
+        self._selected_scene_id = self._resolve_scene(previous)
+        self._selected_figure_id = None
+        self._selected_legend_id = None
+        self._delete_confirm = False
+        self._notify(message, error=True)
+        self.refresh()
+
+
+    def _publish_change(self, event: ChangeEvent) -> None:
+        if self._broker is not None:
+            self._broker.publish(event, origin=self)
+
+
+    def _schedule_document(self, callback: Any) -> None:
+        if self._document is None:
+            callback()
+            return
+        try:
+            self._document.add_next_tick_callback(callback)
+        except Exception:
+            # The session may have gone away between delivery and the follow-up
+            # chart load. A reconnect rebuilds from state.
+            return
+
+
+    def _render_header(self) -> pn.Row:
+        label = html.escape(getattr(self.session, "email", self.session.label))
+        scene = (
+            scenes.find_scene(self._state, self._selected_scene_id)
+            if self._selected_scene_id is not None
+            else None
+        )
+        if self._selected_page == PAGE_DATASETS:
+            summary = (
+                f"<strong>Datasets</strong> "
+                f'<span class="td-muted" style="{MUTED_STYLE}">· define data subsets</span>'
+            )
+        elif scene is None:
+            summary = f'<span class="td-muted" style="{MUTED_STYLE}">No scene selected</span>'
+        else:
+            count = len(scene["figures"])
+            legend_count = len(scene.get("legends", []))
+            summary = (
+                f"<strong>{html.escape(scene['name'])}</strong> "
+                f'<span class="td-muted" style="{MUTED_STYLE}">· {count} '
+                f"figure{'s' if count != 1 else ''}"
+            )
+            if legend_count:
+                summary += f" · {legend_count} legend{'s' if legend_count != 1 else ''}"
+            summary += "</span>"
+
+        page_options = PAGE_OPTIONS_OWNER if self._is_owner() else PAGE_OPTIONS
+        page_value = (
+            self._selected_page if self._selected_page in page_options.values() else PAGE_DASHBOARDS
+        )
+        self.page_selector = pn.widgets.Select(
+            options=page_options,
+            value=page_value,
+            width=160,
+            margin=0,
+            sizing_mode="fixed",
+        )
+        self.page_selector.param.watch(self._on_page_change, "value")
+
+        left = pn.Row(
+            self.page_selector,
+            sizing_mode="fixed",
+            width=220,
+            margin=0,
+            styles={"justify-self": "start", "align-items": "center"},
+        )
+        center = pn.pane.HTML(
+            f'<div style="{HEADER_CENTER_STYLE}">{summary}</div>',
+            sizing_mode="stretch_width",
+            margin=0,
+        )
+        right = pn.pane.HTML(
+            f'<div style="{HEADER_RIGHT_STYLE}">'
+            f'<span class="td-muted" style="{MUTED_STYLE}">'
+            f"Signed in as {label}</span>"
+            '<form method="post" action="logout" style="margin:0">'
+            f'<input type="hidden" name="csrf_token" value="{html.escape(pn.state.cookies.get("transducer_dashboard_csrf", ""))}">'
+            '<button type="submit">Sign out</button></form>'
+            "</div>",
+            sizing_mode="stretch_width",
+            margin=0,
+        )
+        header_bar = pn.Row(
+            left,
+            center,
+            right,
+            height=HEADER_HEIGHT,
+            sizing_mode="stretch_width",
+            margin=0,
+            styles={
+                "position": "fixed",
+                "top": "0",
+                "left": "0",
+                "right": "0",
+                "width": "100vw",
+                "box-sizing": "border-box",
+                "z-index": "5000",
+                "display": "grid",
+                "grid-template-columns": "1fr auto 1fr",
+                "align-items": "center",
+                "gap": "1rem",
+                "background": "#fff",
+                "border-bottom": "1px solid #d8dde6",
+                "padding": "0.65rem 1rem",
+            },
+        )
+        # Flow placeholder so content starts below fixed header.
+        self.header = pn.Column(
+            header_bar,
+            pn.Spacer(height=HEADER_HEIGHT, sizing_mode="stretch_width", margin=0),
+            sizing_mode="stretch_width",
+            height=HEADER_HEIGHT,
+            margin=0,
+        )
+        self.header_bar = header_bar
+        self.header_left = left
+        self.header_center = center
+        self.header_right = right
+        return self.header
+
+
+    def _on_page_change(self, event: Any) -> None:
+        page = event.new
+        if page not in PAGES or page == self._selected_page:
+            return
+        self._selected_page = page
+        self._cancel_pending_publish()
+        self._ds_close_instance_modal()
+        self._delete_confirm = False
+        self._dataset_delete_confirm_id = None
+        self._clear_notice()
+        self._save_ui()
+        self.refresh()
+
+
+    @contextmanager
+    def _pending_button(self, button: Any, *, busy_label: str | None = None):
+        with pending_button_guard(button, busy_label=busy_label) as already:
+            yield already
+
+
+    @staticmethod
+    def _template_setting_widget(field: dict[str, Any], value: Any) -> Any:
+        """Build one control for a template's declared setting field."""
+
+        default = field.get("default")
+        options = field.get("options") or []
+        if options:
+            option_map = {str(option): option for option in options}
+            current = value if value in option_map.values() else default
+            if current not in option_map.values():
+                current = next(iter(option_map.values()))
+            widget: Any = pn.widgets.Select(
+                label=field["label"],
+                options=option_map,
+                value=current,
+                sizing_mode="stretch_width",
+            )
+        elif isinstance(default, bool):
+            current = value if isinstance(value, bool) else default
+            widget = pn.widgets.Checkbox(
+                label=field["label"],
+                value=bool(current),
+                sizing_mode="stretch_width",
+            )
+        elif isinstance(default, (int, float)) and not isinstance(default, bool):
+            current = value if isinstance(value, (int, float)) else default
+            widget = pn.widgets.FloatInput(
+                label=field["label"],
+                value=float(current),
+                sizing_mode="stretch_width",
+            )
+        else:
+            widget = pn.widgets.TextInput(
+                label=field["label"],
+                value="" if value is None else str(value),
+                sizing_mode="stretch_width",
+            )
+        if field["description"]:
+            widget.description = field["description"]
+        return widget
+
+
+    @staticmethod
+    def _settings_heading(label: str) -> pn.pane.HTML:
+        return pn.pane.HTML(
+            f'<p style="margin:0.5rem 0 0.25rem;font-weight:600;'
+            f'color:#1d2433;">{html.escape(label)}</p>'
+        )
+
+
+    @staticmethod
+    def _option_value(options: dict[str, str], value: str) -> str:
+        """Return a stored value that is still offered, or the first option."""
+
+        return value if value in options.values() else next(iter(options.values()))
+
+
+    @staticmethod
+    def _option_map(rows: list[tuple[str, str]]) -> dict[str, str]:
+        """Build ``{label: value}`` options, which is what Panel's Select expects.
+
+        A list of ``(label, value)`` tuples is *not* treated as label/value pairs
+        by Panel: the values become the tuples themselves and the value is reset
+        to ``None`` on first render. Suffix duplicate labels so every option stays
+        addressable.
+        """
+
+        options: dict[str, str] = {}
+        for label, value in rows:
+            candidate = label
+            suffix = 2
+            while candidate in options:
+                candidate = f"{label} ({suffix})"
+                suffix += 1
+            options[candidate] = value
+        return options
