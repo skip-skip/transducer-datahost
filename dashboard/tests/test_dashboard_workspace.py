@@ -481,7 +481,8 @@ def test_owner_page_selector_includes_api_endpoints(tmp_path) -> None:
     shell._render()
     html = _all_text(shell.view)
     assert "API Endpoints" in html
-    assert "Owner-only. Manage endpoint configs" in html
+    assert "Owner-only" in html
+    assert "endpoint" in html.lower()
 
 
 def test_editor_cannot_route_to_api_endpoints(tmp_path) -> None:
@@ -4577,9 +4578,13 @@ def test_instance_table_columns_are_column_aligned_and_read_only(tmp_path) -> No
 
     site_a = next(r for r in rows if "Site A" in _all_text(r.objects[0]))
     assert _cell_text(site_a.objects[1]) == "template: MACE template"
-    assert _cell_text(site_a.objects[2]) == "connection: healthy"
+    conn_html = site_a.objects[2].object
+    conn_text = _cell_text(site_a.objects[2])
+    assert "Healthy" in conn_text
+    assert "connection: healthy" in conn_text
+    assert "td-pill" in conn_html
     assert _cell_text(site_a.objects[3]) == "last attempted: 2026-02-02T00:00:00+00:00"
-    assert _cell_text(site_a.objects[4]) == "—"
+    assert _cell_text(site_a.objects[4]) == "All required credential bindings present"
     assert _cell_text(site_a.objects[5]) == "0"
 
 

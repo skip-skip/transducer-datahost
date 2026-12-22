@@ -36,6 +36,8 @@ import panel as pn
 from . import chart_templates, datasets, scenes, time_windows
 from copy import deepcopy
 
+from . import ui_tokens as ui
+
 def _json_dumps(value: Any) -> str:
     return json.dumps(value, indent=2, sort_keys=False)
 
@@ -204,9 +206,11 @@ SHELL_CSS = """
   text-align: center;
   color: #5b6472;
 }
-.td-status { margin: 0.25rem 1rem; }
+.td-status { margin: 0.25rem 0; }
 .td-status-error { color: #a11616; }
 .td-scene-button { text-align: left; }
+.td-pill { display:inline-block; }
+.td-banner { margin: 0.25rem 0; }
 """
 
 # The header is an HTML pane, whose content lives in its own shadow root, so
@@ -2005,37 +2009,36 @@ class DashboardShell:
     def _render_datasources_page(self) -> pn.Column:
         if not self._is_owner() or self.admin_client is None:
             msg = "Datasource admin API is not configured." if self._is_owner() else "Not authorized."
-            return pn.Column(pn.pane.HTML(f"<p class='td-muted'>{html.escape(msg)}</p>"))
+            return pn.Column(pn.pane.HTML(ui.banner(msg, kind="error" if self._is_owner() else "info")))
         notice = getattr(self, "_ds_notice", "")
         try:
             items = self.admin_client.list_datasources()
         except Exception as exc:
             return pn.Column(
-                pn.pane.HTML(
-                    f"<p class='td-status td-status-error'>Failed to load datasources: {html.escape(str(exc))}</p>"
-                )
+                pn.pane.HTML(ui.banner(f"Failed to load datasources: {exc}", kind="error"))
             )
         templates = [ds for ds in items if str(ds.get("kind") or "instance") == "template"]
         instances = [ds for ds in items if str(ds.get("kind") or "instance") == "instance"]
 
+        notice_html = ""
+        if notice:
+            kind = "error" if any(token in str(notice).lower() for token in ("fail", "error", "could not")) else "info"
+            notice_html = ui.banner(str(notice), kind=kind)
         header = pn.pane.HTML(
-            "<h2 style='margin:0;'>API Endpoints</h2>"
-            "<p class='td-muted'>Owner-only. Manage endpoint configs as reusable "
-            "templates and runnable instances, with credential refs and safe status. "
-            "No secret values are shown.</p>"
-            + (
-                f"<p class='td-status {'td-status-error' if 'fail' in str(notice).lower() else ''}'>{html.escape(str(notice))}</p>"
-                if notice else ""
+            ui.page_header(
+                "API Endpoints",
+                "Owner-only. Manage endpoint templates and instances with safe status. No secret values are shown.",
             )
+            + notice_html
         )
         tpl_btn = pn.widgets.Button(
             name="Templates",
-            button_type="primary" if self._ds_view == "templates" else "default",
+            button_type=ui.BUTTON_PRIMARY if self._ds_view == "templates" else ui.BUTTON_SECONDARY,
             width=120,
         )
         inst_btn = pn.widgets.Button(
             name="Instances",
-            button_type="primary" if self._ds_view != "templates" else "default",
+            button_type=ui.BUTTON_PRIMARY if self._ds_view != "templates" else ui.BUTTON_SECONDARY,
             width=120,
         )
 
@@ -2085,7 +2088,7 @@ class DashboardShell:
             restrict=True,
             width=340,
         )
-        add_btn = pn.widgets.Button(name="Add instance", button_type="primary", width=130)
+        add_btn = pn.widgets.Button(name="Add instance", button_type=ui.BUTTON_PRIMARY, width=130)
 
         def _add_instance(_event: Any) -> None:
             raw = str(template_select.value or "").strip()
@@ -2102,15 +2105,14 @@ class DashboardShell:
         ref_counts = datasets.count_instance_references(
             self._state, [str(ds.get("config_id") or "") for ds in items]
         )
-        rows: list[Any] = [self._render_instance_list_header()]
+        rows: list[Any] = []
         for ds in items:
             cid = str(ds.get("config_id") or "")
             rows.append(self._render_instance_row(ds, templates, ref_counts.get(cid, 0)))
         if not items:
             rows.append(
                 pn.pane.HTML(
-                    "<div style='padding:1rem;border:1px dashed #b8c0cc;border-radius:0.4rem;"
-                    "color:#5b6472;background:#fff;'>No configured instances.</div>",
+                    ui.empty_state("No configured instances."),
                     sizing_mode="stretch_width",
                     margin=0,
                 )
@@ -2118,12 +2120,18 @@ class DashboardShell:
 
         return pn.Card(
             pn.pane.HTML(
-                "<p class='td-muted' style='margin:0.25rem 0;'>Templates define reusable "
-                "endpoint contracts; instances supply credential/site bindings and are the "
-                "runnable units. Update frequency is controlled by Dataset Demand (Datasets), "
-                "not here.</p>"
+                ui.muted_text(
+                    "Templates define reusable endpoint contracts; instances supply credential/site bindings and are the "
+                    "runnable units. Update frequency is controlled by Dataset Demand (Datasets), not here."
+                )
             ),
-            pn.Row(template_select, add_btn, sizing_mode="stretch_width"),
+            pn.Row(
+                template_select,
+                add_btn,
+                sizing_mode="stretch_width",
+                styles={"align-items": "end", "gap": ui.SPACE_MD},
+            ),
+            self._render_instance_list_header(),
             *rows,
             title="Configured instances",
             collapsible=False,
@@ -2141,12 +2149,7 @@ class DashboardShell:
             pn.pane.HTML("<strong>Missing bindings</strong>", width=280, margin=0),
             pn.pane.HTML("<strong>Refs</strong>", width=70, margin=0),
             sizing_mode="stretch_width",
-            styles={
-                "padding": "0.5rem 0.25rem",
-                "border-bottom": "1px solid #d8dde6",
-                "align-items": "center",
-                "gap": "0.75rem",
-            },
+            styles=ui.table_header_styles(),
             margin=0,
         )
 
@@ -2159,16 +2162,8 @@ class DashboardShell:
         status = ds.get("status") if isinstance(ds.get("status"), dict) else {}
         last_attempt = str(status.get("last_test_at") or "never")
         last_ok = status.get("last_test_ok")
-        check = (
-            "healthy" if last_ok is True
-            else "failed" if last_ok is False
-            else "not checked"
-        )
-        check_color = (
-            "#1a7f37" if last_ok is True
-            else "#b42318" if last_ok is False
-            else "#5b6472"
-        )
+        check = ui.connection_status_label(last_ok)
+        pill = ui.status_pill(ui.connection_status_kind(last_ok), text=check.title())
         tpl_rec = next(
             (t for t in templates if str(t.get("config_id")) == str(ds.get("template_id"))),
             None,
@@ -2180,46 +2175,30 @@ class DashboardShell:
             if not str(bound.get(f) or "").strip()
         ]
 
+        missing_text = (
+            "Missing required credential bindings: " + ", ".join(missing)
+            if missing
+            else "All required credential bindings present"
+        )
+
         name_button = pn.widgets.Button(
-            label=name, button_type="light", align="start", width=220, margin=0
+            label=name, button_type=ui.BUTTON_QUIET, align="start", width=220, margin=0
         )
         name_button.on_click(lambda _event, record=ds: self._ds_open_instance_row(record))
 
         return pn.Row(
             name_button,
+            pn.pane.HTML(ui.muted_text(f"template: {tpl_label}"), width=190, margin=0),
             pn.pane.HTML(
-                f"<div class='td-muted'>template: {html.escape(tpl_label)}</div>",
-                width=190,
-                margin=0,
-            ),
-            pn.pane.HTML(
-                f"<div style='color:{check_color};'>connection: {html.escape(check)}</div>",
+                f"<div>{pill}<div class='td-muted' style='margin-top:0.2rem;color:{ui.COLOR_MUTED};font-size:{ui.FONT_SIZE_SM};'>connection: {html.escape(check)}</div></div>",
                 width=110,
                 margin=0,
             ),
-            pn.pane.HTML(
-                f"<div class='td-muted'>last attempted: {html.escape(last_attempt)}</div>",
-                width=220,
-                margin=0,
-            ),
-            pn.pane.HTML(
-                (
-                    "<div class='td-muted'>Missing required credential bindings: "
-                    f"{html.escape(', '.join(missing))}</div>"
-                    if missing
-                    else "<div class='td-muted'>—</div>"
-                ),
-                width=280,
-                margin=0,
-            ),
-            pn.pane.HTML(f"<div class='td-muted'>{int(refs)}</div>", width=70, margin=0),
+            pn.pane.HTML(ui.muted_text(f"last attempted: {last_attempt}"), width=220, margin=0),
+            pn.pane.HTML(ui.muted_text(missing_text), width=280, margin=0),
+            pn.pane.HTML(ui.muted_text(str(int(refs))), width=70, margin=0),
             sizing_mode="stretch_width",
-            styles={
-                "padding": "0.55rem 0.25rem",
-                "border-bottom": "1px solid #eef1f5",
-                "align-items": "center",
-                "gap": "0.75rem",
-            },
+            styles=ui.table_row_styles(),
             margin=0,
         )
 
@@ -2946,22 +2925,14 @@ class DashboardShell:
 
                 ok = bool(res.get("ok")) if isinstance(res, dict) else False
                 if ok:
-                    status.object = (
-                        "<p class='td-status' style='color:#1a7f37;'>Connection test succeeded.</p>"
-                    )
+                    status.object = ui.banner("Connection test succeeded.", kind="info")
                 else:
                     summary = self._ds_redacted_test_error(res)
-                    status.object = (
-                        "<p class='td-status td-status-error'>Connection test failed: "
-                        f"{html.escape(summary)}</p>"
-                    )
+                    status.object = ui.banner(f"Connection test failed: {summary}", kind="error")
             except ValueError as exc:
-                status.object = f"<p class='td-status td-status-error'>{html.escape(str(exc))}</p>"
+                status.object = ui.banner(str(exc), kind="error")
             except Exception:
-                status.object = (
-                    "<p class='td-status td-status-error'>Connection test failed; "
-                    "details were redacted.</p>"
-                )
+                status.object = ui.banner("Connection test failed; details were redacted.", kind="error")
 
         def _on_save(_event: Any) -> None:
             created: list[str] = []
@@ -3015,14 +2986,11 @@ class DashboardShell:
             except ValueError as exc:
                 # Our own validation messages contain labels only, never values.
                 self._ds_cleanup_created_credentials(created)
-                status.object = f"<p class='td-status td-status-error'>{html.escape(str(exc))}</p>"
+                status.object = ui.banner(str(exc), kind="error")
             except Exception:
                 # Admin errors may echo payloads; surface a redacted message.
                 self._ds_cleanup_created_credentials(created)
-                status.object = (
-                    "<p class='td-status td-status-error'>Could not save instance; "
-                    "no values were stored.</p>"
-                )
+                status.object = ui.banner("Could not save instance; no values were stored.", kind="error")
 
         save_btn.on_click(_on_save)
         test_btn.on_click(_on_test)
@@ -3448,17 +3416,12 @@ class DashboardShell:
 
     def _render_users_page(self) -> pn.Column:
         if not self._is_owner() or self.auth_store is None:
-            return pn.Column(pn.pane.HTML("<p class='td-muted'>Not authorized.</p>"))
+            return pn.Column(pn.pane.HTML(ui.banner("Not authorized.", kind="error")))
         notice = getattr(self, "_user_notice", "")
         try:
             users = self.auth_store.list_users()
         except Exception as exc:
-            return pn.Column(
-                pn.pane.HTML(
-                    "<p class='td-status td-status-error'>"
-                    f"Failed to load users: {html.escape(str(exc))}</p>"
-                )
-            )
+            return pn.Column(pn.pane.HTML(ui.banner(f"Failed to load users: {exc}", kind="error")))
 
         rows = []
         for u in users:
@@ -3475,8 +3438,8 @@ class DashboardShell:
             pw = pn.widgets.PasswordInput(
                 name="New password", placeholder="min 12 chars", width=180
             )
-            save_btn = pn.widgets.Button(name="Save role/active", button_type="primary", width=130)
-            reset_btn = pn.widgets.Button(name="Reset password", button_type="default", width=130)
+            save_btn = pn.widgets.Button(name="Save role/active", button_type=ui.BUTTON_PRIMARY, width=130)
+            reset_btn = pn.widgets.Button(name="Reset password", button_type=ui.BUTTON_SECONDARY, width=130)
 
             def _save(_event, user_id=uid, role_sel=role_sel, active_toggle=active_toggle):
                 self._admin_update_user(
@@ -3511,7 +3474,7 @@ class DashboardShell:
         password = pn.widgets.PasswordInput(
             name="Initial password", placeholder="min 12 chars", width=220
         )
-        create = pn.widgets.Button(name="Create user", button_type="primary", width=140)
+        create = pn.widgets.Button(name="Create user", button_type=ui.BUTTON_PRIMARY, width=140)
 
         def _create(_event):
             self._admin_create_user(email.value, password.value, role.value)
@@ -3520,12 +3483,11 @@ class DashboardShell:
             role.value = "editor"
 
         create.on_click(_create)
-        notice_html = f"<p class='td-status'>{html.escape(notice)}</p>" if notice else ""
+        kind = "error" if any(t in str(notice).lower() for t in ("fail", "error", "not authorized")) else "info"
+        notice_html = ui.banner(notice, kind=kind) if notice else ""
         return pn.Column(
             pn.pane.HTML(
-                "<h2 style='margin:0;'>Users</h2>"
-                "<p class='td-muted'>Owner-only. Admin-created accounts "
-                "(no self-serve registration).</p>"
+                ui.page_header("Users", "Owner-only. Admin-created accounts (no self-serve registration).")
                 + notice_html
             ),
             pn.Card(
@@ -3534,7 +3496,7 @@ class DashboardShell:
                 sizing_mode="stretch_width",
             ),
             pn.Card(
-                *(rows if rows else [pn.pane.HTML("<p class='td-muted'>No users.</p>")]),
+                *(rows if rows else [pn.pane.HTML(ui.empty_state("No users."))]),
                 title="Accounts",
                 sizing_mode="stretch_width",
             ),
@@ -3994,7 +3956,7 @@ class DashboardShell:
 
         create_button = pn.widgets.Button(
             name="Create dataset",
-            button_type="primary",
+            button_type=ui.BUTTON_PRIMARY,
             width=140,
             margin=0,
             on_click=self._on_add_dataset,
@@ -4002,10 +3964,10 @@ class DashboardShell:
 
         return pn.Column(
             pn.pane.HTML(
-                "<h3 style='margin:0 0 0.25rem 0;'>Create dataset</h3>"
-                "<p class='td-muted' style='margin:0 0 0.5rem 0;color:#5b6472;'>"
-                "Sync settings are saved with the dataset and applied to all its sources. "
-                "End date is required only for a fixed date window.</p>",
+                ui.section_title(
+                    "Create dataset",
+                    "Sync settings are saved with the dataset and applied to all its sources. End date is required only for a fixed date window.",
+                ),
                 sizing_mode="stretch_width",
             ),
             pn.Row(
@@ -4043,9 +4005,7 @@ class DashboardShell:
         header = pn.Row(
             pn.Column(
                 pn.pane.HTML(
-                    "<h2 style='margin:0;'>Datasets</h2>"
-                    "<p class='td-muted' style='margin:0.25rem 0 0 0;color:#5b6472;'>"
-                    "Named subsets of the main data block.</p>",
+                    ui.page_header("Datasets", "Named subsets of the main data block."),
                     margin=0,
                     sizing_mode="stretch_width",
                 ),
@@ -4054,13 +4014,13 @@ class DashboardShell:
             ),
             pn.widgets.Button(
                 label="Add dataset",
-                button_type="primary",
+                button_type=ui.BUTTON_PRIMARY,
                 width=120,
                 margin=0,
                 on_click=self._on_add_dataset,
             ),
             sizing_mode="stretch_width",
-            styles={"align-items": "flex-start", "justify-content": "space-between"},
+            styles={"align-items": "flex-start", "justify-content": "space-between", "gap": ui.SPACE_MD},
             margin=(0, 0, 16, 0),
         )
 
@@ -4072,8 +4032,7 @@ class DashboardShell:
         if not dataset_items:
             rows.append(
                 pn.pane.HTML(
-                    "<div style='padding:1rem;border:1px dashed #b8c0cc;border-radius:0.4rem;"
-                    "color:#5b6472;background:#fff;'>No datasets yet. Add a dataset to get started.</div>",
+                    ui.empty_state("No datasets yet. Add a dataset to get started."),
                     sizing_mode="stretch_width",
                     margin=0,
                 )
@@ -4524,7 +4483,7 @@ class DashboardShell:
 
         name_button = pn.widgets.Button(
             label=name,
-            button_type="light",
+            button_type=ui.BUTTON_QUIET,
             align="start",
             width=300,
             margin=0,
@@ -4540,7 +4499,7 @@ class DashboardShell:
             delete_control = pn.Row(confirm, cancel, margin=0, sizing_mode="fixed")
         else:
             delete_button = pn.widgets.Button(
-                label="Delete", button_type="danger", width=72, margin=0
+                label="Delete", button_type=ui.BUTTON_DANGER, width=72, margin=0
             )
             delete_button.on_click(lambda event, did=dataset_id: self._request_delete_dataset(did))
             delete_control = delete_button
@@ -4567,12 +4526,7 @@ class DashboardShell:
             pn.Row(delete_control, width=100, margin=0),
             pn.Row(download, width=120, margin=0),
             sizing_mode="stretch_width",
-            styles={
-                "padding": "0.55rem 0.25rem",
-                "border-bottom": "1px solid #eef1f5",
-                "align-items": "center",
-                "gap": "0.75rem",
-            },
+            styles=ui.table_row_styles(),
             margin=0,
         )
 

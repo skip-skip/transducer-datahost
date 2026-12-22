@@ -368,6 +368,15 @@ Write safety:
 
 ## 4. UI
 
+Non-canvas pages (Datasets, API Endpoints/Instances, Users) share presentation
+tokens and helpers from `dashboard/transducer_dashboard/ui_tokens.py`: consistent
+spacing, typography, borders/radius, neutral and semantic status colors, page
+headers with short purpose text, text-labeled status pills (for example
+`Healthy`, `Failed`, `Not checked`), table header/row styling, empty states,
+inline info/error banners, field labels/help text, and primary/secondary/quiet
+button hierarchy. Status is never conveyed by color alone; destructive actions
+remain confirm-gated. The scene canvas interaction model is unchanged.
+
 A single header banner spans the full width of the viewport in three regions:
 a page selector on the left (`Dashboards` / `Datasets`, plus `API Endpoints` and
 `Users` for owners), the selected scene name
