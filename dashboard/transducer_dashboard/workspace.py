@@ -2616,6 +2616,106 @@ class DashboardShell:
             except Exception:
                 pass
 
+    @staticmethod
+    def _ds_redacted_test_error(result: Any) -> str:
+        """Return a short, secret-safe test failure summary."""
+        if not isinstance(result, dict):
+            return "connection test failed"
+        checks = result.get("checks")
+        if isinstance(checks, list):
+            for check in checks:
+                if not isinstance(check, dict) or check.get("ok", True):
+                    continue
+                name = str(check.get("name") or "check")
+                detail = check.get("detail")
+                if isinstance(detail, dict):
+                    status = detail.get("status_code")
+                    if status is not None:
+                        return f"{name} failed (HTTP {status})"
+                    err = detail.get("error")
+                    if isinstance(err, str) and err:
+                        # Keep only a coarse category; never echo raw payloads/URLs.
+                        lower = err.lower()
+                        if "timeout" in lower:
+                            return f"{name} timed out"
+                        if "unauthorized" in lower or "forbidden" in lower or "401" in lower or "403" in lower:
+                            return f"{name} authentication failed"
+                        if "name or service not known" in lower or "nodename nor servname" in lower or "dns" in lower:
+                            return f"{name} DNS lookup failed"
+                        if "connection" in lower:
+                            return f"{name} could not connect"
+                return f"{name} failed"
+        err = result.get("error")
+        if isinstance(err, str) and err:
+            lower = err.lower()
+            if "missing required" in lower or "credential" in lower or "secret" in lower:
+                return "missing or invalid credentials/configuration"
+            if "timeout" in lower:
+                return "connection timed out"
+            if "connect" in lower:
+                return "could not connect"
+        return "connection test failed"
+
+    @staticmethod
+    def _ds_instance_modal_unchanged_for_test(body: dict[str, Any], stored: dict[str, Any]) -> bool:
+        """True when edit-modal test can safely use stored config/credentials.
+
+        Compares only fields the modal can change. Missing legacy defaults
+        (kind/template_id/bindings/overrides) are normalized so unchanged
+        edits of older records still use the stored test endpoint.
+        """
+        if not isinstance(stored, dict) or not stored:
+            return False
+        b = deepcopy(body)
+        s = deepcopy(stored)
+
+        def _emptyish(v: Any) -> bool:
+            if v is None or v == "" or v == {} or v == []:
+                return True
+            if isinstance(v, dict):
+                return all(_emptyish(x) for x in v.values())
+            if isinstance(v, list):
+                return all(_emptyish(x) for x in v)
+            return False
+
+        # Normalize legacy/missing fields the modal always sets.
+        if not s.get("kind"):
+            s["kind"] = b.get("kind") or "instance"
+        if not s.get("template_id"):
+            s["template_id"] = b.get("template_id")
+        if not isinstance(s.get("instance_bindings"), dict):
+            s["instance_bindings"] = {}
+        if not isinstance(s.get("instance_overrides"), dict):
+            s["instance_overrides"] = {}
+        if not isinstance(b.get("instance_bindings"), dict):
+            b["instance_bindings"] = {}
+        if not isinstance(b.get("instance_overrides"), dict):
+            b["instance_overrides"] = {}
+
+        # Modal may materialize empty default override trees for fields not
+        # present in legacy records; treat those as unchanged.
+        if _emptyish(s.get("instance_overrides")) and _emptyish(b.get("instance_overrides")):
+            s["instance_overrides"] = {}
+            b["instance_overrides"] = {}
+
+        # The modal forces enabled=True; don't treat that normalization as a
+        # user change when deciding whether a stored-credential test is safe.
+        s["enabled"] = True
+        b["enabled"] = True
+
+        keys = (
+            "config_id",
+            "name",
+            "kind",
+            "template_id",
+            "endpoint_config",
+            "transform_config",
+            "metadata",
+            "instance_bindings",
+            "instance_overrides",
+        )
+        return all(b.get(k) == s.get(k) for k in keys)
+
     def _ds_build_instance_modal(
         self, tpl: dict[str, Any], existing: dict[str, Any]
     ) -> pn.Modal:
@@ -2694,11 +2794,101 @@ class DashboardShell:
             button_type="primary",
             width=130,
         )
+        test_btn = pn.widgets.Button(
+            name="Test connection",
+            button_type="default",
+            width=140,
+        )
         cancel_btn = pn.widgets.Button(name="Cancel", width=90)
 
         def _on_cancel(_event: Any) -> None:
             self._ds_close_instance_modal()
             self._render()
+
+        def _on_test(_event: Any) -> None:
+            try:
+                body, pending = self._ds_collect_instance_modal_body(tpl, existing)
+                name = str(body.get("name") or "").strip()
+                if not name:
+                    raise ValueError("Missing required fields: Instance name")
+                records = self._ds_instance_records()
+                current_id = str(self._ds_add_instance_id or "")
+                used_names = {
+                    str(r.get("name") or "").strip().casefold()
+                    for r in records
+                    if str(r.get("config_id") or "") != current_id
+                }
+                if name.casefold() in used_names:
+                    raise ValueError("Instance name must be unique.")
+
+                if is_edit:
+                    body["config_id"] = current_id
+                else:
+                    # Unsaved test requires a config id for validation; use a
+                    # deterministic placeholder that is never persisted.
+                    body["config_id"] = current_id or self._ds_generated_instance_id(name)
+
+                old_bindings = (
+                    existing.get("instance_bindings")
+                    if isinstance(existing.get("instance_bindings"), dict)
+                    else {}
+                )
+
+                # Never persist secrets for a connection test.
+                # - Existing instance, no entered secrets, and no modal changes:
+                #   test stored config so status may be recorded by admin API.
+                # - New instances / entered secret values / non-secret edits:
+                #   test unsaved config. Secret values are passed only as one-time
+                #   overrides and never written to the credential store.
+                stored = (
+                    self.admin_client.get_datasource(current_id)
+                    if is_edit and current_id and self.admin_client is not None
+                    else {}
+                )
+                if is_edit and not pending and self._ds_instance_modal_unchanged_for_test(body, stored):
+                    res = self.admin_client.test_connection(current_id)
+                else:
+                    overrides: dict[str, str] = {}
+                    bindings = (
+                        body.get("instance_bindings")
+                        if isinstance(body.get("instance_bindings"), dict)
+                        else {}
+                    )
+                    body["instance_bindings"] = bindings
+                    if is_edit and not pending:
+                        # Edit with non-secret changes: keep stored credential refs.
+                        for k, v in old_bindings.items():
+                            if not str(bindings.get(k) or "").strip():
+                                bindings[k] = v
+
+                    missing = self._ds_instance_modal_missing(body, pending, is_edit)
+                    if missing:
+                        raise ValueError("Missing required fields: " + ", ".join(missing))
+
+                    for field, value in pending.items():
+                        ref = f"cred:__test__:{field}"
+                        bindings[field] = ref
+                        overrides[ref] = value
+                    res = self.admin_client.test_connection_unsaved(config=body, secrets=overrides)
+
+                ok = bool(res.get("ok")) if isinstance(res, dict) else False
+                if ok:
+                    status.object = (
+                        "<p class='td-status' style='color:#1a7f37;'>Connection test succeeded.</p>"
+                    )
+                else:
+                    summary = self._ds_redacted_test_error(res)
+                    status.object = (
+                        "<p class='td-status td-status-error'>Connection test failed: "
+                        f"{html.escape(summary)}</p>"
+                    )
+            except ValueError as exc:
+                status.object = f"<p class='td-status td-status-error'>{html.escape(str(exc))}</p>"
+            except Exception:
+                status.object = (
+                    "<p class='td-status td-status-error'>Connection test failed; "
+                    "details were redacted.</p>"
+                )
 
         def _on_save(_event: Any) -> None:
             created: list[str] = []
@@ -2762,6 +2952,7 @@ class DashboardShell:
                 )
 
         save_btn.on_click(_on_save)
+        test_btn.on_click(_on_test)
         cancel_btn.on_click(_on_cancel)
 
         title = (
@@ -2776,11 +2967,12 @@ class DashboardShell:
                 "Credential values are written once through the admin API and only "
                 "reference strings are stored in the instance; leave a credential "
                 "blank while editing to keep its current value. "
+                "Use Test connection to check the current values before saving. "
                 "Refresh cadence is controlled by Dataset Demand, not here.</p>"
             ),
             status,
             *rows,
-            pn.Row(cancel_btn, save_btn, sizing_mode="stretch_width"),
+            pn.Row(cancel_btn, test_btn, save_btn, sizing_mode="stretch_width"),
             width=620,
             show_close_button=True,
             background_close=True,

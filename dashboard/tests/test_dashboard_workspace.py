@@ -4372,3 +4372,192 @@ def test_instance_row_flags_missing_required_bindings(tmp_path) -> None:
     shell._render()
     html = _all_text(shell.view)
     assert "Missing required credential bindings: password" in html
+
+
+def test_instance_modal_has_test_connection_button_add_and_edit(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    # Add flow
+    shell._ds_open_instance_modal("tpl-mace")
+    modal = shell._ds_add_modal
+    assert modal is not None
+    assert _find_modal_widget(modal, "Test connection") is not None
+    # Edit flow
+    shell._ds_close_instance_modal()
+    shell._ds_open_instance_modal("tpl-mace", existing=admin.get_datasource("mace-a"))
+    modal = shell._ds_add_modal
+    assert modal is not None
+    assert _find_modal_widget(modal, "Test connection") is not None
+
+
+def test_instance_modal_test_connection_new_uses_unsaved_and_does_not_persist(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace")
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {
+        "Instance name": "Test Site",
+        "Username": "u1",
+        "Download key / password": "plainsecret",
+        "Location code": "site-x",
+    })
+    _find_modal_widget(modal, "Test connection").clicks += 1
+
+    assert admin.tested == []
+    assert len(admin.unsaved_tests) == 1
+    call = admin.unsaved_tests[0]
+    assert call["config"]["name"] == "Test Site"
+    assert call["config"]["kind"] == "instance"
+    assert call["config"]["template_id"] == "tpl-mace"
+    # Secret values are passed as one-time overrides only, never persisted.
+    overrides = call["secrets"]
+    assert isinstance(overrides, dict)
+    assert "plainsecret" in overrides.values()
+    assert all(k.startswith("cred:__test__:") for k in overrides)
+    bindings = call["config"]["instance_bindings"]
+    assert bindings["username"] in overrides
+    assert bindings["password"] in overrides
+    assert "plainsecret" not in json.dumps(call["config"])
+    assert admin.created == []
+    assert admin.saved_creds == []
+    assert "plainsecret" not in _display_text(modal)
+    assert "Connection test succeeded" in _display_text(modal)
+    # Modal remains open and values preserved.
+    assert shell._ds_add_modal is modal
+    assert _find_modal_widget(modal, "Instance name").value == "Test Site"
+    assert _find_modal_widget(modal, "Download key / password").value == "plainsecret"
+
+
+def test_instance_modal_test_connection_failure_redacts_secret(tmp_path) -> None:
+    admin = FakeAdminClient()
+
+    def _fail_unsaved(*, config, secrets=None):
+        admin.unsaved_tests.append({"config": config, "secrets": secrets or {}})
+        return {"ok": False, "error": "auth failed for plainsecret", "checks": [{"name": "http_request", "ok": False, "detail": {"error": "401 Unauthorized plainsecret"}}]}
+
+    admin.test_connection_unsaved = _fail_unsaved
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace")
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {
+        "Instance name": "Fail Site",
+        "Username": "u1",
+        "Download key / password": "plainsecret",
+        "Location code": "site-x",
+    })
+    _find_modal_widget(modal, "Test connection").clicks += 1
+
+    assert admin.created == []
+    assert admin.saved_creds == []
+    text = _display_text(modal)
+    assert "Connection test failed" in text
+    assert "plainsecret" not in text
+    assert "401" not in text or "HTTP 401" in text  # status code category is allowed only as redacted category
+    assert shell._ds_add_modal is modal
+
+
+def test_instance_modal_test_connection_missing_required_fields(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace")
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {"Instance name": "Missing"})
+    _find_modal_widget(modal, "Test connection").clicks += 1
+
+    assert admin.tested == []
+    assert admin.unsaved_tests == []
+    text = _display_text(modal)
+    assert "Missing required fields" in text
+    assert "Download key / password" in text
+    assert shell._ds_add_modal is modal
+
+
+def test_instance_modal_test_connection_edit_unchanged_uses_stored(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace", existing=admin.get_datasource("mace-a"))
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _find_modal_widget(modal, "Test connection").clicks += 1
+
+    assert admin.tested == ["mace-a"]
+    assert admin.unsaved_tests == []
+    assert admin.created == []
+    assert admin.updated == []
+    assert admin.saved_creds == []
+    assert "Connection test succeeded" in _display_text(modal)
+    assert shell._ds_add_modal is modal
+
+
+def test_instance_modal_test_connection_edit_changed_fields_uses_unsaved_without_persisting_secrets(tmp_path) -> None:
+    admin = FakeAdminClient()
+    admin.items["mace-a"] = {
+        **admin.get_datasource("mace-a"),
+        "kind": "instance",
+        "template_id": "tpl-mace",
+        "endpoint_config": {},
+        "transform_config": {},
+        "metadata": {},
+        "instance_bindings": {
+            "username": "cred:mace-basic:username",
+            "password": "cred:mace-basic:password",
+        },
+        "instance_overrides": {"endpoint": {"provenance": {"location_code": "alpha"}}},
+    }
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace", existing=admin.get_datasource("mace-a"))
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {"Location code": "changed-loc"})
+    _find_modal_widget(modal, "Test connection").clicks += 1
+
+    assert admin.tested == []
+    assert len(admin.unsaved_tests) == 1
+    call = admin.unsaved_tests[0]
+    assert call["secrets"] == {}
+    assert call["config"]["config_id"] == "mace-a"
+    assert call["config"]["instance_overrides"]["endpoint"]["provenance"]["location_code"] == "changed-loc"
+    # Existing bindings preserved; no new secrets persisted.
+    assert call["config"]["instance_bindings"] == admin.items["mace-a"]["instance_bindings"]
+    assert admin.saved_creds == []
+    assert admin.updated == []
+    assert "Connection test succeeded" in _display_text(modal)
+
+
+def test_instance_modal_test_connection_edit_entered_secret_uses_unsaved_override_without_persist(tmp_path) -> None:
+    admin = FakeAdminClient()
+    admin.items["mace-a"] = {
+        **admin.get_datasource("mace-a"),
+        "kind": "instance",
+        "template_id": "tpl-mace",
+        "endpoint_config": {},
+        "transform_config": {},
+        "metadata": {},
+        "instance_bindings": {
+            "username": "cred:mace-basic:username",
+            "password": "cred:mace-basic:password",
+        },
+        "instance_overrides": {"endpoint": {"provenance": {"location_code": "alpha"}}},
+    }
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace", existing=admin.get_datasource("mace-a"))
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {"Download key / password": "newplainsecret"})
+    _find_modal_widget(modal, "Test connection").clicks += 1
+
+    assert admin.tested == []
+    assert len(admin.unsaved_tests) == 1
+    call = admin.unsaved_tests[0]
+    assert "newplainsecret" in call["secrets"].values()
+    assert "newplainsecret" not in json.dumps(call["config"])
+    # Username binding unchanged; password binding points at one-time override ref.
+    assert call["config"]["instance_bindings"]["username"] == "cred:mace-basic:username"
+    assert call["config"]["instance_bindings"]["password"].startswith("cred:__test__:")
+    assert admin.saved_creds == []
+    assert admin.updated == []
+    assert "newplainsecret" not in _display_text(modal)
+    assert "Connection test succeeded" in _display_text(modal)

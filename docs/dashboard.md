@@ -191,6 +191,11 @@ The modal shows only a unique instance **name**, optional tags, scoped
 and SolSat `endpoint.request.args.UnitIdent`), and direct write-only value
 inputs for the required credential fields. There is no Instance ID field, no
 Enabled checkbox, no existing-credential picker, and no optional payload form.
+A **Test connection** button checks the current modal values before save:
+new instances test the unsaved config with one-time credential values, and
+existing instances reuse stored credential bindings (or one-time overrides when
+a secret field is edited) without persisting test-only secrets. Results are
+shown as a short redacted success/failure summary and the modal stays open.
 The ID is generated from the name as a slug plus a short random suffix; all
 instances are saved as enabled.
 
