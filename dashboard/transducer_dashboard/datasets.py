@@ -8,6 +8,7 @@ caller persists through :class:`transducer_dashboard.state.StateStore`.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -371,3 +372,44 @@ def count_references(state: dict[str, Any], dataset_id: str) -> int:
     _ = state
     _ = dataset_id
     return 0
+
+
+def count_instance_references(
+    state: dict[str, Any], instance_ids: Iterable[str] | None = None
+) -> dict[str, int]:
+    """Count current datasets selecting each instance config id as a source.
+
+    Only ``state["datasets"]`` entries are inspected; historical rows or
+    scheduler demand records are never consulted. When ``instance_ids`` is given,
+    every known id is included with a zero count and unknown/stale source ids in
+    state are ignored. Each dataset contributes at most one reference per id.
+    """
+    known: set[str] | None = None
+    counts: dict[str, int] = {}
+    if instance_ids is not None:
+        known = {
+            str(cid).strip()
+            for cid in instance_ids
+            if isinstance(cid, str) and str(cid).strip()
+        }
+        counts = {cid: 0 for cid in known}
+
+    datasets = state.get("datasets", [])
+    if not isinstance(datasets, list):
+        return counts
+    for dataset in datasets:
+        if not isinstance(dataset, dict):
+            continue
+        sources = dataset.get("sources", [])
+        if not isinstance(sources, list):
+            continue
+        selected = {
+            str(source).strip()
+            for source in sources
+            if isinstance(source, str) and str(source).strip()
+        }
+        if known is not None:
+            selected &= known
+        for source_id in selected:
+            counts[source_id] = counts.get(source_id, 0) + 1
+    return counts

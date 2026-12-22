@@ -225,3 +225,69 @@ def test_create_dataset_rejects_invalid_window_sync_without_mutating_state() -> 
 
     assert state["datasets"] == []
 
+
+def test_count_instance_references_zero_one_multiple_and_unknown_sources() -> None:
+    state = make_state()
+    a = datasets.create_dataset(state, "A")
+    b = datasets.create_dataset(state, "B")
+    c = datasets.create_dataset(state, "C")
+
+    assert datasets.count_instance_references(state, ["inst-a", "inst-b", "standalone"]) == {
+        "inst-a": 0,
+        "inst-b": 0,
+        "standalone": 0,
+    }
+
+    datasets.update_sources(state, a["id"], ["inst-a", "stale-unknown"])
+    assert datasets.count_instance_references(state, ["inst-a", "inst-b", "standalone"]) == {
+        "inst-a": 1,
+        "inst-b": 0,
+        "standalone": 0,
+    }
+
+    datasets.update_sources(state, b["id"], ["inst-a"])
+    datasets.update_sources(state, c["id"], ["inst-b", "standalone"])
+    assert datasets.count_instance_references(state, ["inst-a", "inst-b", "standalone"]) == {
+        "inst-a": 2,
+        "inst-b": 1,
+        "standalone": 1,
+    }
+
+    # Filters are downstream-only and do not change source reference counts.
+    datasets.add_operation(state, a["id"], datasets.make_column_filter("site", include=["alpha"]))
+    assert datasets.count_instance_references(state, ["inst-a"]) == {"inst-a": 2}
+
+
+def test_count_instance_references_removal_and_duplicate_sources() -> None:
+    state = make_state()
+    ds = datasets.create_dataset(state, "A")
+    datasets.update_sources(state, ds["id"], ["inst-a", "inst-b"])
+
+    assert datasets.count_instance_references(state, ["inst-a", "inst-b"]) == {
+        "inst-a": 1,
+        "inst-b": 1,
+    }
+
+    datasets.update_sources(state, ds["id"], ["inst-b"])
+    assert datasets.count_instance_references(state, ["inst-a", "inst-b"]) == {
+        "inst-a": 0,
+        "inst-b": 1,
+    }
+
+    # A single dataset cannot contribute multiple references to the same id.
+    state["datasets"][0]["sources"] = ["inst-b", "inst-b"]
+    assert datasets.count_instance_references(state, ["inst-b"]) == {"inst-b": 1}
+
+    datasets.delete_dataset(state, ds["id"])
+    assert datasets.count_instance_references(state, ["inst-b"]) == {"inst-b": 0}
+
+
+def test_count_instance_references_ignores_malformed_and_historical_entries() -> None:
+    state = make_state()
+    ds = datasets.create_dataset(state, "A")
+    datasets.update_sources(state, ds["id"], ["inst-a"])
+    state["deleted_datasets"] = [{"id": "old", "sources": ["inst-a"]}]
+    state["datasets"][0]["sources"] = ["inst-a", None, 123, ""]
+
+    assert datasets.count_instance_references(state, ["inst-a"]) == {"inst-a": 1}
+    assert datasets.count_instance_references(state) == {"inst-a": 1}

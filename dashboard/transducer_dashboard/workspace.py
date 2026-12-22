@@ -2099,9 +2099,13 @@ class DashboardShell:
 
         add_btn.on_click(_add_instance)
 
+        ref_counts = datasets.count_instance_references(
+            self._state, [str(ds.get("config_id") or "") for ds in items]
+        )
         rows: list[Any] = [self._render_instance_list_header()]
         for ds in items:
-            rows.append(self._render_instance_row(ds, templates))
+            cid = str(ds.get("config_id") or "")
+            rows.append(self._render_instance_row(ds, templates, ref_counts.get(cid, 0)))
         if not items:
             rows.append(
                 pn.pane.HTML(
@@ -2147,7 +2151,7 @@ class DashboardShell:
         )
 
     def _render_instance_row(
-        self, ds: dict[str, Any], templates: list[dict[str, Any]]
+        self, ds: dict[str, Any], templates: list[dict[str, Any]], refs: int = 0
     ) -> pn.Row:
         """One column-aligned instance row; only the name opens the instance modal."""
         cid = str(ds.get("config_id") or "")
@@ -2208,8 +2212,7 @@ class DashboardShell:
                 width=280,
                 margin=0,
             ),
-            # Placeholder until ticket 039 wires dataset reference counts here.
-            pn.pane.HTML("<div class='td-muted'>0</div>", width=70, margin=0),
+            pn.pane.HTML(f"<div class='td-muted'>{int(refs)}</div>", width=70, margin=0),
             sizing_mode="stretch_width",
             styles={
                 "padding": "0.55rem 0.25rem",

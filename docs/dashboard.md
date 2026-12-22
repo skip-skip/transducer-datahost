@@ -188,9 +188,10 @@ The table columns are `Name`, `Template`, `Connection`, `Last attempted`,
 resolved template name (or template id / "standalone"), connection check status
 (`healthy`, `failed`, or `not checked` from `last_test_ok`), the last attempted
 connection time (`last_test_at`, else "never"), redacted missing required
-credential binding field names (or "—" when none are missing), and a `Refs`
-count (currently `0` until ticket 039 wires dataset references). When no
-instances are configured, the header remains with an empty-state message.
+credential binding field names (or "—" when none are missing), and a read-only
+`Refs` count: the number of current datasets whose selected sources include that
+instance's config id (from dashboard state, ignoring stale/unknown source ids).
+When no instances are configured, the header remains with an empty-state message.
 Detailed run history is not queried per row.
 
 The modal shows only a unique instance **name**, optional tags, scoped

@@ -4004,6 +4004,58 @@ def test_instances_section_is_minimal_and_owner_only(tmp_path) -> None:
     assert "Configured instances" not in _all_text(editor.view)
 
 
+def test_instance_rows_display_dataset_reference_counts(tmp_path) -> None:
+    admin = FakeAdminClient()
+    admin.items["tpl-instance-a"] = {
+        "config_id": "tpl-instance-a",
+        "name": "Site A",
+        "enabled": True,
+        "version": 1,
+        "kind": "instance",
+        "template_id": "tpl-mace",
+        "endpoint_config": {},
+        "transform_config": {},
+        "metadata": {},
+        "instance_bindings": {},
+        "instance_overrides": {},
+        "status": {},
+    }
+    shell = _owner_shell(tmp_path, admin)
+    shell._selected_page = "datasources"
+    shell._render()
+
+    def _refs_by_name() -> dict[str, str]:
+        return {
+            str(getattr(_instance_name_button(row), "name", "") or ""): _cell_text(row.objects[5])
+            for row in _instance_rows(shell.view)
+        }
+
+    assert _refs_by_name() == {"MACE A": "0", "Site A": "0"}
+
+    shell._state, ds1 = shell.store.mutate(lambda data: datasets.create_dataset(data, "One"))
+    shell._state, ds2 = shell.store.mutate(lambda data: datasets.create_dataset(data, "Two"))
+    shell._state, _ = shell.store.mutate(
+        lambda data: datasets.update_sources(data, ds1["id"], ["mace-a", "stale-unknown"])
+    )
+    shell._state, _ = shell.store.mutate(
+        lambda data: datasets.update_sources(data, ds2["id"], ["mace-a"])
+    )
+    shell.refresh()
+    assert _refs_by_name() == {"MACE A": "2", "Site A": "0"}
+
+    # Standalone/migrated instances without a template id count the same way.
+    shell._state, _ = shell.store.mutate(
+        lambda data: datasets.update_sources(data, ds2["id"], ["tpl-instance-a"])
+    )
+    shell.refresh()
+    assert _refs_by_name() == {"MACE A": "1", "Site A": "1"}
+
+    # Removing/deselecting a source reduces the count on rerender.
+    shell._save_dataset_sources(ds1["id"], ["stale-unknown"])
+    assert _refs_by_name() == {"MACE A": "0", "Site A": "1"}
+    assert "stale-unknown" not in _all_text(shell.view)
+
+
 def test_configured_instances_pane_is_always_expanded_without_collapse_control(tmp_path) -> None:
     shell = _owner_shell(tmp_path, FakeAdminClient())
     shell._selected_page = "datasources"
