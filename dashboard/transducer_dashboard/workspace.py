@@ -2147,6 +2147,8 @@ class DashboardShell:
             pn.Row(template_select, add_btn, sizing_mode="stretch_width"),
             *(rows or [pn.pane.HTML("<p class='td-muted'>No configured instances.</p>")]),
             title="Configured instances",
+            collapsible=False,
+            collapsed=False,
             sizing_mode="stretch_width",
         )
 

@@ -3955,6 +3955,53 @@ def test_instances_section_is_minimal_and_owner_only(tmp_path) -> None:
     assert "Configured instances" not in _all_text(editor.view)
 
 
+def test_configured_instances_pane_is_always_expanded_without_collapse_control(tmp_path) -> None:
+    shell = _owner_shell(tmp_path, FakeAdminClient())
+    shell._selected_page = "datasources"
+    shell._render()
+
+    panes = [
+        w for w in _all_view_widgets(shell.view)
+        if isinstance(w, pn.Card) and w.title == "Configured instances"
+    ]
+    assert len(panes) == 1
+    pane = panes[0]
+    assert pane.visible is True
+    assert pane.hide_header is False
+    assert pane.collapsible is False
+    assert pane.collapsed is False
+
+    # Panel renders the header collapse button only when collapsible is true.
+    from bokeh.document import Document
+    model = pane.get_root(doc=Document())
+    assert model.collapsible is False
+    assert model.collapsed is False
+    assert model.hide_header is False
+
+    # No collapse-related watcher on this pane or state on the shell.
+    def _watchers(node: Any) -> list[Any]:
+        if isinstance(node, dict):
+            return [w for value in node.values() for w in _watchers(value)]
+        if isinstance(node, (list, tuple)):
+            return [w for value in node for w in _watchers(value)]
+        return [node] if hasattr(node, "fn") else []
+
+    assert not any(
+        getattr(getattr(w.fn, "__self__", None), "__class__", None) is DashboardShell
+        for w in _watchers(pane.param.watchers)
+    )
+    assert not any("instance" in k and "collaps" in k for k in vars(shell))
+
+    # Everything else in the pane stays present and immediately accessible.
+    text = _all_text(pane)
+    assert "Configured instances" in text
+    assert "Templates define reusable" in text
+    assert "Update frequency is controlled by Dataset Demand (Datasets)" in text
+    assert isinstance(_find_view_widget(pane, "Template search"), pn.widgets.AutocompleteInput)
+    assert _find_view_widget(pane, "Add instance") is not None
+    assert len(_instance_rows(pane)) == 1
+
+
 def test_add_instance_from_selected_template_creates_row(tmp_path) -> None:
     admin = FakeAdminClient()
     shell = _owner_shell(tmp_path, admin)

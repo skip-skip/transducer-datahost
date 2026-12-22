@@ -164,9 +164,10 @@ values.
 
 The **Instances** section is deliberately minimal: a searchable template
 dropdown, an **Add instance** button, and one clickable row per configured
-instance. The dropdown lists all available templates (including disabled ones;
-a disabled template only blocks instance resolution) and shows its suggestions
-on focus with substring matching. Both the displayed label and the underlying
+instance. The **Configured instances** pane is always expanded and has no
+collapse/expand control. The dropdown lists all available templates (including
+disabled ones; a disabled template only blocks instance resolution) and shows
+its suggestions on focus with substring matching. Both the displayed label and the underlying
 template id can be used by Add. Instance filters, template cards, the advanced
 JSON editor, credential listing, one-time test secrets, and per-row action
 buttons are no longer shown here.
