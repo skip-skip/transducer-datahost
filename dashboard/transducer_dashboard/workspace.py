@@ -2099,43 +2099,18 @@ class DashboardShell:
 
         add_btn.on_click(_add_instance)
 
-        rows: list[Any] = []
+        rows: list[Any] = [self._render_instance_list_header()]
         for ds in items:
-            cid = str(ds.get("config_id") or "")
-            status = ds.get("status") if isinstance(ds.get("status"), dict) else {}
-            last_attempt = str(status.get("last_test_at") or "never")
-            last_ok = status.get("last_test_ok")
-            check = (
-                "healthy" if last_ok is True
-                else "failed" if last_ok is False
-                else "not checked"
-            )
-            btn_type = (
-                "success" if last_ok is True
-                else "danger" if last_ok is False
-                else "default"
-            )
-            tpl_rec = next(
-                (t for t in templates if str(t.get("config_id")) == str(ds.get("template_id"))),
-                None,
-            )
-            tpl_label = str((tpl_rec or {}).get("name") or ds.get("template_id") or "standalone")
-            bound = ds.get("instance_bindings") if isinstance(ds.get("instance_bindings"), dict) else {}
-            missing = [
-                f for f in self._ds_required_credential_fields(tpl_rec)
-                if not str(bound.get(f) or "").strip()
-            ]
-            label = (
-                f"{ds.get('name') or cid}  |  template: {tpl_label}  |  "
-                f"last attempted: {last_attempt}  |  connection: {check}"
-                + (
-                    f"  |  Missing required credential bindings: {', '.join(missing)}"
-                    if missing else ""
+            rows.append(self._render_instance_row(ds, templates))
+        if not items:
+            rows.append(
+                pn.pane.HTML(
+                    "<div style='padding:1rem;border:1px dashed #b8c0cc;border-radius:0.4rem;"
+                    "color:#5b6472;background:#fff;'>No configured instances.</div>",
+                    sizing_mode="stretch_width",
+                    margin=0,
                 )
             )
-            row = pn.widgets.Button(name=label, button_type=btn_type, sizing_mode="stretch_width")
-            row.on_click(lambda _event, record=ds: self._ds_open_instance_row(record))
-            rows.append(row)
 
         return pn.Card(
             pn.pane.HTML(
@@ -2145,11 +2120,104 @@ class DashboardShell:
                 "not here.</p>"
             ),
             pn.Row(template_select, add_btn, sizing_mode="stretch_width"),
-            *(rows or [pn.pane.HTML("<p class='td-muted'>No configured instances.</p>")]),
+            *rows,
             title="Configured instances",
             collapsible=False,
             collapsed=False,
             sizing_mode="stretch_width",
+        )
+
+    def _render_instance_list_header(self) -> pn.Row:
+        """Header for the tabular Configured instances list (mirrors Datasets rows)."""
+        return pn.Row(
+            pn.pane.HTML("<strong>Name</strong>", width=220, margin=0),
+            pn.pane.HTML("<strong>Template</strong>", width=190, margin=0),
+            pn.pane.HTML("<strong>Connection</strong>", width=110, margin=0),
+            pn.pane.HTML("<strong>Last attempted</strong>", width=220, margin=0),
+            pn.pane.HTML("<strong>Missing bindings</strong>", width=280, margin=0),
+            pn.pane.HTML("<strong>Refs</strong>", width=70, margin=0),
+            sizing_mode="stretch_width",
+            styles={
+                "padding": "0.5rem 0.25rem",
+                "border-bottom": "1px solid #d8dde6",
+                "align-items": "center",
+                "gap": "0.75rem",
+            },
+            margin=0,
+        )
+
+    def _render_instance_row(
+        self, ds: dict[str, Any], templates: list[dict[str, Any]]
+    ) -> pn.Row:
+        """One column-aligned instance row; only the name opens the instance modal."""
+        cid = str(ds.get("config_id") or "")
+        name = str(ds.get("name") or cid)
+        status = ds.get("status") if isinstance(ds.get("status"), dict) else {}
+        last_attempt = str(status.get("last_test_at") or "never")
+        last_ok = status.get("last_test_ok")
+        check = (
+            "healthy" if last_ok is True
+            else "failed" if last_ok is False
+            else "not checked"
+        )
+        check_color = (
+            "#1a7f37" if last_ok is True
+            else "#b42318" if last_ok is False
+            else "#5b6472"
+        )
+        tpl_rec = next(
+            (t for t in templates if str(t.get("config_id")) == str(ds.get("template_id"))),
+            None,
+        )
+        tpl_label = str((tpl_rec or {}).get("name") or ds.get("template_id") or "standalone")
+        bound = ds.get("instance_bindings") if isinstance(ds.get("instance_bindings"), dict) else {}
+        missing = [
+            f for f in self._ds_required_credential_fields(tpl_rec)
+            if not str(bound.get(f) or "").strip()
+        ]
+
+        name_button = pn.widgets.Button(
+            label=name, button_type="light", align="start", width=220, margin=0
+        )
+        name_button.on_click(lambda _event, record=ds: self._ds_open_instance_row(record))
+
+        return pn.Row(
+            name_button,
+            pn.pane.HTML(
+                f"<div class='td-muted'>template: {html.escape(tpl_label)}</div>",
+                width=190,
+                margin=0,
+            ),
+            pn.pane.HTML(
+                f"<div style='color:{check_color};'>connection: {html.escape(check)}</div>",
+                width=110,
+                margin=0,
+            ),
+            pn.pane.HTML(
+                f"<div class='td-muted'>last attempted: {html.escape(last_attempt)}</div>",
+                width=220,
+                margin=0,
+            ),
+            pn.pane.HTML(
+                (
+                    "<div class='td-muted'>Missing required credential bindings: "
+                    f"{html.escape(', '.join(missing))}</div>"
+                    if missing
+                    else "<div class='td-muted'>—</div>"
+                ),
+                width=280,
+                margin=0,
+            ),
+            # Placeholder until ticket 039 wires dataset reference counts here.
+            pn.pane.HTML("<div class='td-muted'>0</div>", width=70, margin=0),
+            sizing_mode="stretch_width",
+            styles={
+                "padding": "0.55rem 0.25rem",
+                "border-bottom": "1px solid #eef1f5",
+                "align-items": "center",
+                "gap": "0.75rem",
+            },
+            margin=0,
         )
 
     def _render_template_views(self, templates: list[dict[str, Any]], notice: str) -> pn.Column:

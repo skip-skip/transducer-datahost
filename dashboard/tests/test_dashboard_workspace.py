@@ -3875,11 +3875,49 @@ def _all_view_widgets(obj: Any) -> list[Any]:
     return found
 
 
+def _is_instance_list_header(node: Any) -> bool:
+    cells = getattr(node, "objects", []) or []
+    return (
+        isinstance(node, pn.Row)
+        and len(cells) == 6
+        and "<strong>Refs</strong>" in str(getattr(cells[5], "object", "") or "")
+    )
+
+
+def _instance_list_header(obj: Any) -> Any:
+    """Find the tabular Configured instances header row."""
+    for node in _all_view_widgets(obj) + [obj]:
+        if _is_instance_list_header(node):
+            return node
+    return None
+
+
 def _instance_rows(obj: Any) -> list[Any]:
-    return [
-        w for w in _all_view_widgets(obj)
-        if isinstance(w, pn.widgets.Button) and "template:" in str(getattr(w, "name", "") or "")
-    ]
+    """Find column-aligned instance rows following the tabular header."""
+    header = _instance_list_header(obj)
+    if header is None:
+        return []
+    for node in _all_view_widgets(obj) + [obj]:
+        children = list(getattr(node, "objects", []) or [])
+        for idx, child in enumerate(children):
+            if child is header:
+                return [
+                    c for c in children[idx + 1:]
+                    if isinstance(c, pn.Row)
+                    and "border-bottom" in (getattr(c, "styles", None) or {})
+                ]
+    return []
+
+
+def _instance_name_button(row: Any) -> Any:
+    """The only clickable control in an instance row."""
+    return row.objects[0]
+
+
+def _cell_text(cell: Any) -> str:
+    """Visible text of a table header/value HTML pane."""
+    import re
+    return re.sub(r"<[^>]+>", "", str(getattr(cell, "object", "") or "")).strip()
 
 
 def test_instances_section_is_minimal_and_owner_only(tmp_path) -> None:
@@ -3930,7 +3968,18 @@ def test_instances_section_is_minimal_and_owner_only(tmp_path) -> None:
     assert selector.case_sensitive is False
     assert selector.restrict is True
     assert _find_view_widget(shell.view, "Add instance") is not None
-    assert len(_instance_rows(shell.view)) == 2
+    header = _instance_list_header(shell.view)
+    assert header is not None
+    header_labels = [_cell_text(cell) for cell in header.objects]
+    assert header_labels == [
+        "Name", "Template", "Connection", "Last attempted", "Missing bindings", "Refs",
+    ]
+    rows = _instance_rows(shell.view)
+    assert len(rows) == 2
+    for row in rows:
+        assert [cell.width for cell in row.objects] == [cell.width for cell in header.objects]
+        assert row.sizing_mode == "stretch_width"
+        assert row.styles["border-bottom"] == "1px solid #eef1f5"
     assert run_calls == []
 
     names = [str(getattr(w, "name", "") or "") for w in _all_view_widgets(shell.view)]
@@ -3999,6 +4048,7 @@ def test_configured_instances_pane_is_always_expanded_without_collapse_control(t
     assert "Update frequency is controlled by Dataset Demand (Datasets)" in text
     assert isinstance(_find_view_widget(pane, "Template search"), pn.widgets.AutocompleteInput)
     assert _find_view_widget(pane, "Add instance") is not None
+    assert _instance_list_header(pane) is not None
     assert len(_instance_rows(pane)) == 1
 
 
@@ -4059,8 +4109,8 @@ def test_instance_row_click_opens_modal_prefilled(tmp_path) -> None:
     shell = _owner_shell(tmp_path, admin)
     shell._selected_page = "datasources"
     shell._render()
-    row = next(r for r in _instance_rows(shell.view) if "Site A" in r.name)
-    row.clicks += 1
+    row = next(r for r in _instance_rows(shell.view) if "Site A" in _all_text(r.objects[0]))
+    _instance_name_button(row).clicks += 1
     modal = shell._ds_add_modal
     assert modal is not None
     assert shell._ds_add_instance_id == "site-a"
@@ -4084,13 +4134,13 @@ def test_instance_row_summary_shows_connection_status(tmp_path) -> None:
     shell = _owner_shell(tmp_path, admin)
     shell._selected_page = "datasources"
     shell._render()
-    labels = {r.name.split("  |")[0]: r.name for r in _instance_rows(shell.view)}
-    assert "last attempted: 2026-02-02T00:00:00+00:00" in labels["Healthy site"]
-    assert "connection: healthy" in labels["Healthy site"]
-    assert "last attempted: 2026-02-03T00:00:00+00:00" in labels["Failed site"]
-    assert "connection: failed" in labels["Failed site"]
-    assert "last attempted: never" in labels["Unchecked site"]
-    assert "connection: not checked" in labels["Unchecked site"]
+    rows = {_instance_name_button(r).name: _all_text(r) for r in _instance_rows(shell.view)}
+    assert "last attempted: 2026-02-02T00:00:00+00:00" in rows["Healthy site"]
+    assert "connection: healthy" in rows["Healthy site"]
+    assert "last attempted: 2026-02-03T00:00:00+00:00" in rows["Failed site"]
+    assert "connection: failed" in rows["Failed site"]
+    assert "last attempted: never" in rows["Unchecked site"]
+    assert "connection: not checked" in rows["Unchecked site"]
 
 
 def test_standalone_instance_row_editable_via_modal(tmp_path) -> None:
@@ -4098,8 +4148,8 @@ def test_standalone_instance_row_editable_via_modal(tmp_path) -> None:
     shell = _owner_shell(tmp_path, admin)
     shell._selected_page = "datasources"
     shell._render()
-    row = next(r for r in _instance_rows(shell.view) if "MACE A" in r.name)
-    row.clicks += 1
+    row = next(r for r in _instance_rows(shell.view) if "MACE A" in _all_text(r.objects[0]))
+    _instance_name_button(row).clicks += 1
     modal = shell._ds_add_modal
     assert modal is not None
     _find_modal_widget(modal, "Instance name").value = "MACE A renamed"
@@ -4417,8 +4467,84 @@ def test_instance_row_flags_missing_required_bindings(tmp_path) -> None:
     shell = _owner_shell(tmp_path, admin)
     shell._selected_page = "datasources"
     shell._render()
-    html = _all_text(shell.view)
-    assert "Missing required credential bindings: password" in html
+    rows = _instance_rows(shell.view)
+    incomplete = next(r for r in rows if "Incomplete site" in _all_text(r.objects[0]))
+    missing_cell = _cell_text(incomplete.objects[4])
+    assert missing_cell == "Missing required credential bindings: password"
+    assert "username" not in missing_cell
+    # Field names only: no credential refs, payloads, or secret values anywhere in the table.
+    table_text = _all_text(_instance_list_header(shell.view)) + " " + " ".join(
+        _all_text(r) for r in rows
+    )
+    assert "cred:mace-basic:username" not in table_text
+    assert "plainsecret" not in table_text
+
+
+def test_instance_table_columns_are_column_aligned_and_read_only(tmp_path) -> None:
+    admin = FakeAdminClient()
+    admin.items["site-a"] = {
+        "config_id": "site-a",
+        "name": "Site A",
+        "enabled": True,
+        "version": 1,
+        "kind": "instance",
+        "template_id": "tpl-mace",
+        "endpoint_config": {},
+        "transform_config": {},
+        "metadata": {},
+        "instance_bindings": {
+            "username": "cred:mace-basic:username",
+            "password": "cred:mace-basic:password",
+        },
+        "instance_overrides": {},
+        "status": {"last_test_ok": True, "last_test_at": "2026-02-02T00:00:00+00:00"},
+    }
+    shell = _owner_shell(tmp_path, admin)
+    shell._selected_page = "datasources"
+    shell._render()
+
+    header = _instance_list_header(shell.view)
+    assert header is not None
+    assert header.sizing_mode == "stretch_width"
+    assert header.styles["border-bottom"] == "1px solid #d8dde6"
+    assert [int(cell.width) for cell in header.objects] == [220, 190, 110, 220, 280, 70]
+
+    rows = _instance_rows(shell.view)
+    assert len(rows) == 2
+    for row in rows:
+        assert [int(cell.width) for cell in row.objects] == [int(cell.width) for cell in header.objects]
+        assert row.sizing_mode == "stretch_width"
+        assert row.styles["border-bottom"] == "1px solid #eef1f5"
+        buttons = [w for w in _all_view_widgets(row) if isinstance(w, pn.widgets.Button)]
+        assert buttons == [_instance_name_button(row)]
+        assert buttons[0].button_type == "light"
+        # Secondary columns use muted text or the status color, never clickable controls.
+        assert "td-muted" in row.objects[1].object
+        assert "td-muted" in row.objects[3].object
+        assert _cell_text(row.objects[5]) == "0"
+
+    site_a = next(r for r in rows if "Site A" in _all_text(r.objects[0]))
+    assert _cell_text(site_a.objects[1]) == "template: MACE template"
+    assert _cell_text(site_a.objects[2]) == "connection: healthy"
+    assert _cell_text(site_a.objects[3]) == "last attempted: 2026-02-02T00:00:00+00:00"
+    assert _cell_text(site_a.objects[4]) == "—"
+    assert _cell_text(site_a.objects[5]) == "0"
+
+
+def test_instance_table_empty_state_keeps_header_and_controls(tmp_path) -> None:
+    admin = FakeAdminClient()
+    admin.items = {
+        cid: item for cid, item in admin.items.items() if item.get("kind") == "template"
+    }
+    shell = _owner_shell(tmp_path, admin)
+    shell._selected_page = "datasources"
+    shell._render()
+
+    assert _instance_list_header(shell.view) is not None
+    assert _instance_rows(shell.view) == []
+    assert "No configured instances." in _all_text(shell.view)
+    assert isinstance(_find_view_widget(shell.view, "Template search"), pn.widgets.AutocompleteInput)
+    assert _find_view_widget(shell.view, "Add instance") is not None
 
 
 def test_instance_modal_has_test_connection_button_add_and_edit(tmp_path) -> None:

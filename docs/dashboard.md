@@ -163,9 +163,11 @@ values.
 #### Adding and editing instances (Instances section)
 
 The **Instances** section is deliberately minimal: a searchable template
-dropdown, an **Add instance** button, and one clickable row per configured
-instance. The **Configured instances** pane is always expanded and has no
-collapse/expand control. The dropdown lists all available templates (including
+dropdown, an **Add instance** button, and a header plus column-aligned rows
+for the configured instances (mirroring the Datasets page list rows, with fixed
+column widths, muted secondary text, row dividers, and stretch-width layout).
+The **Configured instances** pane is always expanded and has no collapse/expand
+control. The dropdown lists all available templates (including
 disabled ones; a disabled template only blocks instance resolution) and shows
 its suggestions on focus with substring matching. Both the displayed label and the underlying
 template id can be used by Add. Instance filters, template cards, the advanced
@@ -176,16 +178,20 @@ Select a template (including the seeded `MACE WebComm` / `tpl-mace-webcomm` and
 `SolSat 5 / ROM RDIws` / `tpl-solsat-rdiws` templates) and click **Add instance**
 to open the `pn.Modal` form rendered from the template's
 `metadata.instance_form` (ticket 025). No instance is persisted until the modal
-save succeeds; the new row appears after save. Clicking an existing instance row
-opens the same modal prefilled from that instance, preserving unknown keys and
-scoped overrides. Standalone/migrated rows without a template id are edited via
-a derived form and keep `template_id=null`.
+save succeeds; the new row appears after save. Clicking an instance name in the
+table opens the same modal prefilled from that instance, preserving unknown keys
+and scoped overrides; the other columns are read-only. Standalone/migrated rows
+without a template id are edited via a derived form and keep `template_id=null`.
 
-Each row shows the instance name, resolved template name (or template id /
-"standalone"), the last attempted connection time (`last_test_at`, else
-"never"), and connection check status (`healthy`, `failed`, or `not checked`
-from `last_test_ok`). Missing required credential bindings appear as redacted
-text inside the row. Detailed run history is not queried per row.
+The table columns are `Name`, `Template`, `Connection`, `Last attempted`,
+`Missing bindings`, and `Refs`. Each row shows the clickable instance name,
+resolved template name (or template id / "standalone"), connection check status
+(`healthy`, `failed`, or `not checked` from `last_test_ok`), the last attempted
+connection time (`last_test_at`, else "never"), redacted missing required
+credential binding field names (or "—" when none are missing), and a `Refs`
+count (currently `0` until ticket 039 wires dataset references). When no
+instances are configured, the header remains with an empty-state message.
+Detailed run history is not queried per row.
 
 The modal shows only a unique instance **name**, optional tags, scoped
 `instance_overrides` targets (such as MACE `endpoint.provenance.location_code`
