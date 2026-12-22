@@ -28,6 +28,7 @@ import re
 import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from typing import Any, cast
 
@@ -656,6 +657,18 @@ class DashboardShell:
         self._dial_open = False
         self._legend_delete_confirm_id: str | None = None
         self._dataset_delete_confirm_id: str | None = None
+
+        # Pending/duplicate-submit guards (ticket 042)
+        self._dataset_create_pending = False
+        self._dataset_delete_pending = False
+        self._dataset_sync_pending: set[str] = set()
+        self._dataset_export_pending: set[str] = set()
+        self._dataset_export_widgets: dict[str, dict[str, Any]] = {}
+        self._user_action_pending = False
+        self._credential_action_pending = False
+        self._figure_publish_pending = False
+        self._figure_delete_pending = False
+        self.dataset_create_button: pn.widgets.Button | None = None
         # Dataset creation form widgets, refreshed with the datasets list page.
         self.dataset_create_name: pn.widgets.TextInput | None = None
         self.dataset_create_window_days: pn.widgets.IntInput | None = None
@@ -1720,19 +1733,16 @@ class DashboardShell:
     # -- notices -----------------------------------------------------------
 
     def _notify(self, message: str, *, error: bool = False) -> None:
-        css = "td-notice td-notice-error" if error else "td-notice"
         # The sequence number restarts the CSS fade when the same message is
         # shown again before the pane's value would otherwise be unchanged.
         self._notice_seq += 1
-        self.notice.object = (
-            f'<p class="{css}" data-seq="{self._notice_seq}">{html.escape(message)}</p>'
-        )
+        banner = ui.banner(message, kind="error" if error else "info")
+        self.notice.object = banner.replace("<div ", f'<div data-seq="{self._notice_seq}" ', 1)
         self.notice.visible = True
 
     def _show_notice(self, message: str, level: str = "error") -> None:
-        """Show a dataset notice. ``level`` accepts ``"error"`` or ``"info"``."""
-
-        self._notify(message, error=level == "error")
+        """Show an inline notice near the affected workflow."""
+        self._notify(message, error=str(level).lower() == "error")
 
     def _clear_notice(self) -> None:
         self.notice.object = ""
@@ -2791,14 +2801,25 @@ class DashboardShell:
             if tkind == "source" and tpath in ("config_id", "enabled"):
                 continue
 
+            help_text = str(field.get("help") or "").strip()
             if tkind == "binding":
                 # Direct secret value input; stored refs/values are never shown.
+                binding_help = "Leave blank to keep the current stored value." if is_edit else "Required. Value is stored once; only a reference is saved."
+                if help_text:
+                    binding_help = f"{help_text} {binding_help}"
                 if self._ds_is_secret_field(label, key):
-                    widget = pn.widgets.PasswordInput(name=shown, width=300)
+                    widget = pn.widgets.PasswordInput(name=shown, placeholder="Leave blank to keep current value" if is_edit else "", width=300)
                 else:
-                    widget = pn.widgets.TextInput(name=shown, width=300)
+                    widget = pn.widgets.TextInput(name=shown, placeholder="Leave blank to keep current value" if is_edit else "", width=300)
                 widgets[key] = {"widget": widget, "field": field}
-                rows.append(pn.Row(widget, sizing_mode="stretch_width"))
+                rows.append(
+                    pn.Column(
+                        pn.pane.HTML(ui.field_label(label, required=required, help_text=binding_help), margin=0),
+                        widget,
+                        sizing_mode="stretch_width",
+                        margin=(0, 0, 8, 0),
+                    )
+                )
                 continue
 
             if tkind == "override":
@@ -2810,7 +2831,14 @@ class DashboardShell:
                         name=shown, value="" if value is None else str(value), width=320
                     )
                 widgets[key] = {"widget": widget, "field": field}
-                rows.append(pn.Row(widget, sizing_mode="stretch_width"))
+                rows.append(
+                    pn.Column(
+                        pn.pane.HTML(ui.field_label(label, required=required, help_text=help_text or "Optional override for this instance."), margin=0),
+                        widget,
+                        sizing_mode="stretch_width",
+                        margin=(0, 0, 8, 0),
+                    )
+                )
                 continue
 
             meta = existing.get("metadata") if isinstance(existing.get("metadata"), dict) else {}
@@ -2820,16 +2848,19 @@ class DashboardShell:
                 widget = pn.widgets.TextInput(
                     name=shown, value="" if value is None else str(value), width=320
                 )
+                help_text = help_text or "A unique name for this instance."
             elif tpath in ("api_name", "owner", "description"):
                 value = source.get(tpath, "")
                 widget = pn.widgets.TextInput(
                     name=shown, value="" if value is None else str(value), width=320
                 )
+                help_text = help_text or ("Optional." if not required else "")
             elif tpath == "tags":
                 tags = source.get("tags") if isinstance(source.get("tags"), dict) else {}
                 widget = pn.widgets.TextAreaInput(
                     name=shown, value=_tags_to_text(tags), height=80, sizing_mode="stretch_width"
                 )
+                help_text = help_text or "Optional. One key=value per line."
             elif ftype == "boolean":
                 widget = pn.widgets.Checkbox(name=shown, value=bool(self._ds_get_path(existing, tpath, False)))
             else:
@@ -2837,7 +2868,14 @@ class DashboardShell:
                     name=shown, value=str(self._ds_get_path(existing, tpath, "") or ""), width=320
                 )
             widgets[key] = {"widget": widget, "field": field}
-            rows.append(pn.Row(widget, sizing_mode="stretch_width"))
+            rows.append(
+                pn.Column(
+                    pn.pane.HTML(ui.field_label(label, required=required, help_text=help_text), margin=0),
+                    widget,
+                    sizing_mode="stretch_width",
+                    margin=(0, 0, 8, 0),
+                )
+            )
 
         self._ds_add_widgets = widgets
 
@@ -2858,139 +2896,146 @@ class DashboardShell:
             self._render()
 
         def _on_test(_event: Any) -> None:
-            try:
-                body, pending = self._ds_collect_instance_modal_body(tpl, existing)
-                name = str(body.get("name") or "").strip()
-                if not name:
-                    raise ValueError("Missing required fields: Instance name")
-                records = self._ds_instance_records()
-                current_id = str(self._ds_add_instance_id or "")
-                used_names = {
-                    str(r.get("name") or "").strip().casefold()
-                    for r in records
-                    if str(r.get("config_id") or "") != current_id
-                }
-                if name.casefold() in used_names:
-                    raise ValueError("Instance name must be unique.")
+            with self._pending_button(test_btn, busy_label="Testing...") as already:
+                if already:
+                    return
+                try:
+                    body, pending = self._ds_collect_instance_modal_body(tpl, existing)
+                    name = str(body.get("name") or "").strip()
+                    if not name:
+                        raise ValueError("Missing required fields: Instance name")
+                    records = self._ds_instance_records()
+                    current_id = str(self._ds_add_instance_id or "")
+                    used_names = {
+                        str(r.get("name") or "").strip().casefold()
+                        for r in records
+                        if str(r.get("config_id") or "") != current_id
+                    }
+                    if name.casefold() in used_names:
+                        raise ValueError("Instance name must be unique.")
 
-                if is_edit:
-                    body["config_id"] = current_id
-                else:
-                    # Unsaved test requires a config id for validation; use a
-                    # deterministic placeholder that is never persisted.
-                    body["config_id"] = current_id or self._ds_generated_instance_id(name)
+                    if is_edit:
+                        body["config_id"] = current_id
+                    else:
+                        # Unsaved test requires a config id for validation; use a
+                        # deterministic placeholder that is never persisted.
+                        body["config_id"] = current_id or self._ds_generated_instance_id(name)
 
-                old_bindings = (
-                    existing.get("instance_bindings")
-                    if isinstance(existing.get("instance_bindings"), dict)
-                    else {}
-                )
-
-                # Never persist secrets for a connection test.
-                # - Existing instance, no entered secrets, and no modal changes:
-                #   test stored config so status may be recorded by admin API.
-                # - New instances / entered secret values / non-secret edits:
-                #   test unsaved config. Secret values are passed only as one-time
-                #   overrides and never written to the credential store.
-                stored = (
-                    self.admin_client.get_datasource(current_id)
-                    if is_edit and current_id and self.admin_client is not None
-                    else {}
-                )
-                if is_edit and not pending and self._ds_instance_modal_unchanged_for_test(body, stored):
-                    res = self.admin_client.test_connection(current_id)
-                else:
-                    overrides: dict[str, str] = {}
-                    bindings = (
-                        body.get("instance_bindings")
-                        if isinstance(body.get("instance_bindings"), dict)
+                    old_bindings = (
+                        existing.get("instance_bindings")
+                        if isinstance(existing.get("instance_bindings"), dict)
                         else {}
                     )
-                    body["instance_bindings"] = bindings
-                    if is_edit and not pending:
-                        # Edit with non-secret changes: keep stored credential refs.
-                        for k, v in old_bindings.items():
-                            if not str(bindings.get(k) or "").strip():
-                                bindings[k] = v
+
+                    # Never persist secrets for a connection test.
+                    # - Existing instance, no entered secrets, and no modal changes:
+                    #   test stored config so status may be recorded by admin API.
+                    # - New instances / entered secret values / non-secret edits:
+                    #   test unsaved config. Secret values are passed only as one-time
+                    #   overrides and never written to the credential store.
+                    stored = (
+                        self.admin_client.get_datasource(current_id)
+                        if is_edit and current_id and self.admin_client is not None
+                        else {}
+                    )
+                    if is_edit and not pending and self._ds_instance_modal_unchanged_for_test(body, stored):
+                        res = self.admin_client.test_connection(current_id)
+                    else:
+                        overrides: dict[str, str] = {}
+                        bindings = (
+                            body.get("instance_bindings")
+                            if isinstance(body.get("instance_bindings"), dict)
+                            else {}
+                        )
+                        body["instance_bindings"] = bindings
+                        if is_edit and not pending:
+                            # Edit with non-secret changes: keep stored credential refs.
+                            for k, v in old_bindings.items():
+                                if not str(bindings.get(k) or "").strip():
+                                    bindings[k] = v
+
+                        missing = self._ds_instance_modal_missing(body, pending, is_edit)
+                        if missing:
+                            raise ValueError("Missing required fields: " + ", ".join(missing))
+
+                        for field, value in pending.items():
+                            ref = f"cred:__test__:{field}"
+                            bindings[field] = ref
+                            overrides[ref] = value
+                        res = self.admin_client.test_connection_unsaved(config=body, secrets=overrides)
+
+                    ok = bool(res.get("ok")) if isinstance(res, dict) else False
+                    target = str(body.get("name") or body.get("config_id") or "instance")
+                    if ok:
+                        status.object = ui.banner(f"Connection test succeeded for {target}.", kind="info")
+                    else:
+                        summary = self._ds_redacted_test_error(res)
+                        status.object = ui.banner(f"Connection test failed for {target}: {summary}", kind="error")
+                except ValueError as exc:
+                    status.object = ui.banner(str(exc), kind="error")
+                except Exception:
+                    status.object = ui.banner("Connection test failed; details were redacted.", kind="error")
+
+        def _on_save(_event: Any) -> None:
+            with self._pending_button(save_btn, busy_label="Saving...") as already:
+                if already:
+                    return
+                created: list[str] = []
+                try:
+                    body, pending = self._ds_collect_instance_modal_body(tpl, existing)
+                    name = str(body.get("name") or "").strip()
+                    if not name:
+                        raise ValueError("Missing required fields: Instance name")
+                    records = self._ds_instance_records()
+                    used_ids = {str(r.get("config_id")) for r in records if r.get("config_id")}
+                    current_id = str(self._ds_add_instance_id or "")
+                    used_names = {
+                        str(r.get("name") or "").strip().casefold()
+                        for r in records
+                        if str(r.get("config_id") or "") != current_id
+                    }
+                    if name.casefold() in used_names:
+                        raise ValueError("Instance name must be unique.")
+                    if is_edit:
+                        body["config_id"] = current_id
+                    else:
+                        generated = ""
+                        for _ in range(20):
+                            candidate = self._ds_generated_instance_id(name)
+                            if candidate not in used_ids:
+                                generated = candidate
+                                break
+                        if not generated:
+                            raise ValueError("Could not generate a unique instance id.")
+                        body["config_id"] = generated
 
                     missing = self._ds_instance_modal_missing(body, pending, is_edit)
                     if missing:
                         raise ValueError("Missing required fields: " + ", ".join(missing))
 
-                    for field, value in pending.items():
-                        ref = f"cred:__test__:{field}"
-                        bindings[field] = ref
-                        overrides[ref] = value
-                    res = self.admin_client.test_connection_unsaved(config=body, secrets=overrides)
-
-                ok = bool(res.get("ok")) if isinstance(res, dict) else False
-                if ok:
-                    status.object = ui.banner("Connection test succeeded.", kind="info")
-                else:
-                    summary = self._ds_redacted_test_error(res)
-                    status.object = ui.banner(f"Connection test failed: {summary}", kind="error")
-            except ValueError as exc:
-                status.object = ui.banner(str(exc), kind="error")
-            except Exception:
-                status.object = ui.banner("Connection test failed; details were redacted.", kind="error")
-
-        def _on_save(_event: Any) -> None:
-            created: list[str] = []
-            try:
-                body, pending = self._ds_collect_instance_modal_body(tpl, existing)
-                name = str(body.get("name") or "").strip()
-                if not name:
-                    raise ValueError("Missing required fields: Instance name")
-                records = self._ds_instance_records()
-                used_ids = {str(r.get("config_id")) for r in records if r.get("config_id")}
-                current_id = str(self._ds_add_instance_id or "")
-                used_names = {
-                    str(r.get("name") or "").strip().casefold()
-                    for r in records
-                    if str(r.get("config_id") or "") != current_id
-                }
-                if name.casefold() in used_names:
-                    raise ValueError("Instance name must be unique.")
-                if is_edit:
-                    body["config_id"] = current_id
-                else:
-                    generated = ""
-                    for _ in range(20):
-                        candidate = self._ds_generated_instance_id(name)
-                        if candidate not in used_ids:
-                            generated = candidate
-                            break
-                    if not generated:
-                        raise ValueError("Could not generate a unique instance id.")
-                    body["config_id"] = generated
-
-                missing = self._ds_instance_modal_missing(body, pending, is_edit)
-                if missing:
-                    raise ValueError("Missing required fields: " + ", ".join(missing))
-
-                old_bindings = existing.get("instance_bindings") if isinstance(existing.get("instance_bindings"), dict) else {}
-                created = self._ds_apply_instance_credentials(tpl, body, pending, old_bindings)
-                if is_edit:
-                    self.admin_client.update_datasource(body["config_id"], body)
-                    self._audit("dashboard.datasource.update", config_id=body["config_id"])
-                    verb = "Updated"
-                else:
-                    self.admin_client.create_datasource(body)
-                    self._audit("dashboard.datasource.create", config_id=body["config_id"])
-                    verb = "Created"
-                self._ds_notice = f"{verb} {body['config_id']} from template {tid or 'standalone'}."
-                self._ds_selected_id = body["config_id"]
-                self._ds_loaded_raw = body
-                self._ds_close_instance_modal()
-                self._render()
-            except ValueError as exc:
-                # Our own validation messages contain labels only, never values.
-                self._ds_cleanup_created_credentials(created)
-                status.object = ui.banner(str(exc), kind="error")
-            except Exception:
-                # Admin errors may echo payloads; surface a redacted message.
-                self._ds_cleanup_created_credentials(created)
-                status.object = ui.banner("Could not save instance; no values were stored.", kind="error")
+                    old_bindings = existing.get("instance_bindings") if isinstance(existing.get("instance_bindings"), dict) else {}
+                    created = self._ds_apply_instance_credentials(tpl, body, pending, old_bindings)
+                    if is_edit:
+                        self.admin_client.update_datasource(body["config_id"], body)
+                        self._audit("dashboard.datasource.update", config_id=body["config_id"])
+                        verb = "Updated"
+                    else:
+                        self.admin_client.create_datasource(body)
+                        self._audit("dashboard.datasource.create", config_id=body["config_id"])
+                        verb = "Created"
+                    self._ds_notice = f"{verb} instance '{body.get('name') or body['config_id']}' ({body['config_id']})."
+                    self._ds_selected_id = body["config_id"]
+                    self._ds_loaded_raw = body
+                    self._ds_close_instance_modal()
+                    self._render()
+                except ValueError as exc:
+                    # Our own validation messages contain labels only, never values.
+                    self._ds_cleanup_created_credentials(created)
+                    status.object = ui.banner(str(exc), kind="error")
+                except Exception:
+                    # Admin errors may echo payloads; surface a redacted message.
+                    self._ds_cleanup_created_credentials(created)
+                    status.object = ui.banner("Could not save instance; no values were stored.", kind="error")
 
         save_btn.on_click(_on_save)
         test_btn.on_click(_on_test)
@@ -3004,10 +3049,10 @@ class DashboardShell:
         return pn.Modal(
             pn.pane.HTML(f"<h3>{html.escape(title)}</h3>"),
             pn.pane.HTML(
-                "<p class='td-muted'>Required fields are declared by the template. "
-                "Credential values are written once through the admin API and only "
-                "reference strings are stored in the instance; leave a credential "
-                "blank while editing to keep its current value. "
+                "<p class='td-muted'>Required fields are marked with *; optional fields are unmarked. "
+                "Credential values are write-only: values are written once through the admin API and only "
+                "reference strings are stored in the instance. "
+                "Leave a credential field blank while editing to keep its existing stored binding. "
                 "Use Test connection to check the current values before saving. "
                 "Refresh cadence is controlled by Dataset Demand, not here.</p>"
             ),
@@ -3397,7 +3442,10 @@ class DashboardShell:
         self._render()
 
     def _ds_save_credential(self, cred_id: str, name: str, kind: str, payload_raw: str) -> None:
+        if self._credential_action_pending:
+            return
         if not self._is_owner() or self.admin_client is None: return
+        self._credential_action_pending = True
         try:
             payload = self._ds_parse_json("Credential payload", payload_raw, {})
             body = {"credential_id": cred_id.strip(), "name": name.strip() or cred_id.strip(), "kind": kind.strip() or "generic", "provider": "manual", "scope": None, "payload": payload}
@@ -3408,8 +3456,13 @@ class DashboardShell:
                 self.admin_client.rotate_credential(body["credential_id"], body)
             self._audit("dashboard.credential.upsert", credential_id=body["credential_id"], kind=body["kind"])
             self._ds_notice = f"Saved credential {body['credential_id']} (value not shown)."
-        except Exception as exc:
+        except ValueError as exc:
             self._ds_notice = f"Credential save failed: {exc}"
+        except Exception:
+            # Admin errors may echo the credential payload; redact the summary.
+            self._ds_notice = "Credential save failed; details were redacted."
+        finally:
+            self._credential_action_pending = False
         self._render()
 
     # -- users (owner-only) -------------------------------------------------
@@ -3441,14 +3494,20 @@ class DashboardShell:
             save_btn = pn.widgets.Button(name="Save role/active", button_type=ui.BUTTON_PRIMARY, width=130)
             reset_btn = pn.widgets.Button(name="Reset password", button_type=ui.BUTTON_SECONDARY, width=130)
 
-            def _save(_event, user_id=uid, role_sel=role_sel, active_toggle=active_toggle):
-                self._admin_update_user(
-                    user_id, role=role_sel.value, active=bool(active_toggle.value)
-                )
+            def _save(_event, user_id=uid, role_sel=role_sel, active_toggle=active_toggle, btn=save_btn):
+                with self._pending_button(btn, busy_label="Saving...") as already:
+                    if already:
+                        return
+                    self._admin_update_user(
+                        user_id, role=role_sel.value, active=bool(active_toggle.value)
+                    )
 
-            def _reset(_event, user_id=uid, pw=pw):
-                self._admin_reset_password(user_id, pw.value)
-                pw.value = ""
+            def _reset(_event, user_id=uid, pw=pw, btn=reset_btn):
+                with self._pending_button(btn, busy_label="Resetting...") as already:
+                    if already:
+                        return
+                    self._admin_reset_password(user_id, pw.value)
+                    pw.value = ""
 
             save_btn.on_click(_save)
             reset_btn.on_click(_reset)
@@ -3477,10 +3536,13 @@ class DashboardShell:
         create = pn.widgets.Button(name="Create user", button_type=ui.BUTTON_PRIMARY, width=140)
 
         def _create(_event):
-            self._admin_create_user(email.value, password.value, role.value)
-            email.value = ""
-            password.value = ""
-            role.value = "editor"
+            with self._pending_button(create, busy_label="Creating...") as already:
+                if already:
+                    return
+                self._admin_create_user(email.value, password.value, role.value)
+                email.value = ""
+                password.value = ""
+                role.value = "editor"
 
         create.on_click(_create)
         kind = "error" if any(t in str(notice).lower() for t in ("fail", "error", "not authorized")) else "info"
@@ -3505,10 +3567,22 @@ class DashboardShell:
         )
 
     def _admin_create_user(self, email: str, password: str, role: str) -> None:
+        if self._user_action_pending:
+            return
         if not self._is_owner() or self.auth_store is None:
             self._user_notice = "Not authorized."
             self._render()
             return
+        email = (email or "").strip()
+        if not email:
+            self._user_notice = "Email is required."
+            self._render()
+            return
+        if not password or len(password) < 12:
+            self._user_notice = "Initial password is required (minimum 12 characters)."
+            self._render()
+            return
+        self._user_action_pending = True
         try:
             user = self.auth_store.create_user(
                 email=email, password=password, role=role, created_by=f"user:{self.session.user_id}"
@@ -3520,35 +3594,57 @@ class DashboardShell:
                 role=role,
             )
             self._user_notice = f"Created user {user.get('email')} ({role})."
-        except Exception as exc:
+        except ValueError as exc:
             self._user_notice = f"Create failed: {exc}"
+        except Exception:
+            self._user_notice = "Create failed; details were redacted."
+        finally:
+            self._user_action_pending = False
         self._render()
 
     def _admin_update_user(self, user_id: int, *, role: str, active: bool) -> None:
+        if self._user_action_pending:
+            return
         if not self._is_owner() or self.auth_store is None:
             self._user_notice = "Not authorized."
             self._render()
             return
+        self._user_action_pending = True
         try:
             self.auth_store.set_role(user_id, role)
             self.auth_store.set_active(user_id, active)
             self._audit("dashboard.user.update", target_user_id=user_id, role=role, active=active)
             self._user_notice = f"Updated user {user_id}."
-        except Exception as exc:
+        except ValueError as exc:
             self._user_notice = f"Update failed: {exc}"
+        except Exception:
+            self._user_notice = "Update failed; details were redacted."
+        finally:
+            self._user_action_pending = False
         self._render()
 
     def _admin_reset_password(self, user_id: int, password: str) -> None:
+        if self._user_action_pending:
+            return
         if not self._is_owner() or self.auth_store is None:
             self._user_notice = "Not authorized."
             self._render()
             return
+        if not password or len(password) < 12:
+            self._user_notice = "Password reset failed: new password is required (minimum 12 characters)."
+            self._render()
+            return
+        self._user_action_pending = True
         try:
             self.auth_store.reset_password(user_id, password)
             self._audit("dashboard.user.reset_password", target_user_id=user_id)
             self._user_notice = f"Password reset for user {user_id}."
-        except Exception as exc:
+        except ValueError as exc:
             self._user_notice = f"Password reset failed: {exc}"
+        except Exception:
+            self._user_notice = "Password reset failed; details were redacted."
+        finally:
+            self._user_action_pending = False
         self._render()
 
     def _audit(self, action: str, **fields: Any) -> None:
@@ -3673,15 +3769,47 @@ class DashboardShell:
 
     # -- dataset actions ---------------------------------------------------
 
+    @contextmanager
+    def _pending_button(self, button: Any, *, busy_label: str | None = None):
+        if button is None:
+            yield False
+            return
+        if bool(getattr(button, "disabled", False)) and bool(getattr(button, "_td_pending", False)):
+            yield True
+            return
+        prev_disabled = bool(getattr(button, "disabled", False))
+        prev_name = getattr(button, "name", None)
+        prev_label = getattr(button, "label", None)
+        setattr(button, "_td_pending", True)
+        try:
+            button.disabled = True
+            if busy_label:
+                if hasattr(button, "name") and prev_name is not None:
+                    button.name = busy_label
+                if hasattr(button, "label") and prev_label is not None:
+                    button.label = busy_label
+            yield False
+        finally:
+            if hasattr(button, "name") and prev_name is not None:
+                button.name = prev_name
+            if hasattr(button, "label") and prev_label is not None:
+                button.label = prev_label
+            button.disabled = prev_disabled
+            setattr(button, "_td_pending", False)
+
     def _set_dataset_form_error(self, message: str) -> None:
         error = self.dataset_create_error
         if error is not None:
-            error.object = (
-                "<p style='margin:0;color:#a11616;'>"
-                f"{html.escape(message)}</p>"
-            )
+            error.object = ui.banner(message, kind="error")
             error.visible = True
         self._show_notice(message)
+
+    def _set_dataset_form_info(self, message: str) -> None:
+        error = self.dataset_create_error
+        if error is not None:
+            error.object = ui.banner(message, kind="info")
+            error.visible = True
+        self._clear_notice()
 
     def _dataset_create_form_sync(self) -> dict[str, Any] | None:
         """Read the creation form, returning state-ready sync settings."""
@@ -3748,48 +3876,61 @@ class DashboardShell:
         }
 
     def _on_add_dataset(self, event: Any = None) -> None:
-        sync = self._dataset_create_form_sync()
-        if sync is None:
-            return
-        name = (
-            str(self.dataset_create_name.value or "").strip()
-            if self.dataset_create_name
-            else ""
-        )
-        self.create_dataset(name or None, sync)
+        button = getattr(self, "dataset_create_button", None)
+        with self._pending_button(button, busy_label="Creating...") as already:
+            if already:
+                return
+            sync = self._dataset_create_form_sync()
+            if sync is None:
+                return
+            name = (
+                str(self.dataset_create_name.value or "").strip()
+                if self.dataset_create_name
+                else ""
+            )
+            self.create_dataset(name or None, sync)
 
     def create_dataset(
         self, name: str | None = None, sync: dict[str, Any] | None = None
     ) -> dict[str, Any] | None:
-        label = self.session.label
-
-        def operation(data: dict[str, Any]) -> dict[str, Any]:
-            dataset = datasets.create_dataset(data, name, sync)
-            scenes.set_ui(
-                data,
-                label,
-                selected_dataset_id=dataset["id"],
-                page=PAGE_DATASETS,
-            )
-            return dataset
-
-        try:
-            self._state, dataset = self.store.mutate(operation)
-        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+        if getattr(self, "_dataset_create_pending", False):
             return None
+        self._dataset_create_pending = True
+        try:
+            label = self.session.label
 
-        self._selected_dataset_id = dataset["id"]
-        self._selected_page = PAGE_DATASETS
-        self._dataset_delete_confirm_id = None
-        if self.dataset_create_error is not None:
-            self.dataset_create_error.object = ""
-            self.dataset_create_error.visible = False
-        ok = self._sync_dataset_demands(dataset["id"])
-        if ok:
-            self._clear_notice()
-        self.refresh()
-        return dataset
+            def operation(data: dict[str, Any]) -> dict[str, Any]:
+                dataset = datasets.create_dataset(data, name, sync)
+                scenes.set_ui(
+                    data,
+                    label,
+                    selected_dataset_id=dataset["id"],
+                    page=PAGE_DATASETS,
+                )
+                return dataset
+
+            try:
+                self._state, dataset = self.store.mutate(operation)
+            except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+                self._set_dataset_form_error(str(exc))
+                return None
+
+            self._selected_dataset_id = dataset["id"]
+            self._selected_page = PAGE_DATASETS
+            self._dataset_delete_confirm_id = None
+            if self.dataset_create_error is not None:
+                self.dataset_create_error.object = ""
+                self.dataset_create_error.visible = False
+            ok = self._sync_dataset_demands(dataset["id"])
+            self.refresh()
+            if ok:
+                self._show_notice(
+                    f"Dataset created: {dataset.get('name', dataset['id'])} ({dataset['id'][:8]}).",
+                    "info",
+                )
+            return dataset
+        finally:
+            self._dataset_create_pending = False
 
     def _open_dataset(self, dataset_id: str) -> None:
         self.select_dataset(dataset_id)
@@ -3824,8 +3965,12 @@ class DashboardShell:
         self.refresh()
 
     def _confirm_delete_dataset(self, dataset_id: str) -> None:
+        if self._dataset_delete_pending:
+            return
         label = self.session.label
         was_selected = self._selected_dataset_id == dataset_id
+        deleted = datasets.find_dataset(self._state, dataset_id)
+        deleted_name = str(deleted.get("name", dataset_id)) if isinstance(deleted, dict) else dataset_id
 
         def operation(data: dict[str, Any]) -> None:
             datasets.delete_dataset(data, dataset_id)
@@ -3834,24 +3979,30 @@ class DashboardShell:
                 selected = None
             scenes.set_ui(data, label, selected_dataset_id=selected, page=PAGE_DATASETS)
 
+        self._dataset_delete_pending = True
         try:
-            self._state, _ = self.store.mutate(operation)
-        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
-            return
-
-        # Best-effort: remove inferred demand rows for deleted dataset.
-        if self.admin_client is not None:
             try:
-                self.admin_client.delete_dataset_demand(dataset_id)
-            except Exception:
-                pass
+                self._state, _ = self.store.mutate(operation)
+            except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+                self._recover(str(exc))
+                return
 
-        if was_selected:
-            self._selected_dataset_id = None
-        self._dataset_delete_confirm_id = None
-        self._clear_notice()
-        self.refresh()
+            # Best-effort: remove inferred demand rows for deleted dataset.
+            if self.admin_client is not None:
+                try:
+                    self.admin_client.delete_dataset_demand(dataset_id)
+                except Exception:
+                    pass
+
+            if was_selected:
+                self._selected_dataset_id = None
+            self._dataset_delete_confirm_id = None
+            self.refresh()
+            self._show_notice(
+                f"Dataset deleted: {deleted_name} ({dataset_id[:8]}).", "info"
+            )
+        finally:
+            self._dataset_delete_pending = False
 
     def _back_to_datasets(self, event: Any = None) -> None:
         label = self.session.label
@@ -3873,7 +4024,7 @@ class DashboardShell:
         defaults = default_dataset_sync()
 
         name = pn.widgets.TextInput(
-            name="Dataset name",
+            name="",
             value="",
             placeholder="Leave blank for a generated name",
             width=260,
@@ -3881,7 +4032,7 @@ class DashboardShell:
         )
         self.dataset_create_name = name
         window_days = pn.widgets.IntInput(
-            name="Window length (days)",
+            name="",
             value=int(defaults["window_days"]),
             start=1,
             step=1,
@@ -3890,7 +4041,7 @@ class DashboardShell:
         )
         self.dataset_create_window_days = window_days
         end_mode = pn.widgets.Select(
-            name="Window end",
+            name="",
             options=DATASET_END_MODE_OPTIONS,
             value=_dataset_end_mode_label(defaults["window_end_mode"]),
             width=170,
@@ -3898,7 +4049,7 @@ class DashboardShell:
         )
         self.dataset_create_end_mode = end_mode
         end_date = pn.widgets.DatePicker(
-            name="End date",
+            name="",
             value=None,
             disabled=True,
             width=160,
@@ -3906,7 +4057,7 @@ class DashboardShell:
         )
         self.dataset_create_end_date = end_date
         refresh_hours = pn.widgets.IntInput(
-            name="Refresh (hours)",
+            name="",
             value=int(defaults["refresh_interval_hours"]),
             start=1,
             step=1,
@@ -3915,7 +4066,7 @@ class DashboardShell:
         )
         self.dataset_create_refresh_hours = refresh_hours
         aggregation = pn.widgets.Select(
-            name="Aggregation method",
+            name="",
             options=list(DATASET_AGGREGATIONS),
             value=str(defaults["aggregation_method"]),
             width=160,
@@ -3923,7 +4074,7 @@ class DashboardShell:
         )
         self.dataset_create_aggregation = aggregation
         frame_size = pn.widgets.IntInput(
-            name="Frame size",
+            name="",
             value=int(defaults["frame"]["size"]),
             start=1,
             step=1,
@@ -3932,7 +4083,7 @@ class DashboardShell:
         )
         self.dataset_create_frame_size = frame_size
         frame_unit = pn.widgets.Select(
-            name="Frame unit",
+            name="",
             options=list(AGGREGATION_WINDOWS),
             value=str(defaults["frame"]["unit"]),
             width=120,
@@ -3959,8 +4110,9 @@ class DashboardShell:
             button_type=ui.BUTTON_PRIMARY,
             width=140,
             margin=0,
-            on_click=self._on_add_dataset,
         )
+        self.dataset_create_button = create_button
+        create_button.on_click(self._on_add_dataset)
 
         return pn.Column(
             pn.pane.HTML(
@@ -3971,19 +4123,19 @@ class DashboardShell:
                 sizing_mode="stretch_width",
             ),
             pn.Row(
-                name,
-                window_days,
-                end_mode,
-                end_date,
+                pn.Column(pn.pane.HTML(ui.field_label("Dataset name", required=False, help_text="Optional. Leave blank for a generated name."), margin=0), name, margin=0),
+                pn.Column(pn.pane.HTML(ui.field_label("Window length (days)", required=True, help_text="Data coverage window (>= 1 day)."), margin=0), window_days, margin=0),
+                pn.Column(pn.pane.HTML(ui.field_label("Window end", required=True, help_text="Choose a sliding or fixed end date."), margin=0), end_mode, margin=0),
+                pn.Column(pn.pane.HTML(ui.field_label("End date", required=False, help_text="Required only when Window end is Fixed date."), margin=0), end_date, margin=0),
                 sizing_mode="stretch_width",
                 styles={"align-items": "end"},
                 margin=0,
             ),
             pn.Row(
-                refresh_hours,
-                aggregation,
-                frame_size,
-                frame_unit,
+                pn.Column(pn.pane.HTML(ui.field_label("Refresh (hours)", required=True, help_text="1-hour increments."), margin=0), refresh_hours, margin=0),
+                pn.Column(pn.pane.HTML(ui.field_label("Aggregation method", required=True), margin=0), aggregation, margin=0),
+                pn.Column(pn.pane.HTML(ui.field_label("Frame size", required=True), margin=0), frame_size, margin=0),
+                pn.Column(pn.pane.HTML(ui.field_label("Frame unit", required=True), margin=0), frame_unit, margin=0),
                 sizing_mode="stretch_width",
                 styles={"align-items": "end"},
                 margin=(4, 0, 0, 0),
@@ -4094,33 +4246,57 @@ class DashboardShell:
             return False
         return True
 
-    def _save_dataset_sources(self, dataset_id: str, sources: list[str]) -> None:
-        def operation(data: dict[str, Any]) -> None:
-            datasets.update_sources(data, dataset_id, sources)
+    def _set_dataset_section_message(self, message: str, *, kind: str = "info") -> None:
+        pane = getattr(self, "dataset_sync_message", None)
+        if pane is not None:
+            pane.object = ui.banner(message, kind=kind) if message else ""
+            pane.visible = bool(message)
 
-        try:
-            self._state, _ = self.store.mutate(operation)
-        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-            self._show_notice(str(exc), "error")
+    def _save_dataset_sources(self, dataset_id: str, sources: list[str]) -> None:
+        if dataset_id in self._dataset_sync_pending:
             return
-        ok = self._sync_dataset_demands(dataset_id)
-        if ok:
-            self._clear_notice()
-        self.refresh()
+        self._dataset_sync_pending.add(dataset_id)
+        try:
+            def operation(data: dict[str, Any]) -> None:
+                datasets.update_sources(data, dataset_id, sources)
+
+            try:
+                self._state, _ = self.store.mutate(operation)
+            except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+                self._show_notice(str(exc), "error")
+                self._set_dataset_section_message(str(exc), kind="error")
+                return
+            ok = self._sync_dataset_demands(dataset_id)
+            self.refresh()
+            if ok:
+                text = f"Dataset sources saved ({len(sources)} selected)."
+                self._show_notice(text, "info")
+                self._set_dataset_section_message(text)
+        finally:
+            self._dataset_sync_pending.discard(dataset_id)
 
     def _save_dataset_sync(self, dataset_id: str, **changes: Any) -> None:
-        def operation(data: dict[str, Any]) -> None:
-            datasets.update_sync(data, dataset_id, changes)
-
-        try:
-            self._state, _ = self.store.mutate(operation)
-        except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-            self._show_notice(str(exc), "error")
+        if dataset_id in self._dataset_sync_pending:
             return
-        ok = self._sync_dataset_demands(dataset_id)
-        if ok:
-            self._clear_notice()
-        self.refresh()
+        self._dataset_sync_pending.add(dataset_id)
+        try:
+            def operation(data: dict[str, Any]) -> None:
+                datasets.update_sync(data, dataset_id, changes)
+
+            try:
+                self._state, _ = self.store.mutate(operation)
+            except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
+                self._show_notice(str(exc), "error")
+                self._set_dataset_section_message(str(exc), kind="error")
+                return
+            ok = self._sync_dataset_demands(dataset_id)
+            self.refresh()
+            if ok:
+                text = "Dataset sync settings saved."
+                self._show_notice(text, "info")
+                self._set_dataset_section_message(text)
+        finally:
+            self._dataset_sync_pending.discard(dataset_id)
 
     def _render_dataset_sources_section(self, dataset: dict[str, Any]) -> pn.Column:
         dataset_id = str(dataset.get("id"))
@@ -4175,7 +4351,7 @@ class DashboardShell:
             frame = sync["aggregation_window"]
 
         window_days = pn.widgets.IntInput(
-            name="Window length (days)",
+            name="",
             value=int(sync.get("window_days") or 1),
             start=1,
             step=1,
@@ -4184,7 +4360,7 @@ class DashboardShell:
         )
         self.dataset_sync_window_days = window_days
         end_mode = pn.widgets.Select(
-            name="Window end",
+            name="",
             options=DATASET_END_MODE_OPTIONS,
             value=_dataset_end_mode_label(sync.get("window_end_mode")),
             width=170,
@@ -4192,7 +4368,7 @@ class DashboardShell:
         )
         self.dataset_sync_end_mode = end_mode
         end_date = pn.widgets.DatePicker(
-            name="End date",
+            name="",
             value=_dataset_date_picker_value(sync.get("window_end_date")),
             disabled=_dataset_end_mode_value(end_mode.value) != "fixed_date",
             width=160,
@@ -4200,7 +4376,7 @@ class DashboardShell:
         )
         self.dataset_sync_end_date = end_date
         refresh_hours = pn.widgets.IntInput(
-            name="Refresh (hours)",
+            name="",
             value=int(sync.get("refresh_interval_hours") or 1),
             start=1,
             step=1,
@@ -4209,7 +4385,7 @@ class DashboardShell:
         )
         self.dataset_sync_refresh_hours = refresh_hours
         agg_method = pn.widgets.Select(
-            name="Aggregation method",
+            name="",
             options=list(DATASET_AGGREGATIONS),
             value=str(sync.get("aggregation_method") or "mean"),
             width=170,
@@ -4217,7 +4393,7 @@ class DashboardShell:
         )
         self.dataset_sync_aggregation = agg_method
         frame_size = pn.widgets.IntInput(
-            name="Frame size",
+            name="",
             value=int(frame.get("size") or 1),
             start=1,
             step=1,
@@ -4226,7 +4402,7 @@ class DashboardShell:
         )
         self.dataset_sync_frame_size = frame_size
         frame_unit = pn.widgets.Select(
-            name="Frame unit",
+            name="",
             options=list(AGGREGATION_WINDOWS),
             value=str(frame.get("unit") or "hour"),
             width=120,
@@ -4237,14 +4413,16 @@ class DashboardShell:
         self.dataset_sync_message = message
 
         def show_error(text: str) -> None:
-            message.object = (
-                "<p style='margin:0;color:#a11616;'>" f"{html.escape(text)}</p>"
-            )
+            message.object = ui.banner(text, kind="error")
             message.visible = True
 
         def clear_error() -> None:
             message.object = ""
             message.visible = False
+
+        def show_info(text: str) -> None:
+            message.object = ui.banner(text, kind="info")
+            message.visible = True
 
         def on_window_days(event: Any, did: str = dataset_id) -> None:
             if event.type == "changed" and event.name == "value":
@@ -4334,18 +4512,46 @@ class DashboardShell:
                 sizing_mode="stretch_width",
             ),
             pn.Row(
-                window_days,
-                end_mode,
-                end_date,
-                refresh_hours,
-                agg_method,
+                pn.Column(
+                    pn.pane.HTML(ui.field_label("Window length (days)", required=True, help_text="Data coverage window."), margin=0),
+                    window_days,
+                    margin=0,
+                ),
+                pn.Column(
+                    pn.pane.HTML(ui.field_label("Window end", required=True, help_text="Sliding or fixed."), margin=0),
+                    end_mode,
+                    margin=0,
+                ),
+                pn.Column(
+                    pn.pane.HTML(ui.field_label("End date", required=False, help_text="Required for Fixed date."), margin=0),
+                    end_date,
+                    margin=0,
+                ),
+                pn.Column(
+                    pn.pane.HTML(ui.field_label("Refresh (hours)", required=True, help_text="1-hour increments."), margin=0),
+                    refresh_hours,
+                    margin=0,
+                ),
+                pn.Column(
+                    pn.pane.HTML(ui.field_label("Aggregation method", required=True), margin=0),
+                    agg_method,
+                    margin=0,
+                ),
                 sizing_mode="stretch_width",
                 styles={"align-items": "end"},
                 margin=0,
             ),
             pn.Row(
-                frame_size,
-                frame_unit,
+                pn.Column(
+                    pn.pane.HTML(ui.field_label("Frame size", required=True), margin=0),
+                    frame_size,
+                    margin=0,
+                ),
+                pn.Column(
+                    pn.pane.HTML(ui.field_label("Frame unit", required=True), margin=0),
+                    frame_unit,
+                    margin=0,
+                ),
                 sizing_mode="stretch_width",
                 styles={"align-items": "end"},
                 margin=(4, 0, 0, 0),
@@ -4505,26 +4711,70 @@ class DashboardShell:
             delete_control = delete_button
 
         eligible, row_count, reason = self._dataset_export_status(dataset)
+        ops_summary = self._dataset_export_filter_summary(dataset)
+        export_status = pn.pane.HTML(
+            ui.muted_text(
+                (reason if not eligible else f"Export ready: {row_count:,} matching rows. {ops_summary}")
+                + (" Export cap: 10,000 rows." if eligible or '10,000' in reason else "")
+            ),
+            width=360,
+            margin=0,
+        )
+        def _export(did: str = dataset_id):
+            if did in self._dataset_export_pending:
+                raise ValueError("Export already in progress.")
+            self._dataset_export_pending.add(did)
+            widgets = self._dataset_export_widgets.get(did, {})
+            btn = widgets.get("button")
+            status = widgets.get("status")
+            try:
+                if btn is not None:
+                    btn.disabled = True
+                    btn.label = "Preparing..."
+                if status is not None:
+                    status.object = ui.muted_text("Preparing export... checking row count and filters.")
+                buf = self._dataset_csv(did)
+                if status is not None:
+                    ds = datasets.find_dataset(self._state, did)
+                    _, row_count, reason = self._dataset_export_status(ds)
+                    summary = self._dataset_export_filter_summary(ds) if isinstance(ds, dict) else ""
+                    status.object = ui.muted_text(f"Export ready: {row_count:,} matching rows. {summary} Export cap: 10,000 rows.") if row_count is not None else ui.muted_text(reason)
+                return buf
+            except Exception as exc:
+                if status is not None:
+                    status.object = ui.banner(f"Export failed: {exc}", kind="error")
+                raise
+            finally:
+                self._dataset_export_pending.discard(did)
+                if btn is not None:
+                    # Recompute eligibility after export attempt.
+                    ds = datasets.find_dataset(self._state, did)
+                    eligible2, row_count2, reason2 = self._dataset_export_status(ds)
+                    btn.disabled = not eligible2
+                    btn.label = "Download"
+                    btn.description = reason2 if not eligible2 else (f"Export {row_count2:,} matching rows as CSV. {self._dataset_export_filter_summary(ds) if isinstance(ds, dict) else ''}")
+
         download = pn.widgets.FileDownload(
             label="Download",
-            button_type="default",
+            button_type=ui.BUTTON_SECONDARY,
             width=100,
             margin=0,
             filename=self._dataset_csv_filename(dataset),
-            callback=lambda did=dataset_id: self._dataset_csv(did),
+            callback=_export,
             disabled=not eligible,
         )
         if not eligible:
             download.description = reason
         elif row_count is not None:
-            download.description = f"Export {row_count} matching rows as CSV."
+            download.description = f"Export {row_count:,} matching rows as CSV. {ops_summary}"
+        self._dataset_export_widgets[dataset_id] = {"button": download, "status": export_status}
 
         return pn.Row(
             name_button,
             pn.pane.HTML(f"<div>{ops}</div>", width=120, margin=0),
             pn.pane.HTML(f"<div>{refs}</div>", width=120, margin=0),
             pn.Row(delete_control, width=100, margin=0),
-            pn.Row(download, width=120, margin=0),
+            pn.Column(download, export_status, width=380, margin=0),
             sizing_mode="stretch_width",
             styles=ui.table_row_styles(),
             margin=0,
@@ -4868,8 +5118,8 @@ class DashboardShell:
             self._recover(str(exc))
             return
         self._sync_dataset_demands(dataset_id)
-        self._clear_notice()
         self.refresh()
+        self._show_notice(f"Dataset renamed to {name}.", "info")
 
     def _add_dataset_operation(self, dataset_id: str, op_type: str) -> None:
         label = self.session.label
@@ -4969,6 +5219,31 @@ class DashboardShell:
             for op in ops
         )
 
+    def _dataset_export_filter_summary(self, dataset: dict[str, Any]) -> str:
+        ops = dataset.get("operations", []) if isinstance(dataset.get("operations"), list) else []
+        parts: list[str] = []
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            kind = str(op.get("type") or "")
+            if kind == "date_range":
+                field = str(op.get("field") or "?")
+                parts.append(f"{field} {op.get('start')} to {op.get('end')}")
+            elif kind == "column_filter":
+                field = str(op.get("field") or "?")
+                inc = op.get("include") if isinstance(op.get("include"), list) else []
+                exc = op.get("exclude") if isinstance(op.get("exclude"), list) else []
+                if inc:
+                    parts.append(f"{field} in {len(inc)}")
+                if exc:
+                    parts.append(f"{field} not in {len(exc)}")
+            elif kind == "value_range":
+                parts.append(f"{op.get('field', '?')} {op.get('min')}..{op.get('max')}")
+        if not parts:
+            return "No filters applied."
+        # Keep summary compact and non-secret.
+        return "Filters: " + "; ".join(parts[:4]) + ("; ..." if len(parts) > 4 else "")
+
     def _dataset_export_status(
         self, dataset: dict[str, Any] | None
     ) -> tuple[bool, int | None, str]:
@@ -4980,10 +5255,10 @@ class DashboardShell:
         if not isinstance(dataset, dict):
             return False, None, "Dataset not found."
         if not self._dataset_has_bounded_window(dataset):
-            return False, None, "Add a Date range (ts) operation before export."
+            return False, None, "Add a Date range (ts) operation before export. Export limit: 10,000 rows."
         readings = getattr(self.client, "readings", None)
         if not callable(readings):
-            return False, None, "Read API client does not support readings export."
+            return False, None, "Export unavailable: read API client does not support readings export."
         try:
             _rows, total = self._collect_dataset_rows(
                 dataset, max_rows=DATASET_EXPORT_ROW_LIMIT + 1
@@ -4994,7 +5269,7 @@ class DashboardShell:
             return (
                 False,
                 total,
-                f"Dataset too large to export (>{DATASET_EXPORT_ROW_LIMIT:,} rows).",
+                f"Dataset too large to export (>{DATASET_EXPORT_ROW_LIMIT:,} rows). Narrow the Date range (ts) or filters.",
             )
         return True, total, ""
 
@@ -6473,6 +6748,8 @@ class DashboardShell:
         scene_id: str | None = None,
         figure_id: str | None = None,
     ) -> None:
+        if self._figure_publish_pending and not force:
+            return
         target_scene = scene_id if scene_id is not None else self._selected_scene_id
         target_figure = figure_id if figure_id is not None else self._selected_figure_id
         if target_scene is None or target_figure is None:
@@ -6480,6 +6757,33 @@ class DashboardShell:
         draft = self._drafts.get(target_figure)
         if not draft:
             return
+        self._figure_publish_pending = True
+        publish_button = getattr(self, "settings_publish", None)
+        prev_label = getattr(publish_button, "label", None)
+        if publish_button is not None:
+            setattr(publish_button, "_td_pending", True)
+            publish_button.label = "Publishing..."
+            publish_button.disabled = True
+        try:
+            self._publish_figure_inner(force=force, target_scene=target_scene, target_figure=target_figure, draft=draft)
+        finally:
+            self._figure_publish_pending = False
+            if publish_button is not None and getattr(publish_button, "_td_pending", False):
+                # _update_publish_button sets the final state on refresh; only
+                # restore the pre-pending state when no refresh replaced it.
+                if getattr(publish_button, "label", None) == "Publishing...":
+                    publish_button.label = prev_label or "Publish"
+                    publish_button.disabled = False
+                setattr(publish_button, "_td_pending", False)
+
+    def _publish_figure_inner(
+        self,
+        *,
+        force: bool = False,
+        target_scene: str,
+        target_figure: str,
+        draft: dict[str, Any],
+    ) -> None:
 
         if force:
             # Re-read the shared state so the retry validates against the
@@ -6683,26 +6987,32 @@ class DashboardShell:
         self.delete_selected_figure()
 
     def delete_selected_figure(self) -> None:
+        if self._figure_delete_pending:
+            return
         scene_id = self._selected_scene_id
         figure_id = self._selected_figure_id
         if scene_id is None or figure_id is None:
             return
-
+        self._figure_delete_pending = True
         try:
-            self._state, _ = self.store.mutate(
-                lambda data: scenes.delete_figure(data, scene_id, figure_id)
-            )
-        except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
-            return
+            try:
+                self._state, _ = self.store.mutate(
+                    lambda data: scenes.delete_figure(data, scene_id, figure_id)
+                )
+            except (scenes.SceneError, StateError) as exc:
+                self._recover(str(exc))
+                return
 
-        self._selected_figure_id = None
-        self._selected_legend_id = None
-        self._figure_delete_confirm_id = None
-        self._drop_draft(figure_id)
-        self._clear_notice()
-        self._publish_change(CardChanged(scene_id, "figure", figure_id, frozenset({"deleted"})))
-        self.refresh()
+            self._selected_figure_id = None
+            self._selected_legend_id = None
+            self._figure_delete_confirm_id = None
+            self._drop_draft(figure_id)
+            self._clear_notice()
+            self._notify(f"Figure deleted ({figure_id[:8]}).", error=False)
+            self._publish_change(CardChanged(scene_id, "figure", figure_id, frozenset({"deleted"})))
+            self.refresh()
+        finally:
+            self._figure_delete_pending = False
 
     def _on_request_delete_legend(self, event: Any = None) -> None:
         if self._selected_legend_id is None:

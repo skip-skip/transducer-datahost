@@ -204,6 +204,10 @@ new instances test the unsaved config with one-time credential values, and
 existing instances reuse stored credential bindings (or one-time overrides when
 a secret field is edited) without persisting test-only secrets. Results are
 shown as a short redacted success/failure summary and the modal stays open.
+Save and test buttons show a pending label (`Saving...` / `Testing...`) and are
+disabled while running to prevent duplicate submission. Entered credential
+inputs are marked required, and on edit the helper explains that leaving a
+credential blank keeps its existing binding.
 The ID is generated from the name as a slug plus a short random suffix; all
 instances are saved as enabled.
 
@@ -620,6 +624,11 @@ Download:
   as `Dataset too large to export (>10,000 rows)`. When the dataset has no `ts`
   date range it is disabled with `Add a Date range (ts) operation before export.`
   Other read API failures surface as `Export unavailable: <reason>`.
+- The row shows an inline export status with the probe's matching row count
+  boundary, the active export filter/date-range summary, and the 10,000-row cap.
+  While exporting, the button shows `Preparing...` and is disabled; admin and
+  mutation actions similarly disable/pending-guard their controls and show
+  inline success or redacted error banners near the affected workflow.
 - Larger-than-memory exports are not attempted; there is no background export
   job. Export only streams rows the capped probe already covered.
 

@@ -3482,6 +3482,71 @@ def test_dataset_download_exports_matching_rows_and_enforces_limit(tmp_path) -> 
     assert eligible2 is False
     assert count2 > 10000
     assert "too large" in reason2.lower()
+    assert "10,000" in reason2
+
+
+def test_dataset_export_disabled_reason_when_missing_ts_range(tmp_path) -> None:
+    shell, _store = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("NoRange")
+    assert ds is not None
+    eligible, count, reason = shell._dataset_export_status(ds)
+    assert eligible is False
+    assert count is None
+    assert "Add a Date range (ts)" in reason
+    assert "10,000" in reason
+
+
+def test_dataset_export_filter_summary_includes_constraints(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Summary")
+    assert ds is not None
+    did = ds["id"]
+
+    def set_ops(data):
+        datasets.get_dataset(data, did)["operations"] = [
+            datasets.make_date_range("ts", start="2026-01-01T00:00:00", end="2026-01-31T00:00:00"),
+            datasets.make_column_filter("serial_number", include=["SN1"], exclude=[]),
+        ]
+
+    store.mutate(set_ops)
+    shell._state = store.load()
+    summary = shell._dataset_export_filter_summary(datasets.get_dataset(shell._state, did))
+    assert "ts 2026-01-01T00:00:00 to 2026-01-31T00:00:00" in summary
+    assert "serial_number in 1" in summary
+
+
+def test_dataset_create_duplicate_submit_guard(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    # Simulate an in-flight create.
+    shell._dataset_create_pending = True
+    result = shell.create_dataset("Blocked")
+    assert result is None
+    assert store.load()["datasets"] == []
+    shell._dataset_create_pending = False
+    created = shell.create_dataset("Allowed")
+    assert created is not None
+    assert "Dataset created" in shell.notice.object
+    assert "Allowed" in shell.notice.object
+
+
+def test_dataset_sync_save_shows_success_notice(tmp_path) -> None:
+    class AdminOK(FakeAdminClient):
+        def sync_dataset_demands(self, body):
+            self.last_sync = body
+            return {"ok": True}
+
+    shell = _owner_shell(tmp_path, AdminOK())
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("SyncMsg")
+    assert ds is not None
+    shell._save_dataset_sync(ds["id"], refresh_interval_hours=2)
+    assert "Dataset sync settings saved" in shell.notice.object
+    assert "td-banner-info" in shell.notice.object
+    assert shell.dataset_sync_message is not None
+    assert "Dataset sync settings saved" in shell.dataset_sync_message.object
 
 
 
@@ -4791,3 +4856,313 @@ def test_instance_modal_test_connection_edit_entered_secret_uses_unsaved_overrid
     assert admin.updated == []
     assert "newplainsecret" not in _display_text(modal)
     assert "Connection test succeeded" in _display_text(modal)
+
+
+# -- ticket 042: action feedback and form clarity -----------------------------
+
+
+def test_dataset_export_row_shows_probe_count_boundary_and_filter_summary(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Export UX")
+    assert ds is not None
+    did = ds["id"]
+
+    def set_ops(data):
+        datasets.get_dataset(data, did)["operations"] = [
+            datasets.make_date_range("ts", start="2026-01-01T00:00:00", end="2026-01-31T00:00:00"),
+            datasets.make_column_filter("serial_number", include=["SN1"], exclude=[]),
+        ]
+
+    store.mutate(set_ops)
+    shell._state = store.load()
+    rows = [
+        {"ts": "2026-01-02T00:00:00", "serial_number": "SN1", "value": 1.0},
+        {"ts": "2026-01-04T00:00:00", "serial_number": "SN1", "value": 3.0},
+    ]
+    shell.client.readings = lambda token, **params: {  # type: ignore[attr-defined]
+        "data": rows,
+        "pagination": {"count": len(rows)},
+    }
+
+    row = shell._render_dataset_row(datasets.get_dataset(shell._state, did))
+    widgets = shell._dataset_export_widgets[did]
+    download = widgets["button"]
+    status = widgets["status"]
+    assert download.disabled is False
+    assert "2 matching rows" in status.object
+    assert "Export cap: 10,000 rows" in status.object
+    assert "ts 2026-01-01T00:00:00 to 2026-01-31T00:00:00" in status.object
+    assert "serial_number in 1" in status.object
+    assert "2 matching rows" in download.description
+    row_text = _all_text(row)
+    assert "2 matching rows" in row_text
+    assert "Export cap: 10,000 rows" in row_text
+
+
+def test_dataset_export_api_unavailable_shows_explicit_disabled_reason(tmp_path) -> None:
+    shell, _store = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("No Readings")
+    assert ds is not None
+
+    def set_ops(data):
+        datasets.get_dataset(data, ds["id"])["operations"] = [
+            datasets.make_date_range("ts", start="2026-01-01T00:00:00", end="2026-01-31T00:00:00"),
+        ]
+
+    shell.store.mutate(set_ops)
+    shell._state = shell.store.load()
+
+    def unavailable(token, **params):
+        raise ReadApiError(502, "read API unavailable")
+
+    shell.client.readings = unavailable  # type: ignore[attr-defined]
+
+    eligible, count, reason = shell._dataset_export_status(
+        datasets.get_dataset(shell._state, ds["id"])
+    )
+    assert eligible is False
+    assert count is None
+    assert "Export unavailable" in reason
+
+    row = shell._render_dataset_row(datasets.get_dataset(shell._state, ds["id"]))
+    widgets = shell._dataset_export_widgets[ds["id"]]
+    assert widgets["button"].disabled is True
+    assert reason == widgets["button"].description
+    assert reason in widgets["status"].object
+    assert reason in _all_text(row)
+
+
+def test_dataset_export_callback_pending_guard_and_feedback(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Guard")
+    assert ds is not None
+    did = ds["id"]
+
+    def set_ops(data):
+        datasets.get_dataset(data, did)["operations"] = [
+            datasets.make_date_range("ts", start="2026-01-01T00:00:00", end="2026-01-31T00:00:00"),
+        ]
+
+    store.mutate(set_ops)
+    shell._state = store.load()
+    shell.client.readings = lambda token, **params: {  # type: ignore[attr-defined]
+        "data": [{"ts": "2026-01-02T00:00:00", "value": 1.0}],
+        "pagination": {"count": 1},
+    }
+    shell._render_dataset_row(datasets.get_dataset(shell._state, did))
+    widgets = shell._dataset_export_widgets[did]
+    download = widgets["button"]
+    seen: list[tuple[bool, str]] = []
+    calls: list[str] = []
+
+    def fake_csv(dataset_id: str):
+        calls.append(dataset_id)
+        seen.append((download.disabled, download.label))
+        assert dataset_id in shell._dataset_export_pending
+        # Re-entrant duplicate call must be blocked.
+        with pytest.raises(ValueError, match="already in progress"):
+            download.callback(dataset_id)
+        return "csv"
+
+    shell._dataset_csv = fake_csv  # type: ignore[method-assign]
+    assert download.callback(did) == "csv"
+    assert calls == [did]
+    assert seen == [(True, "Preparing...")]
+    assert download.disabled is False
+    assert download.label == "Download"
+    assert "1 matching rows" in widgets["status"].object
+
+    def fail_csv(dataset_id: str):
+        raise RuntimeError("read API unavailable")
+
+    shell._dataset_csv = fail_csv  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="read API unavailable"):
+        download.callback(did)
+    assert "td-banner-error" in widgets["status"].object
+    assert "Export failed" in widgets["status"].object
+    assert download.disabled is False
+    assert did not in shell._dataset_export_pending
+
+
+def test_dataset_create_button_shows_pending_state_and_banner_error(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    shell._render()
+    assert shell.dataset_create_button is not None
+    button = shell.dataset_create_button
+    observed: list[tuple[bool, str]] = []
+    real_mutate = store.mutate
+
+    def slow_mutate(operation):
+        observed.append((button.disabled, button.label))
+        assert shell._dataset_create_pending is True
+        return real_mutate(operation)
+
+    store.mutate = slow_mutate  # type: ignore[method-assign]
+    shell.dataset_create_name.value = "Pending Test"
+    button.clicks += 1
+    assert observed == [(True, "Creating...")]
+    assert button.disabled is False
+    assert button.label == "Create dataset"
+    assert shell._dataset_create_pending is False
+    assert "td-banner-info" in shell.notice.object
+    assert "Pending Test" in shell.notice.object
+
+    shell.dataset_create_name.value = "Needs date"
+    shell.dataset_create_end_mode.value = "Fixed date"
+    button.clicks += 1
+    assert shell.dataset_create_error is not None
+    assert "td-banner-error" in shell.dataset_create_error.object
+    assert "end date is required" in shell.dataset_create_error.object.lower()
+
+
+def test_instance_modal_save_and_test_show_pending_state(tmp_path) -> None:
+    admin = FakeAdminClient()
+    observed: dict[str, list[tuple[bool, str]]] = {"save": [], "test": []}
+    real_create = admin.create_datasource
+    real_test = admin.test_connection_unsaved
+    buttons: dict[str, pn.widgets.Button] = {}
+
+    def slow_create(body):
+        save_btn = buttons["save"]
+        test_btn = buttons["test"]
+        observed["save"].append((save_btn.disabled, save_btn.label))
+        assert save_btn.disabled is True
+        assert test_btn.disabled is False
+        return real_create(body)
+
+    def slow_test(*, config, secrets=None):
+        test_btn = buttons["test"]
+        save_btn = buttons["save"]
+        observed["test"].append((test_btn.disabled, test_btn.label))
+        assert test_btn.disabled is True
+        assert save_btn.disabled is False
+        return real_test(config=config, secrets=secrets)
+
+    admin.create_datasource = slow_create
+    admin.test_connection_unsaved = slow_test
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace")
+    modal = shell._ds_add_modal
+    assert modal is not None
+    _set_modal_values(modal, {
+        "Instance name": "Pending Site",
+        "Username": "u",
+        "Download key / password": "plainsecret",
+        "Location code": "site-p",
+    })
+    buttons["save"] = _find_modal_widget(modal, "Create instance")
+    buttons["test"] = _find_modal_widget(modal, "Test connection")
+    buttons["test"].clicks += 1
+    assert observed["test"] == [(True, "Testing...")]
+    assert "td-banner-info" in _display_text(modal)
+    assert "Connection test succeeded" in _display_text(modal)
+    assert shell._ds_add_modal is modal
+
+    buttons["save"].clicks += 1
+    assert observed["save"] == [(True, "Saving...")]
+    assert shell._ds_add_modal is None
+    assert "Pending Site" in shell._ds_notice
+    shell.page_selector.value = "datasources"
+    assert "td-banner-info" in _display_text(shell.view)
+
+
+def test_instance_modal_edit_explains_blank_credential_and_required_fields(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_open_instance_modal("tpl-mace", existing=admin.get_datasource("mace-a"))
+    modal = shell._ds_add_modal
+    assert modal is not None
+    text = _display_text(modal)
+    assert "Required fields are marked with *" in text
+    assert "Leave a credential field blank while editing to keep its existing stored binding" in text
+    assert "Leave blank to keep the current stored value." in text
+    assert "aria-label='required'" in text
+    assert "Optional." in text
+
+
+def test_admin_user_actions_redact_errors_and_block_duplicates(tmp_path) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+
+    class FailingAuthStore:
+        def create_user(self, *, email, password, role, created_by):
+            raise RuntimeError(f"admin failure echoing {password}")
+
+    shell.auth_store = FailingAuthStore()  # type: ignore[assignment]
+    shell._admin_create_user("new@example.com", "supersecretpassword", "editor")
+    assert "supersecretpassword" not in shell._user_notice
+    assert "details were redacted" in shell._user_notice
+    assert shell._user_action_pending is False
+
+    shell._user_action_pending = True
+    before = shell._user_notice
+    shell._admin_reset_password(1, "anotherlongpassword")
+    assert shell._user_notice == before
+    shell._user_action_pending = False
+
+    shell._admin_reset_password(1, "short")
+    assert "minimum 12 characters" in shell._user_notice
+    shell.page_selector.value = "users"
+    assert "td-banner-error" in _display_text(shell.view)
+
+
+def test_credential_save_redacts_admin_error(tmp_path) -> None:
+    admin = FakeAdminClient()
+
+    def fail_create(body):
+        raise RuntimeError(f"echoed secret {body['payload']}")
+
+    admin.create_credential = fail_create
+    admin.rotate_credential = fail_create
+    shell = _owner_shell(tmp_path, admin)
+    shell._ds_save_credential("mycred", "My cred", "basic", '{"password": "supersecret"}')
+    assert "supersecret" not in shell._ds_notice
+    assert "details were redacted" in shell._ds_notice
+    assert shell._credential_action_pending is False
+
+
+def test_figure_publish_and_delete_pending_guards(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.settings_title.value = "Guarded figure"
+
+    real_inner = shell._publish_figure_inner
+    publish_states: list[bool] = []
+
+    def slow_inner(**kwargs):
+        publish_states.append(shell._figure_publish_pending)
+        assert shell.settings_publish is not None
+        assert shell.settings_publish.disabled is True
+        assert shell.settings_publish.label == "Publishing..."
+        # A duplicate publish during the pending window is ignored.
+        shell._publish_figure()
+        return real_inner(**kwargs)
+
+    shell._publish_figure_inner = slow_inner  # type: ignore[method-assign]
+    shell._publish_figure()
+    assert publish_states == [True]
+    assert shell._figure_publish_pending is False
+    assert shell.settings_publish is not None
+    assert shell.settings_publish.disabled is True
+    assert shell.settings_publish.label == "Published"
+
+    real_mutate = store.mutate
+    delete_states: list[bool] = []
+
+    def slow_mutate(operation):
+        delete_states.append(shell._figure_delete_pending)
+        shell.delete_selected_figure()
+        return real_mutate(operation)
+
+    store.mutate = slow_mutate  # type: ignore[method-assign]
+    shell.delete_selected_figure()
+    assert delete_states == [True]
+    assert shell._figure_delete_pending is False
+    assert "Figure deleted" in shell.notice.object
+    assert "td-banner-info" in shell.notice.object
