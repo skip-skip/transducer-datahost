@@ -7,6 +7,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import chart_sources
+
 DEFAULT_SITE_TIMEZONE = "America/New_York"
 DEFAULT_STATE_DIR = "/var/lib/transducer-dashboard"
 MIN_SECRET_LENGTH = 16
@@ -103,6 +105,8 @@ class DashboardSettings:
     request_timeout: float = 15.0
     login_rate_limit_window_seconds: int = 300
     login_rate_limit_max_attempts: int = 10
+    # Feature gate for Phase 10 observation-result charts (ticket 046).
+    chart_data_source: str = chart_sources.SOURCE_LEGACY
 
     @property
     def state_path(self) -> Path:
@@ -192,6 +196,13 @@ class DashboardSettings:
                 "DASHBOARD_ADMIN_API_URL and DASHBOARD_ADMIN_API_TOKEN must be set together"
             )
 
+        chart_data_source = os.environ.get(
+            "DASHBOARD_CHART_DATA_SOURCE", chart_sources.SOURCE_LEGACY
+        ).strip().lower()
+        if chart_data_source not in chart_sources.CHART_SOURCES:
+            allowed = ", ".join(chart_sources.CHART_SOURCES)
+            raise SettingsError(f"DASHBOARD_CHART_DATA_SOURCE must be one of {allowed}")
+
         return cls(
             read_api_url=os.environ.get("READ_API_URL", "http://read-api:8080").rstrip("/"),
             read_api_token=read_api_token,
@@ -215,4 +226,5 @@ class DashboardSettings:
             login_rate_limit_max_attempts=login_rate_limit_max_attempts,
             admin_api_url=admin_api_url,
             admin_api_token=admin_api_token,
+            chart_data_source=chart_data_source,
         )

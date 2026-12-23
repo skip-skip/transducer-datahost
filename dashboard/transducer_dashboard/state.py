@@ -27,6 +27,8 @@ from typing import Any
 
 from filelock import FileLock
 
+from . import chart_sources
+
 STATE_VERSION = 7
 STATE_FILENAME = "state.json"
 BACKUP_FILENAME = "state.json.bak"
@@ -135,6 +137,9 @@ FIGURE_KEYS = frozenset(
         # Optional: absent or null means "use the dashboard-relative window".
         "start_date",
         "end_date",
+        # Optional: observation-results chart source adapter (ticket 046).
+        "chart_source",
+        "source_filters",
     }
 )
 REQUIRED_FIGURE_KEYS = FIGURE_KEYS - {
@@ -144,6 +149,8 @@ REQUIRED_FIGURE_KEYS = FIGURE_KEYS - {
     "template_settings",
     "start_date",
     "end_date",
+    "chart_source",
+    "source_filters",
 }
 # A legend pane links to one figure in the same scene. ``hidden_channels`` names
 # the geofig legend channels (color, marker, style) the pane should leave out;
@@ -476,6 +483,14 @@ def normalize_figure(figure: dict[str, Any]) -> dict[str, Any]:
     normalized["mappings"] = mappings
     normalized["chart_settings"] = normalize_chart_settings(figure.get("chart_settings"))
     normalized["template_settings"] = normalize_template_settings(figure.get("template_settings"))
+    if "source_filters" in normalized:
+        try:
+            normalized["source_filters"] = chart_sources.normalize_source_filters(
+                normalized["source_filters"]
+            )
+        except chart_sources.ChartSourceError:
+            # Leave malformed values for _validate_figure to reject on load.
+            pass
     return normalized
 
 
@@ -578,6 +593,16 @@ def _validate_figure(figure: Any, where: str) -> None:
         validate_template_settings(figure["template_settings"], f"{where}.template_settings")
     validate_layout(figure["layout"], f"{where}.layout")
     validate_figure_date_range(figure.get("start_date"), figure.get("end_date"), where)
+    if "chart_source" in figure:
+        try:
+            chart_sources.validate_source(figure["chart_source"])
+        except chart_sources.ChartSourceError as exc:
+            raise StateError(f"{where}.chart_source is invalid: {exc}") from exc
+    if "source_filters" in figure:
+        try:
+            chart_sources.normalize_source_filters(figure["source_filters"], f"{where}.source_filters")
+        except chart_sources.ChartSourceError as exc:
+            raise StateError(str(exc)) from exc
     _non_empty_string(figure["created_at"], f"{where}.created_at")
     _non_empty_string(figure["updated_at"], f"{where}.updated_at")
 

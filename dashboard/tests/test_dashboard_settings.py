@@ -25,6 +25,7 @@ ENV_VARS = (
     "DASHBOARD_OWNER_PASSWORD_FILE",
     "DASHBOARD_ADMIN_API_URL",
     "DASHBOARD_ADMIN_API_TOKEN",
+    "DASHBOARD_CHART_DATA_SOURCE",
     "POSTGRES_HOST",
     "POSTGRES_PORT",
     "POSTGRES_DB",
@@ -235,3 +236,23 @@ def test_numeric_validation_does_not_echo_secret_values(monkeypatch: pytest.Monk
     message = str(excinfo.value)
     assert "DASHBOARD_REQUEST_TIMEOUT" in message
     assert secret not in message
+
+
+def test_chart_data_source_defaults_to_legacy_and_validates_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    clear_env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
+    monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
+
+    settings = DashboardSettings.from_env()
+    assert settings.chart_data_source == "legacy"
+
+    monkeypatch.setenv("DASHBOARD_CHART_DATA_SOURCE", "observation_results")
+    assert DashboardSettings.from_env().chart_data_source == "observation_results"
+
+    monkeypatch.setenv("DASHBOARD_CHART_DATA_SOURCE", "unknown")
+    with pytest.raises(SettingsError, match="DASHBOARD_CHART_DATA_SOURCE must be one of"):
+        DashboardSettings.from_env()

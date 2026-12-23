@@ -8,7 +8,7 @@ from typing import Any
 
 import panel as pn
 
-from . import chart_templates, scenes
+from . import chart_sources, chart_templates, scenes
 from .notifications import CardChanged
 from .state import (
     AGGREGATIONS,
@@ -128,6 +128,8 @@ class WorkspaceSettingsMixin:
             self.settings_legend_delete = None
             self.settings_legend_confirm_delete = None
             self.settings_legend_cancel_delete = None
+            self.settings_chart_source = None
+            self.settings_source_filters = {}
             objects: list[Any] = []
             warning = self._catalog_warning()
             if warning is not None:
@@ -150,9 +152,29 @@ class WorkspaceSettingsMixin:
         mappings = figure["mappings"]
         chart_settings = normalize_chart_settings(figure.get("chart_settings"))
         template_settings = figure.get("template_settings") or {}
+        observation_enabled = (
+            getattr(self.settings, "chart_data_source", chart_sources.SOURCE_LEGACY)
+            == chart_sources.SOURCE_OBSERVATION_RESULTS
+        )
+        query_source = (
+            chart_sources.validate_source(figure.get("chart_source"))
+            if observation_enabled
+            else chart_sources.SOURCE_LEGACY
+        )
+        is_observation = query_source == chart_sources.SOURCE_OBSERVATION_RESULTS
 
         message = pn.pane.HTML("", visible=False, sizing_mode="stretch_width")
         self.settings_message = message
+
+        source = None
+        if observation_enabled:
+            source = pn.widgets.Select(
+                label="Chart data source",
+                options=chart_sources.SOURCE_LABELS,
+                value=query_source,
+                sizing_mode="stretch_width",
+            )
+        self.settings_chart_source = source
 
         title = pn.widgets.TextInput(
             label="Title",
@@ -278,7 +300,9 @@ class WorkspaceSettingsMixin:
         # means "use the template default"; no literal constants are offered.
         self.settings_mapping = {}
         mapping_widgets: list[pn.widgets.Select] = []
-        for field in chart_templates.mapping_fields(self._catalog, template.value):
+        for field in chart_templates.mapping_fields(
+            self._catalog, template.value, source=query_source
+        ):
             widget = pn.widgets.Select(
                 label=field["label"],
                 options=field["options"],
@@ -288,6 +312,53 @@ class WorkspaceSettingsMixin:
             )
             self.settings_mapping[field["key"]] = widget
             mapping_widgets.append(widget)
+
+        self.settings_source_filters = {}
+        filter_widgets: list[Any] = []
+        if is_observation:
+            filters = chart_sources.normalize_source_filters(figure.get("source_filters"))
+            filter_specs: tuple[tuple[str, str, Any], ...] = (
+                ("source_type", "Observation source type", ""),
+                ("parameter", "Observation parameter", ""),
+                ("fraction_type", "Observation fraction type", ""),
+                ("detection_flag", "Observation detection flag", ""),
+                ("method", "Observation method", ""),
+                ("quality_flag", "Observation quality flag", ""),
+                ("location", "Observation location", ""),
+                ("serial", "Observation serial number", ""),
+                ("channel", "Observation channel", None),
+                ("location_id", "Observation location ID", None),
+            )
+            for field, label, default in filter_specs:
+                value = filters.get(field, default)
+                if field in {"channel", "location_id"}:
+                    widget = pn.widgets.IntInput(
+                        label=label,
+                        value=int(value) if isinstance(value, int) else None,
+                        start=0,
+                        sizing_mode="stretch_width",
+                    )
+                else:
+                    widget = pn.widgets.TextInput(
+                        label=label,
+                        value=str(value or ""),
+                        sizing_mode="stretch_width",
+                    )
+                self.settings_source_filters[field] = widget
+                filter_widgets.append(widget)
+            nondetect = pn.widgets.Checkbox(
+                label=chart_sources.NONDETECT_LABEL,
+                value=bool(filters.get("include_nondetects")),
+                sizing_mode="stretch_width",
+            )
+            self.settings_source_filters["include_nondetects"] = nondetect
+            filter_widgets.append(
+                pn.pane.HTML(
+                    f'<p class="td-muted">{html.escape(chart_sources.NONDETECT_HELP)}</p>',
+                    sizing_mode="stretch_width",
+                )
+            )
+            filter_widgets.append(nondetect)
 
         publish = pn.widgets.Button(
             label="Published",
@@ -356,6 +427,12 @@ class WorkspaceSettingsMixin:
         def on_mapping(event: Any, field: str, target: str = figure_id) -> None:
             self._on_settings_mapping_change(event, field, target)
 
+        def on_chart_source(event: Any, target: str = figure_id) -> None:
+            self._on_settings_chart_source_change(event, target)
+
+        def on_source_filter(event: Any, field: str, target: str = figure_id) -> None:
+            self._on_settings_source_filter_change(event, field, target)
+
         def on_chart_setting(event: Any, field: str, target: str = figure_id) -> None:
             self._on_settings_chart_setting_change(event, field, target)
 
@@ -400,9 +477,16 @@ class WorkspaceSettingsMixin:
         end_date.param.watch(on_end_date, "value")
         template.param.watch(on_template, "value")
         aggregation.param.watch(on_aggregation, "value")
+        if source is not None:
+            source.param.watch(on_chart_source, "value")
         for field_key, widget in self.settings_mapping.items():
             widget.param.watch(
                 lambda event, key=field_key, target=figure_id: on_mapping(event, key, target),
+                "value",
+            )
+        for field_key, widget in self.settings_source_filters.items():
+            widget.param.watch(
+                lambda event, key=field_key, target=figure_id: on_source_filter(event, key, target),
                 "value",
             )
         for field_key, widget in self.settings_template_settings.items():
@@ -418,6 +502,7 @@ class WorkspaceSettingsMixin:
         objects = [
             self._settings_heading("Figure settings"),
             title,
+            *( [source] if source is not None else [] ),
             template,
             aggregation,
             start_date,
@@ -435,6 +520,11 @@ class WorkspaceSettingsMixin:
             *template_settings_objects,
             self._settings_heading("Mappings"),
             *mapping_widgets,
+            *(
+                [self._settings_heading("Observation-result filters"), *filter_widgets]
+                if is_observation
+                else []
+            ),
             publish,
             *delete_controls,
             message,
@@ -463,6 +553,8 @@ class WorkspaceSettingsMixin:
         self.settings_template = None
         self.settings_aggregation = None
         self.settings_mapping = {}
+        self.settings_chart_source = None
+        self.settings_source_filters = {}
         self.settings_publish = None
         self.settings_delete = None
         self.settings_confirm_delete = None
@@ -757,6 +849,39 @@ class WorkspaceSettingsMixin:
         self._set_draft_field(figure_id, refresh_chart=True, mappings=mappings)
 
 
+    def _on_settings_chart_source_change(self, event: Any, figure_id: str) -> None:
+        if self._suspend_settings:
+            return
+        source = chart_sources.validate_source(event.new)
+        self._set_draft_field(figure_id, chart_source=source, source_filters={})
+        self._fill_settings()
+        self._refresh_figure_chart(figure_id)
+        self._refresh_linked_legends(figure_id)
+
+
+    def _on_settings_source_filter_change(self, event: Any, field: str, figure_id: str) -> None:
+        if self._suspend_settings:
+            return
+        stored = self._find_figure(figure_id)
+        if stored is None:
+            return
+        filters = dict(chart_sources.normalize_source_filters(
+            self._effective_figure(stored).get("source_filters")
+        ))
+        value = event.new
+        if value is None or value == "" or value is False:
+            filters.pop(field, None)
+        else:
+            filters[field] = value
+        try:
+            chart_sources.normalize_source_filters(filters)
+        except chart_sources.ChartSourceError as exc:
+            self._set_settings_message(str(exc), error=True)
+            return
+        self._set_settings_message("")
+        self._set_draft_field(figure_id, refresh_chart=True, source_filters=filters)
+
+
     def _validate_publish(self, effective: dict[str, Any]) -> str | None:
         labels = {
             "title": "Title",
@@ -775,6 +900,16 @@ class WorkspaceSettingsMixin:
             validate_mappings(effective["mappings"])
         except StateError as exc:
             return str(exc)
+        if "chart_source" in effective:
+            try:
+                chart_sources.validate_source(effective["chart_source"])
+            except chart_sources.ChartSourceError as exc:
+                return str(exc)
+        if "source_filters" in effective:
+            try:
+                chart_sources.normalize_source_filters(effective["source_filters"])
+            except chart_sources.ChartSourceError as exc:
+                return str(exc)
         try:
             validate_chart_settings(effective.get("chart_settings") or {})
             validate_template_settings(effective.get("template_settings") or {})
@@ -897,6 +1032,8 @@ class WorkspaceSettingsMixin:
                     ("end_date", 7, "End date"),
                     ("chart_settings", 8, "Chart settings"),
                     ("template_settings", 9, "Template settings"),
+                    ("chart_source", 10, "Chart data source"),
+                    ("source_filters", 11, "Observation-result filters"),
                 )
                 changed = [
                     label
@@ -920,6 +1057,8 @@ class WorkspaceSettingsMixin:
                 "template_settings",
                 "start_date",
                 "end_date",
+                "chart_source",
+                "source_filters",
             ):
                 if field in fields:
                     updates[field] = fields[field]

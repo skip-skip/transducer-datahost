@@ -11,6 +11,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from . import chart_sources
 from .state import (
     AGGREGATIONS,
     DEFAULT_AGGREGATION,
@@ -505,6 +506,8 @@ def update_figure(
     template_settings: dict[str, Any] | None = None,
     start_date: Any = _UNSET,
     end_date: Any = _UNSET,
+    chart_source: str | None = None,
+    source_filters: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     figure = get_figure(state, scene_id, figure_id)
 
@@ -554,6 +557,16 @@ def update_figure(
                 validate_template_settings(template_settings)
             )
         except StateError as exc:
+            raise SceneError(str(exc)) from exc
+    if chart_source is not None:
+        try:
+            figure["chart_source"] = chart_sources.validate_source(chart_source)
+        except chart_sources.ChartSourceError as exc:
+            raise SceneError(str(exc)) from exc
+    if source_filters is not None:
+        try:
+            figure["source_filters"] = chart_sources.normalize_source_filters(source_filters)
+        except chart_sources.ChartSourceError as exc:
             raise SceneError(str(exc)) from exc
 
     now = _now()

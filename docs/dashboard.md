@@ -576,6 +576,37 @@ Charts:
   empty figure with the title, labels, and requested range. A read API failure
   shows an inline error without breaking the rest of the scene.
 
+### Chart data sources (Phase 10 opt-in)
+
+The dashboard has an explicit chart data-source adapter with **legacy logger charts as
+the default**. `DASHBOARD_CHART_DATA_SOURCE=observation_results` enables opt-in
+observation-result figures without changing existing figures:
+
+- When enabled, the figure settings drawer shows a `Chart data source` selector
+  (`Legacy logger charts` / `Observation results`). Selecting `Observation results`
+  switches that figure's mapping options to observation columns (`ts`, `value`,
+  `parameter`, `location`, `source_type`, `method`, `fraction_type`,
+  `detection_flag`, `quality_flag`, `serial`, `channel`, `unit`) and exposes an
+  `Observation-result filters` section for those fields plus `location_id`.
+- Observation-result queries go through `ReadClient.result_points()` against
+  `GET /api/results/points` using the same normalized window, points, aggregation,
+  group-by (`Color` mapping), and whitelisted filters. Unsupported legacy fields
+  are dropped with an inline note rather than sent to the API.
+- `Include nondetects (plot at reporting limit)` maps to `include_nondetects=true`.
+  When off, only numeric measurements are plotted; when on, the API uses
+  `plot_value` for nondetect rows and the chart title states that nondetects are
+  plotted at the reporting limit.
+- Observation-result charts render client-side as a Bokeh figure so linked legend
+  cards keep working. With the feature flag off (default), a figure saved with
+  `observation_results` falls back to the legacy chart path and states why.
+
+**Migration status / remaining backend contract work:** the read API's
+`/charts/timeseries.png`, `/charts/render.png`, `/charts/render.bokeh`, and
+`/charts/legend` endpoints still render from legacy grouped points over
+`transducer.v_reading_utc`. Server-side chart/render parity for
+`observation.v_result`, VM verification, and production cutover are still required
+before switching the default data source or removing the legacy `/points` path.
+
 ### Datasets page
 
 The Datasets page replaces the scene grid with a single list of dataset rows. It
@@ -698,6 +729,7 @@ read role needs no new table grants.
 | `DASHBOARD_ADMIN_API_URL` | empty | Internal datasource admin API base URL (set for the owner API Endpoints page); must be paired with `DASHBOARD_ADMIN_API_TOKEN` |
 | `DASHBOARD_ADMIN_API_TOKEN` | required for owner API Endpoints page | Raw bearer token accepted by the admin API (not a `label:token` pair); must be paired with `DASHBOARD_ADMIN_API_URL` |
 | `READ_MAX_WINDOW_DAYS` | optional here | Read API configured max window cap; when set, dashboard window defaults/max must not exceed it (compose example keeps it aligned at 430) |
+| `DASHBOARD_CHART_DATA_SOURCE` | `legacy` | Chart data-source feature flag (`legacy` or `observation_results`); see [Chart data sources](#chart-data-sources-phase-10-opt-in) |
 
 Startup/config validation fails fast with `SettingsError` for invalid numeric values and incompatible cross-field window/admin-token contracts. Validation messages name the env vars and never include secret values. Non-fatal coherence warnings (for example insecure cookies outside local-dev assumptions, or incomplete owner bootstrap credentials) are logged at startup.
 

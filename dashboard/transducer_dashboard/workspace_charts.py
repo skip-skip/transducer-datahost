@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, cast
 
 import panel as pn
@@ -78,6 +79,93 @@ def bokeh_chart_pane(item: Any) -> Any:
     """Embed an API-rendered Bokeh ``json_item`` chart without its legend."""
 
     return bokeh_chart_view(item).pane
+
+
+def observation_chart_view(
+    points: Sequence[dict[str, Any]],
+    *,
+    title: str,
+    x_label: str,
+    y_label: str,
+    group_by: str | None = None,
+    include_nondetects: bool = False,
+) -> BokehChartView | None:
+    """Render ``/results/points`` rows as a Bokeh chart with detached legends.
+
+    The backend chart/render endpoints still read legacy logger views, so
+    observation-results mode uses this narrow client-side Bokeh path until
+    server-side parity is available. The returned view feeds the existing
+    linked-legend cards just like an API-rendered Bokeh document.
+    """
+
+    from bokeh.embed import json_item
+    from bokeh.models import ColumnDataSource, DatetimeTickFormatter, HoverTool
+    from bokeh.palettes import Category10
+    from bokeh.plotting import figure
+
+    grouped: dict[str, tuple[list[Any], list[Any]]] = {}
+    for row in points:
+        if not isinstance(row, dict):
+            continue
+        raw_ts = row.get("ts")
+        raw_value = row.get("value")
+        if raw_ts is None or raw_value is None:
+            continue
+        try:
+            ts = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+            # ``tz=local`` requests site-local naive timestamps; drop any
+            # timezone suffix so Bokeh's datetime axis has one consistent type.
+            ts = ts.replace(tzinfo=None)
+            value = float(raw_value)
+        except (ValueError, TypeError):
+            continue
+        group = str(row.get("grp") or "Results")
+        bucket = grouped.setdefault(group, ([], []))
+        bucket[0].append(ts)
+        bucket[1].append(value)
+    if not grouped:
+        return None
+
+    display_title = title
+    if include_nondetects:
+        display_title = (
+            f"{title} (nondetects plotted at reporting limit)"
+            if title
+            else "Nondetects plotted at reporting limit"
+        )
+    plot = figure(
+        title=display_title,
+        x_axis_type="datetime",
+        x_axis_label=x_label,
+        y_axis_label=y_label,
+        sizing_mode="stretch_both",
+        tools="pan,wheel_zoom,box_zoom,reset,save",
+    )
+    plot.xaxis.formatter = DatetimeTickFormatter(
+        hours="%H:%M", days="%Y-%m-%d", months="%Y-%m", years="%Y"
+    )
+    palette = Category10[10]
+    for index, (group, (timestamps, values)) in enumerate(sorted(grouped.items())):
+        source = ColumnDataSource(data={"ts": timestamps, "value": values})
+        color = palette[index % len(palette)]
+        line = plot.line(
+            "ts", "value", source=source, color=color, line_width=2, legend_label=group
+        )
+        plot.scatter(
+            "ts", "value", source=source, color=color, size=5, marker="circle", legend_label=group
+        )
+        if index == 0:
+            plot.add_tools(
+                HoverTool(
+                    renderers=[line],
+                    tooltips=[("Time", "@ts{%F %T}"), ("Value", "@value{0.###}")],
+                    formatters={"@ts": "datetime"},
+                )
+            )
+    plot.legend.title = group_by or "Results"
+    plot.legend.click_policy = "mute"
+    mapping = {"color": group_by or ""}
+    return bokeh_chart_view(json_item(plot), mapping=mapping)
 
 
 def linked_legend_figure(

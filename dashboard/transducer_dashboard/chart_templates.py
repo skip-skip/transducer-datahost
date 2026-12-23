@@ -10,7 +10,38 @@ from __future__ import annotations
 
 from typing import Any
 
+from . import chart_sources
+
 DEFAULT_TEMPLATE = "timeseries"
+
+# Columns served by /results/points (observation.v_result). These are distinct
+# from the legacy curated-view catalog columns so source-aware mapping widgets
+# only offer fields the observation adapter can actually request.
+RESULT_COLUMNS: tuple[dict[str, Any], ...] = (
+    {"key": "ts", "label": "Observed time (site local)", "types": ["datetime"]},
+    {"key": "value", "label": "Result value", "types": ["number"]},
+    {"key": "location", "label": "Location", "types": ["category"]},
+    {"key": "parameter", "label": "Parameter", "types": ["category"]},
+    {"key": "unit", "label": "Unit", "types": ["category"]},
+    {"key": "source_type", "label": "Source type", "types": ["category"]},
+    {"key": "method", "label": "Method", "types": ["category"]},
+    {"key": "fraction_type", "label": "Fraction type", "types": ["category"]},
+    {"key": "detection_flag", "label": "Detection flag", "types": ["category"]},
+    {"key": "quality_flag", "label": "Quality flag", "types": ["category"]},
+    {"key": "serial", "label": "Serial number", "types": ["category"]},
+    {"key": "channel", "label": "Channel", "types": ["category"]},
+)
+_RESULT_PREFERRED_COLUMNS = {
+    "x": ("ts",),
+    "y": ("value",),
+    "color": ("parameter", "location", "detection_flag", "source_type", "method", "unit"),
+    "marker": ("parameter", "location", "detection_flag"),
+    "style": ("parameter", "location", "detection_flag"),
+    "size": ("value",),
+    "width": ("value",),
+    "alpha": ("value",),
+    "label": ("parameter", "location"),
+}
 
 # Columns available when the read API renders from legacy grouped points.
 FALLBACK_COLUMNS: tuple[dict[str, Any], ...] = (
@@ -271,17 +302,27 @@ def template_label(catalog: dict[str, Any], key: str) -> str:
     return key.replace("_", " ").title()
 
 
-def mapping_fields(catalog: dict[str, Any], key: str) -> list[dict[str, Any]]:
+def mapping_fields(
+    catalog: dict[str, Any], key: str, *, source: str = chart_sources.SOURCE_LEGACY
+) -> list[dict[str, Any]]:
     template = catalog["templates"].get(key)
     if template is None:
         return []
+    observation = source == chart_sources.SOURCE_OBSERVATION_RESULTS
+    columns = _columns({"columns": list(RESULT_COLUMNS)}) if observation else catalog["columns"]
     fields: list[dict[str, Any]] = []
     for field in template.get("mapping", {}).get("fields") or ():
         if not isinstance(field, dict):
             continue
-        options = _field_options(field, catalog["columns"])
+        options = _field_options(field, columns)
         if not options:
             continue
+        if observation:
+            # Distinguish observation-result fields from legacy logger columns.
+            options = {
+                (f"Observation \u00b7 {label}" if label != "Template default" else label): value
+                for label, value in options.items()
+            }
         fields.append(
             {
                 "key": str(field["key"]),
@@ -295,13 +336,17 @@ def mapping_fields(catalog: dict[str, Any], key: str) -> list[dict[str, Any]]:
 
 
 def default_mapping(
-    catalog: dict[str, Any], key: str, *, current: dict[str, Any] | None = None
+    catalog: dict[str, Any],
+    key: str,
+    *,
+    current: dict[str, Any] | None = None,
+    source: str = chart_sources.SOURCE_LEGACY,
 ) -> dict[str, str]:
     """Build a usable mapping for a template, preserving compatible choices."""
 
     mapping: dict[str, str] = {}
     used: set[str] = set()
-    for field in mapping_fields(catalog, key):
+    for field in mapping_fields(catalog, key, source=source):
         field_key = field["key"]
         options = field["options"]
         candidate = (current or {}).get(field_key)
@@ -311,7 +356,11 @@ def default_mapping(
             continue
         if not field["required"]:
             continue
-        preferred = _PREFERRED_COLUMNS.get(field_key, ())
+        preferred = (
+            _RESULT_PREFERRED_COLUMNS
+            if source == chart_sources.SOURCE_OBSERVATION_RESULTS
+            else _PREFERRED_COLUMNS
+        ).get(field_key, ())
         choices = [column for column in preferred if column in options.values()]
         choices.extend(value for value in options.values() if value and value not in choices)
         value = next((column for column in choices if column not in used), "")

@@ -10,7 +10,7 @@ from typing import Any
 
 import panel as pn
 
-from . import chart_templates, scenes, time_windows
+from . import chart_sources, chart_templates, scenes, time_windows
 from .grid import (
     GRID_BACKGROUND,
     GRID_CSS,
@@ -39,7 +39,7 @@ from .state import (
     normalize_chart_settings,
     validate_figure_date_range,
 )
-from .workspace_charts import BokehChartView, linked_legend_figure
+from .workspace_charts import BokehChartView, linked_legend_figure, observation_chart_view
 from .workspace_common import (
     DRAWER_CSS,
     RAIL_CSS,
@@ -584,6 +584,13 @@ class WorkspaceScenesMixin:
             figure.get("end_date"),
             chart_settings,
             template_settings,
+            figure.get("chart_source"),
+            json.dumps(
+                figure.get("source_filters") or {},
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ),
         )
 
 
@@ -1351,8 +1358,17 @@ class WorkspaceScenesMixin:
                 )
 
 
-    def _figure_query(self, figure: dict[str, Any]) -> tuple[dict[str, Any], str, str] | str:
-        """Return the API params and window, or a message explaining a problem."""
+    def _observation_results_enabled(self) -> bool:
+        """Feature gate for observation-result charts; legacy is the default."""
+
+        return (
+            getattr(self.settings, "chart_data_source", chart_sources.SOURCE_LEGACY)
+            == chart_sources.SOURCE_OBSERVATION_RESULTS
+        )
+
+
+    def _chart_query(self, figure: dict[str, Any]) -> chart_sources.ChartQuery | str:
+        """Build the normalized chart query, or a message explaining a problem."""
 
         try:
             start_date, end_date = validate_figure_date_range(
@@ -1372,14 +1388,28 @@ class WorkspaceScenesMixin:
             start, end = time_windows.window(
                 self._default_range(), site_timezone=self.settings.site_timezone
             )
-        params: dict[str, Any] = {
-            "start": start,
-            "end": end,
-            "points": self.settings.max_points,
-            "tz": "local",
-            "aggregation": figure.get("aggregation", "mean"),
-        }
-        return params, start, end
+        return chart_sources.build_chart_query(
+            figure,
+            start=start,
+            end=end,
+            points=self.settings.max_points,
+            observation_enabled=self._observation_results_enabled(),
+        )
+
+
+    @staticmethod
+    def _with_query_notes(pane: Any, query: chart_sources.ChartQuery) -> Any:
+        if not query.unsupported:
+            return pane
+        notes = " ".join(html.escape(note) for note in query.unsupported)
+        return pn.Column(
+            pane,
+            pn.pane.HTML(
+                f'<p class="td-status td-status-warn">{notes}</p>',
+                sizing_mode="stretch_width",
+            ),
+            sizing_mode="stretch_both",
+        )
 
 
     def _template_chart_payload(self, figure: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
@@ -1418,12 +1448,49 @@ class WorkspaceScenesMixin:
         figure_id = str(figure.get("id") or "")
         # A chart re-render invalidates any legend pane built from its models.
         self._bokeh_views.pop(figure_id, None)
-        mappings = figure.get("mappings", {})
-        query = self._figure_query(figure)
+        query = self._chart_query(figure)
         if isinstance(query, str):
             return chart_placeholder(query, error=True)
-        params, start, end = query
+        start, end = query.start, query.end
 
+        if query.source == chart_sources.SOURCE_OBSERVATION_RESULTS:
+            try:
+                points = self.client.result_points(
+                    self.settings.read_api_token, **chart_sources.result_points_params(query)
+                )
+            except Exception as exc:
+                message = (
+                    exc.user_message
+                    if isinstance(exc, ReadApiError)
+                    else safe_error_text(exc, service="read API")
+                )
+                return chart_placeholder(f"Could not load chart: {message}", error=True)
+            try:
+                chart_settings = normalize_chart_settings(figure.get("chart_settings"))
+                view = observation_chart_view(
+                    points,
+                    title=chart_settings["title"] or figure["title"],
+                    x_label=figure["x_label"],
+                    y_label=figure["y_label"],
+                    group_by=query.group_by,
+                    include_nondetects=query.include_nondetects,
+                )
+            except Exception as exc:
+                return chart_placeholder(
+                    f"Could not load chart: {safe_error_text(exc, service='read API')}",
+                    error=True,
+                )
+            if view is None:
+                return self._with_query_notes(
+                    empty_chart_placeholder(figure, start, end), query
+                )
+            if figure_id:
+                self._bokeh_views[figure_id] = view
+            return self._with_query_notes(view.pane, query)
+
+        params = chart_sources.legacy_chart_params(
+            query, x_label=figure["x_label"], y_label=figure["y_label"]
+        )
         template_payload = self._template_chart_payload(figure)
         renderer = (
             template_payload[1].get("renderer", "matplotlib")
@@ -1446,15 +1513,7 @@ class WorkspaceScenesMixin:
                     self.settings.read_api_token, params=params, payload=payload
                 )
             else:
-                legacy_params = dict(params)
-                legacy_params["x"] = mappings.get("x", "ts")
-                legacy_params["y"] = mappings.get("y", "value")
-                legacy_params["x_label"] = figure["x_label"]
-                legacy_params["y_label"] = figure["y_label"]
-                color = mappings.get("color") or None
-                if color is not None:
-                    legacy_params["group_by"] = color
-                image = self.client.chart_png(self.settings.read_api_token, params=legacy_params)
+                image = self.client.chart_png(self.settings.read_api_token, params=params)
         except Exception as exc:
             message = exc.user_message if isinstance(exc, ReadApiError) else safe_error_text(exc, service="read API")
             return chart_placeholder(f"Could not load chart: {message}", error=True)
@@ -1462,7 +1521,9 @@ class WorkspaceScenesMixin:
             if document is None:
                 if figure_id:
                     self._bokeh_views[figure_id] = None
-                return empty_chart_placeholder(figure, start, end)
+                return self._with_query_notes(
+                    empty_chart_placeholder(figure, start, end), query
+                )
             _template, payload = template_payload
             try:
                 view = _bokeh_chart_view(document, mapping=payload.get("mapping") or {})
@@ -1475,10 +1536,12 @@ class WorkspaceScenesMixin:
                 )
             if figure_id:
                 self._bokeh_views[figure_id] = view
-            return view.pane
+            return self._with_query_notes(view.pane, query)
         if image is None:
-            return empty_chart_placeholder(figure, start, end)
-        return pn.pane.Image(image, sizing_mode="stretch_both")
+            return self._with_query_notes(empty_chart_placeholder(figure, start, end), query)
+        return self._with_query_notes(
+            pn.pane.Image(image, sizing_mode="stretch_both"), query
+        )
 
 
     def _legend_channels_for(self, figure: dict[str, Any]) -> tuple[str, ...]:
@@ -1497,11 +1560,15 @@ class WorkspaceScenesMixin:
         inspect = getattr(self.client, "legend_entries", None)
         if inspect is None:
             return LEGEND_CHANNELS
-        query = self._figure_query(figure)
+        query = self._chart_query(figure)
         template_payload = self._template_chart_payload(figure)
         if isinstance(query, str) or template_payload is None:
             return LEGEND_CHANNELS
-        params, _start, _end = query
+        if query.source == chart_sources.SOURCE_OBSERVATION_RESULTS:
+            return ("color",)
+        params = chart_sources.legacy_chart_params(
+            query, x_label=figure["x_label"], y_label=figure["y_label"]
+        )
         _template, payload = template_payload
         try:
             data = inspect(self.settings.read_api_token, params=params, payload=payload)
@@ -1524,10 +1591,20 @@ class WorkspaceScenesMixin:
         if stored is None:
             return chart_placeholder("The linked figure is missing.", error=True, kind="legend")
         figure = self._effective_figure(stored)
-        query = self._figure_query(figure)
+        query = self._chart_query(figure)
         if isinstance(query, str):
             return chart_placeholder(query, error=True, kind="legend")
-        params, _start, _end = query
+        if query.source == chart_sources.SOURCE_OBSERVATION_RESULTS:
+            figure_id = str(figure.get("id") or "")
+            if figure_id not in self._bokeh_views:
+                return chart_placeholder("Loading legend.", kind="legend")
+            view = self._bokeh_views[figure_id]
+            if view is None:
+                return chart_placeholder("No legend entries in this range.", kind="legend")
+            return self._linked_legend_pane(view, legend)
+        params = chart_sources.legacy_chart_params(
+            query, x_label=figure["x_label"], y_label=figure["y_label"]
+        )
 
         render_legend = getattr(self.client, "render_legend_png", None)
         template_payload = self._template_chart_payload(figure)

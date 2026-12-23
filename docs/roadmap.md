@@ -384,13 +384,16 @@ The remaining unchecked items are the manual browser checks in
 - [ ] Re-ingested logger readings cover the expected logger source records before the
   old tables are dropped.
 - [ ] Dashboard charts read `observation.v_result` through `/results/points` instead of
-  `/points`, and browser checks pass.
+  `/points`, and browser checks pass. (The opt-in adapter behind
+  `DASHBOARD_CHART_DATA_SOURCE=observation_results` is implemented; default remains legacy
+  until backend chart/render parity and VM cutover.)
 
 **Remainder of Phase 10**
 
 Re-ingest production logger files and cut over from `transducer` compatibility views,
-verify the migration on the VM, define the compatibility-view/drop sequence, and wire and
-browser-verify source-aware dashboard charts.
+verify the migration on the VM, define the compatibility-view/drop sequence, and bring
+`/charts/*` server-side rendering to observation-results parity before making
+`observation_results` the default chart source and browser-verifying source-aware charts.
 
 ## Global acceptance criteria (v1)
 
