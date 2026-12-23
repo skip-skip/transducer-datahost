@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,19 @@ def _env_int(name: str, default: int) -> int:
         raise SettingsError(f"{name} must be an integer") from exc
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise SettingsError(f"{name} must be a number") from exc
+    if not math.isfinite(value):
+        raise SettingsError(f"{name} must be a finite number")
+    return value
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
@@ -42,6 +56,27 @@ def _env_secret(name: str, *, file_env: str | None = None) -> str:
             except OSError as exc:
                 raise SettingsError(f"{file_env} could not be read: {exc}") from exc
     return os.environ.get(name, "").strip()
+
+
+def _require_positive_int(name: str, value: int, *, maximum: int | None = None) -> int:
+    if value < 1:
+        raise SettingsError(f"{name} must be a positive integer")
+    if maximum is not None and value > maximum:
+        raise SettingsError(f"{name} must be <= {maximum}")
+    return value
+
+
+def _optional_positive_int_env(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise SettingsError(f"{name} must be an integer") from exc
+    if value < 1:
+        raise SettingsError(f"{name} must be a positive integer")
+    return value
 
 
 @dataclass(frozen=True)
@@ -89,9 +124,45 @@ class DashboardSettings:
             raise SettingsError(
                 f"DASHBOARD_SECRET_KEY must be at least {MIN_SECRET_LENGTH} characters"
             )
-        max_range_days = _env_int("DASHBOARD_MAX_RANGE_DAYS", 430)
-        if max_range_days < 1:
-            raise SettingsError("DASHBOARD_MAX_RANGE_DAYS must be positive")
+
+        session_max_age = _require_positive_int(
+            "DASHBOARD_SESSION_MAX_AGE", _env_int("DASHBOARD_SESSION_MAX_AGE", 28_800)
+        )
+        default_window_days = _require_positive_int(
+            "DASHBOARD_DEFAULT_WINDOW_DAYS", _env_int("DASHBOARD_DEFAULT_WINDOW_DAYS", 7)
+        )
+        max_points = _require_positive_int(
+            "DASHBOARD_MAX_POINTS", _env_int("DASHBOARD_MAX_POINTS", 2_000)
+        )
+        max_range_days = _require_positive_int(
+            "DASHBOARD_MAX_RANGE_DAYS", _env_int("DASHBOARD_MAX_RANGE_DAYS", 430)
+        )
+        db_port = _require_positive_int("POSTGRES_PORT", _env_int("POSTGRES_PORT", 5432), maximum=65_535)
+        request_timeout = _env_float("DASHBOARD_REQUEST_TIMEOUT", 15.0)
+        if request_timeout <= 0 or request_timeout > 600:
+            raise SettingsError("DASHBOARD_REQUEST_TIMEOUT must be > 0 and <= 600 seconds")
+        login_rate_limit_window_seconds = _require_positive_int(
+            "DASHBOARD_LOGIN_RATE_WINDOW_SECONDS",
+            _env_int("DASHBOARD_LOGIN_RATE_WINDOW_SECONDS", 300),
+        )
+        login_rate_limit_max_attempts = _require_positive_int(
+            "DASHBOARD_LOGIN_RATE_MAX_ATTEMPTS",
+            _env_int("DASHBOARD_LOGIN_RATE_MAX_ATTEMPTS", 10),
+        )
+
+        if default_window_days > max_range_days:
+            raise SettingsError(
+                "DASHBOARD_DEFAULT_WINDOW_DAYS must be <= DASHBOARD_MAX_RANGE_DAYS"
+            )
+
+        read_max_window_days = _optional_positive_int_env("READ_MAX_WINDOW_DAYS")
+        if read_max_window_days is not None:
+            if default_window_days > read_max_window_days:
+                raise SettingsError(
+                    "DASHBOARD_DEFAULT_WINDOW_DAYS must be <= READ_MAX_WINDOW_DAYS"
+                )
+            if max_range_days > read_max_window_days:
+                raise SettingsError("DASHBOARD_MAX_RANGE_DAYS must be <= READ_MAX_WINDOW_DAYS")
 
         read_api_token = _env_secret("DASHBOARD_READ_API_TOKEN")
         if not read_api_token:
@@ -111,8 +182,15 @@ class DashboardSettings:
             "DASHBOARD_OWNER_PASSWORD", file_env="DASHBOARD_OWNER_PASSWORD_FILE"
         )
         owner_email = os.environ.get("DASHBOARD_OWNER_EMAIL", "").strip().lower()
+        # Owner credential pairing is validated as a startup warning in create_app()
+        # so local/dev fixtures that construct DashboardSettings directly remain usable.
+
         admin_api_token = _env_secret("DASHBOARD_ADMIN_API_TOKEN")
         admin_api_url = os.environ.get("DASHBOARD_ADMIN_API_URL", "").rstrip("/")
+        if bool(admin_api_url) != bool(admin_api_token):
+            raise SettingsError(
+                "DASHBOARD_ADMIN_API_URL and DASHBOARD_ADMIN_API_TOKEN must be set together"
+            )
 
         return cls(
             read_api_url=os.environ.get("READ_API_URL", "http://read-api:8080").rstrip("/"),
@@ -120,21 +198,21 @@ class DashboardSettings:
             secret_key=secret_key,
             state_dir=Path(os.environ.get("DASHBOARD_STATE_DIR", DEFAULT_STATE_DIR)),
             db_host=os.environ.get("POSTGRES_HOST", "127.0.0.1"),
-            db_port=_env_int("POSTGRES_PORT", 5432),
+            db_port=db_port,
             db_name=os.environ.get("POSTGRES_DB", "transducer"),
             db_user=os.environ.get("DASHBOARD_DB_USER", "transducer_dashboard"),
             db_password=db_password,
             owner_email=owner_email,
             owner_password=owner_password,
-            session_max_age=_env_int("DASHBOARD_SESSION_MAX_AGE", 28_800),
-            default_window_days=_env_int("DASHBOARD_DEFAULT_WINDOW_DAYS", 7),
-            max_points=_env_int("DASHBOARD_MAX_POINTS", 2_000),
+            session_max_age=session_max_age,
+            default_window_days=default_window_days,
+            max_points=max_points,
             max_range_days=max_range_days,
             site_timezone=os.environ.get("SITE_TIMEZONE", DEFAULT_SITE_TIMEZONE),
             cookie_secure=_env_bool("DASHBOARD_COOKIE_SECURE", True),
-            request_timeout=float(os.environ.get("DASHBOARD_REQUEST_TIMEOUT", "15")),
-            login_rate_limit_window_seconds=_env_int("DASHBOARD_LOGIN_RATE_WINDOW_SECONDS", 300),
-            login_rate_limit_max_attempts=_env_int("DASHBOARD_LOGIN_RATE_MAX_ATTEMPTS", 10),
+            request_timeout=request_timeout,
+            login_rate_limit_window_seconds=login_rate_limit_window_seconds,
+            login_rate_limit_max_attempts=login_rate_limit_max_attempts,
             admin_api_url=admin_api_url,
             admin_api_token=admin_api_token,
         )

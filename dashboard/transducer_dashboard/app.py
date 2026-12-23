@@ -8,12 +8,15 @@ Dashboard UI state is stored as JSON on a Docker volume.
 from __future__ import annotations
 
 import html
+import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from panel.io.fastapi import add_applications
+
+logger = logging.getLogger(__name__)
 
 from .admin_client import AdminClient
 from .auth import (
@@ -108,6 +111,19 @@ def _dashboard_url(request: Request) -> str:
     return f"{root_path}/"
 
 
+def _startup_config_warnings(settings: DashboardSettings) -> list[str]:
+    warnings: list[str] = []
+    if not settings.cookie_secure:
+        warnings.append(
+            "DASHBOARD_COOKIE_SECURE is false; use HTTPS and DASHBOARD_COOKIE_SECURE=true outside local development"
+        )
+    if bool(settings.owner_email) != bool(settings.owner_password):
+        warnings.append(
+            "DASHBOARD_OWNER_EMAIL and DASHBOARD_OWNER_PASSWORD should both be set for owner bootstrap"
+        )
+    return warnings
+
+
 def create_app(
     settings: DashboardSettings | None = None,
     read_client: ReadClient | None = None,
@@ -115,6 +131,8 @@ def create_app(
     admin_client: AdminClient | None = None,
 ) -> FastAPI:
     settings = settings or DashboardSettings.from_env()
+    for message in _startup_config_warnings(settings):
+        logger.warning("Dashboard config warning: %s", message)
     client = read_client or ReadClient(settings.read_api_url, timeout=settings.request_timeout)
     store = StateStore(settings.state_dir)
     store.ensure()

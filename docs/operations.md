@@ -582,6 +582,8 @@ backlog, so a missed or broken upload surfaces without checking by hand.
 |---|---|---|
 | `transducer-dashboard` unhealthy, log shows `state has unknown keys` | Legacy state file | See [dashboard.md](dashboard.md#state-load-failures); current release archives it automatically |
 | Dashboard login loops or cookies are rejected | `DASHBOARD_SECRET_KEY` changed or `DASHBOARD_COOKIE_SECURE` wrong for plain HTTP | Recreate the dashboard; use HTTPS except for local development |
+| `transducer-dashboard` fails at startup with a `SettingsError` naming env vars | Invalid numeric setting or incompatible window / admin-token contract | Check `.env` against [dashboard.md](dashboard.md#6-configuration); align `DASHBOARD_MAX_RANGE_DAYS` with `READ_MAX_WINDOW_DAYS` and pair `DASHBOARD_ADMIN_API_URL` with `DASHBOARD_ADMIN_API_TOKEN`; error messages name env vars but never print secrets |
+| Startup warning about insecure cookies or incomplete owner bootstrap | `DASHBOARD_COOKIE_SECURE=false` or only one of `DASHBOARD_OWNER_EMAIL` / `DASHBOARD_OWNER_PASSWORD` set | Set both owner variables and enable secure cookies outside local HTTP development |
 | `pg_isready` fails after a restart | Database still initializing or wrong admin password | `docker compose logs db`; check `.env` |
 | Ingest API returns 503 on `/health` | Database unavailable or worker heartbeat stale | Check `db` and `ingest-worker` logs; run the healthcheck |
 | Uploads return 401 | Token rotated or missing on the upload host | Update `INGEST_API_TOKEN`; confirm it is in `INGEST_API_TOKENS` |

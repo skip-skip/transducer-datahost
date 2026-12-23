@@ -683,17 +683,23 @@ read role needs no new table grants.
 | Variable | Default | Purpose |
 |---|---|---|
 | `READ_API_URL` | `http://read-api:8080` | Internal read API base URL |
+| `DASHBOARD_READ_API_TOKEN` | required | Server-side read API token used by the dashboard (canonical name; `READ_API_TOKEN` is accepted for back-compat only) |
 | `DASHBOARD_SECRET_KEY` | required | Signs the session cookie; at least 16 characters |
 | `DASHBOARD_STATE_DIR` | `/var/lib/transducer-dashboard` | State directory |
-| `DASHBOARD_SESSION_MAX_AGE` | `28800` | Session lifetime (seconds) |
-| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Fallback window for figures without dates (new figures default to the past 30 days) |
-| `DASHBOARD_MAX_RANGE_DAYS` | `430` | Maximum stored figure date span |
-| `DASHBOARD_MAX_POINTS` | `2000` | Chart point cap per figure |
+| `DASHBOARD_SESSION_MAX_AGE` | `28800` | Session lifetime (seconds); must be a positive integer |
+| `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Fallback window for figures without dates (new figures default to the past 30 days); must be a positive integer and <= `DASHBOARD_MAX_RANGE_DAYS` |
+| `DASHBOARD_MAX_RANGE_DAYS` | `430` | Maximum stored figure date span; must be a positive integer and <= `READ_MAX_WINDOW_DAYS` when that read API cap is configured |
+| `DASHBOARD_MAX_POINTS` | `2000` | Chart point cap per figure; must be a positive integer |
 | `DASHBOARD_COOKIE_SECURE` | `true` | `false` only for local HTTP development |
-| `DASHBOARD_REQUEST_TIMEOUT` | `15` | Read API timeout (seconds) |
+| `DASHBOARD_REQUEST_TIMEOUT` | `15` | Read/admin API timeout (seconds); must be > 0 and <= 600 |
+| `DASHBOARD_LOGIN_RATE_WINDOW_SECONDS` | `300` | Login rate-limit window (seconds); must be a positive integer |
+| `DASHBOARD_LOGIN_RATE_MAX_ATTEMPTS` | `10` | Failed login attempts allowed per window/key; must be a positive integer |
 | `SITE_TIMEZONE` | `America/New_York` | Chart window calculation and hover time zone |
-| `DASHBOARD_ADMIN_API_URL` | empty | Internal datasource admin API base URL (set for the owner API Endpoints page) |
-| `DASHBOARD_ADMIN_API_TOKEN` | required for owner API Endpoints page | Raw bearer token accepted by the admin API (not a `label:token` pair) |
+| `DASHBOARD_ADMIN_API_URL` | empty | Internal datasource admin API base URL (set for the owner API Endpoints page); must be paired with `DASHBOARD_ADMIN_API_TOKEN` |
+| `DASHBOARD_ADMIN_API_TOKEN` | required for owner API Endpoints page | Raw bearer token accepted by the admin API (not a `label:token` pair); must be paired with `DASHBOARD_ADMIN_API_URL` |
+| `READ_MAX_WINDOW_DAYS` | optional here | Read API configured max window cap; when set, dashboard window defaults/max must not exceed it (compose example keeps it aligned at 430) |
+
+Startup/config validation fails fast with `SettingsError` for invalid numeric values and incompatible cross-field window/admin-token contracts. Validation messages name the env vars and never include secret values. Non-fatal coherence warnings (for example insecure cookies outside local-dev assumptions, or incomplete owner bootstrap credentials) are logged at startup.
 
 ## 7. Operations
 

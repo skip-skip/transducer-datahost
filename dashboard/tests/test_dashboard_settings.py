@@ -12,14 +12,19 @@ ENV_VARS = (
     "DASHBOARD_DEFAULT_WINDOW_DAYS",
     "DASHBOARD_MAX_POINTS",
     "DASHBOARD_MAX_RANGE_DAYS",
+    "READ_MAX_WINDOW_DAYS",
     "SITE_TIMEZONE",
     "DASHBOARD_COOKIE_SECURE",
     "DASHBOARD_REQUEST_TIMEOUT",
+    "DASHBOARD_LOGIN_RATE_WINDOW_SECONDS",
+    "DASHBOARD_LOGIN_RATE_MAX_ATTEMPTS",
     "DASHBOARD_DB_PASSWORD",
     "DASHBOARD_DB_PASSWORD_FILE",
     "DASHBOARD_OWNER_EMAIL",
     "DASHBOARD_OWNER_PASSWORD",
     "DASHBOARD_OWNER_PASSWORD_FILE",
+    "DASHBOARD_ADMIN_API_URL",
+    "DASHBOARD_ADMIN_API_TOKEN",
     "POSTGRES_HOST",
     "POSTGRES_PORT",
     "POSTGRES_DB",
@@ -105,5 +110,128 @@ def test_max_range_days_must_be_positive(monkeypatch: pytest.MonkeyPatch, tmp_pa
     monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("DASHBOARD_MAX_RANGE_DAYS", "0")
 
-    with pytest.raises(SettingsError, match="DASHBOARD_MAX_RANGE_DAYS"):
+    with pytest.raises(SettingsError, match="DASHBOARD_MAX_RANGE_DAYS must be a positive integer"):
         DashboardSettings.from_env()
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "match"),
+    [
+        ("DASHBOARD_SESSION_MAX_AGE", "0", "DASHBOARD_SESSION_MAX_AGE must be a positive integer"),
+        ("DASHBOARD_SESSION_MAX_AGE", "nope", "DASHBOARD_SESSION_MAX_AGE must be an integer"),
+        ("DASHBOARD_DEFAULT_WINDOW_DAYS", "-1", "DASHBOARD_DEFAULT_WINDOW_DAYS must be a positive integer"),
+        ("DASHBOARD_MAX_POINTS", "0", "DASHBOARD_MAX_POINTS must be a positive integer"),
+        ("DASHBOARD_MAX_RANGE_DAYS", "NaN-ish", "DASHBOARD_MAX_RANGE_DAYS must be an integer"),
+        ("POSTGRES_PORT", "70000", "POSTGRES_PORT must be <= 65535"),
+        ("DASHBOARD_REQUEST_TIMEOUT", "nan", "DASHBOARD_REQUEST_TIMEOUT must be a finite number"),
+        ("DASHBOARD_REQUEST_TIMEOUT", "0", "DASHBOARD_REQUEST_TIMEOUT must be > 0 and <= 600 seconds"),
+        ("DASHBOARD_REQUEST_TIMEOUT", "601", "DASHBOARD_REQUEST_TIMEOUT must be > 0 and <= 600 seconds"),
+        ("DASHBOARD_LOGIN_RATE_WINDOW_SECONDS", "0", "DASHBOARD_LOGIN_RATE_WINDOW_SECONDS must be a positive integer"),
+        ("DASHBOARD_LOGIN_RATE_MAX_ATTEMPTS", "-2", "DASHBOARD_LOGIN_RATE_MAX_ATTEMPTS must be a positive integer"),
+    ],
+)
+def test_invalid_numeric_settings_fail_fast(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, name: str, value: str, match: str
+) -> None:
+    clear_env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
+    monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(SettingsError, match=match):
+        DashboardSettings.from_env()
+
+
+def test_default_window_cannot_exceed_max_range(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    clear_env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
+    monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("DASHBOARD_DEFAULT_WINDOW_DAYS", "31")
+    monkeypatch.setenv("DASHBOARD_MAX_RANGE_DAYS", "30")
+
+    with pytest.raises(SettingsError, match="DASHBOARD_DEFAULT_WINDOW_DAYS must be <= DASHBOARD_MAX_RANGE_DAYS"):
+        DashboardSettings.from_env()
+
+
+def test_dashboard_window_cannot_exceed_read_api_window(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    clear_env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
+    monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("DASHBOARD_MAX_RANGE_DAYS", "500")
+    monkeypatch.setenv("READ_MAX_WINDOW_DAYS", "430")
+
+    with pytest.raises(SettingsError, match="DASHBOARD_MAX_RANGE_DAYS must be <= READ_MAX_WINDOW_DAYS"):
+        DashboardSettings.from_env()
+
+
+def test_default_window_cannot_exceed_read_api_window(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    clear_env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
+    monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("DASHBOARD_DEFAULT_WINDOW_DAYS", "45")
+    monkeypatch.setenv("DASHBOARD_MAX_RANGE_DAYS", "90")
+    monkeypatch.setenv("READ_MAX_WINDOW_DAYS", "30")
+
+    with pytest.raises(SettingsError, match="DASHBOARD_DEFAULT_WINDOW_DAYS must be <= READ_MAX_WINDOW_DAYS"):
+        DashboardSettings.from_env()
+
+
+def test_invalid_read_max_window_days_fails_clearly(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    clear_env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
+    monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("READ_MAX_WINDOW_DAYS", "oops")
+
+    with pytest.raises(SettingsError, match="READ_MAX_WINDOW_DAYS must be an integer"):
+        DashboardSettings.from_env()
+
+
+def test_admin_api_url_and_token_must_be_set_together(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    clear_env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
+    monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("DASHBOARD_ADMIN_API_URL", "http://datasource-admin:8080")
+
+    with pytest.raises(SettingsError, match="DASHBOARD_ADMIN_API_URL and DASHBOARD_ADMIN_API_TOKEN must be set together"):
+        DashboardSettings.from_env()
+
+
+def test_admin_token_without_url_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    clear_env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", "dashboard:read-token")
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
+    monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("DASHBOARD_ADMIN_API_TOKEN", "dashboard-admin:token")
+
+    with pytest.raises(SettingsError, match="DASHBOARD_ADMIN_API_URL and DASHBOARD_ADMIN_API_TOKEN must be set together"):
+        DashboardSettings.from_env()
+
+
+def test_numeric_validation_does_not_echo_secret_values(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    clear_env(monkeypatch)
+    secret = "super-secret-dashboard-token"
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_READ_API_TOKEN", secret)
+    monkeypatch.setenv("DASHBOARD_DB_PASSWORD", "db-pass")
+    monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("DASHBOARD_REQUEST_TIMEOUT", "nan")
+
+    with pytest.raises(SettingsError) as excinfo:
+        DashboardSettings.from_env()
+
+    message = str(excinfo.value)
+    assert "DASHBOARD_REQUEST_TIMEOUT" in message
+    assert secret not in message
