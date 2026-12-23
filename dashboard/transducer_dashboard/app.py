@@ -8,6 +8,7 @@ Dashboard UI state is stored as JSON on a Docker volume.
 from __future__ import annotations
 
 import html
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Form, Request
@@ -134,12 +135,32 @@ def create_app(
     )
     change_broker = ChangeBroker()
 
+    def _close_http_clients() -> None:
+        """Release long-lived HTTP connection pools on ASGI shutdown."""
+
+        for candidate in (client, admin_client):
+            close = getattr(candidate, "close", None)
+            if not callable(close):
+                continue
+            try:
+                close()
+            except Exception:
+                pass
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            _close_http_clients()
+
     app = FastAPI(
         title="Transducer dashboard",
         version="2.0.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=_lifespan,
     )
 
     add_applications(

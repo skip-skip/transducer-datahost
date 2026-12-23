@@ -27,6 +27,7 @@ from .notifications import (
     LayoutChanged,
     SceneDeleted,
 )
+from .api_errors import safe_error_text
 from .read_client import ReadApiError
 from .state import (
     GRID_COLUMNS,
@@ -78,7 +79,7 @@ class WorkspaceScenesMixin:
         try:
             self._state, _ = self.store.mutate(operation)
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
 
         self._selected_scene_id = scene_id
@@ -113,7 +114,7 @@ class WorkspaceScenesMixin:
         try:
             self._state, scene = self.store.mutate(operation)
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return None
 
         self._selected_scene_id = scene["id"]
@@ -168,7 +169,7 @@ class WorkspaceScenesMixin:
         try:
             self._state, next_id = self.store.mutate(operation)
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
 
         self._selected_scene_id = next_id
@@ -215,7 +216,7 @@ class WorkspaceScenesMixin:
         try:
             self._state, _ = self.store.mutate(operation)
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
 
         self._selected_figure_id = figure_id
@@ -242,7 +243,7 @@ class WorkspaceScenesMixin:
         try:
             self._state, _ = self.store.mutate(operation)
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
 
         self._selected_figure_id = None
@@ -292,7 +293,7 @@ class WorkspaceScenesMixin:
         try:
             self._state, figure = self.store.mutate(operation)
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return None
 
         self._refresh_after_create("figure", figure)
@@ -352,7 +353,7 @@ class WorkspaceScenesMixin:
         try:
             self._state, figure = self.store.mutate(operation)
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return None
 
         self._refresh_after_create("figure", figure)
@@ -378,7 +379,7 @@ class WorkspaceScenesMixin:
         try:
             self._state, legend = self.store.mutate(operation)
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return None
 
         self._refresh_after_create("legend", legend)
@@ -523,7 +524,7 @@ class WorkspaceScenesMixin:
                 lambda data: scenes.update_layout(data, scene_id, layouts)
             )
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
 
         self._publish_change(
@@ -712,12 +713,36 @@ class WorkspaceScenesMixin:
             button.disabled = True
 
 
+    def _set_figure_chart(self, card: FigureCard, figure: dict[str, Any]) -> None:
+        """Render one figure card, adding a per-card retry button on failure."""
+
+        figure_id = str(figure.get("id") or "")
+        chart = self._render_chart(figure)
+        retry = None
+        if isinstance(chart, pn.pane.HTML):
+            if "figure-chart-error" in str(getattr(chart, "object", "") or ""):
+                retry = lambda: self._refresh_figure_chart(figure_id)
+        card.set_chart(chart, retry=retry)
+
+
+    def _set_legend_chart(self, card: LegendCard, legend: dict[str, Any]) -> None:
+        """Render one legend card, adding a per-card retry button on failure."""
+
+        legend_id = str(legend.get("id") or "")
+        chart = self._render_legend(legend)
+        retry = None
+        if isinstance(chart, pn.pane.HTML):
+            if "legend-chart-error" in str(getattr(chart, "object", "") or ""):
+                retry = lambda: self._refresh_legend_chart(legend_id)
+        card.set_chart(chart, retry=retry)
+
+
     def _refresh_figure_chart(self, figure_id: str) -> None:
         card = self._figure_cards.get(figure_id)
         stored = self._find_figure(figure_id)
         if card is None or stored is None:
             return
-        card.set_chart(self._render_chart(self._effective_figure(stored)))
+        self._set_figure_chart(card, self._effective_figure(stored))
 
 
     def _refresh_linked_legends(self, figure_id: str) -> None:
@@ -734,7 +759,7 @@ class WorkspaceScenesMixin:
         legend = self._find_legend(legend_id)
         if card is None or legend is None:
             return
-        card.set_chart(self._render_legend(legend))
+        self._set_legend_chart(card, legend)
 
 
     def _prune_drafts(self) -> None:
@@ -1010,7 +1035,7 @@ class WorkspaceScenesMixin:
             return
         effective = self._effective_figure(stored)
         card.set_title(self._figure_title(effective))
-        card.set_chart(self._render_chart(effective))
+        self._set_figure_chart(card, effective)
         self._refresh_linked_legends(figure_id)
         if figure_id in self._drafts:
             self._notify(
@@ -1297,12 +1322,33 @@ class WorkspaceScenesMixin:
             card = self._figure_cards.get(figure["id"])
             if card is None:
                 continue
-            card.set_chart(self._render_chart(self._effective_figure(figure)))
+            try:
+                self._set_figure_chart(card, self._effective_figure(figure))
+            except Exception as exc:
+                fid = figure["id"]
+                card.set_chart(
+                    chart_placeholder(
+                        f"Could not load chart: {safe_error_text(exc, service='read API')}",
+                        error=True,
+                    ),
+                    retry=lambda fid=fid: self._refresh_figure_chart(fid),
+                )
         for legend in scene.get("legends", []):
             legend_card = self._legend_cards.get(legend["id"])
             if legend_card is None:
                 continue
-            legend_card.set_chart(self._render_legend(legend))
+            try:
+                self._set_legend_chart(legend_card, legend)
+            except Exception as exc:
+                lid = legend["id"]
+                legend_card.set_chart(
+                    chart_placeholder(
+                        f"Could not load legend: {safe_error_text(exc, service='read API')}",
+                        error=True,
+                        kind="legend",
+                    ),
+                    retry=lambda lid=lid: self._refresh_legend_chart(lid),
+                )
 
 
     def _figure_query(self, figure: dict[str, Any]) -> tuple[dict[str, Any], str, str] | str:
@@ -1409,8 +1455,9 @@ class WorkspaceScenesMixin:
                 if color is not None:
                     legacy_params["group_by"] = color
                 image = self.client.chart_png(self.settings.read_api_token, params=legacy_params)
-        except ReadApiError as exc:
-            return chart_placeholder(f"Could not load chart: {exc.detail}", error=True)
+        except Exception as exc:
+            message = exc.user_message if isinstance(exc, ReadApiError) else safe_error_text(exc, service="read API")
+            return chart_placeholder(f"Could not load chart: {message}", error=True)
         if renderer == "bokeh" and render_bokeh is not None and template_payload:
             if document is None:
                 if figure_id:
@@ -1419,10 +1466,13 @@ class WorkspaceScenesMixin:
             _template, payload = template_payload
             try:
                 view = _bokeh_chart_view(document, mapping=payload.get("mapping") or {})
-            except (TypeError, ValueError) as exc:
+            except Exception as exc:
                 if figure_id:
                     self._bokeh_views[figure_id] = None
-                return chart_placeholder(f"Could not load chart: {exc}", error=True)
+                return chart_placeholder(
+                    f"Could not load chart: {safe_error_text(exc, service='read API')}",
+                    error=True,
+                )
             if figure_id:
                 self._bokeh_views[figure_id] = view
             return view.pane
@@ -1510,9 +1560,10 @@ class WorkspaceScenesMixin:
         payload["hidden_channels"] = list(legend.get("hidden_channels") or [])
         try:
             image = render_legend(self.settings.read_api_token, params=params, payload=payload)
-        except ReadApiError as exc:
+        except Exception as exc:
+            message = exc.user_message if isinstance(exc, ReadApiError) else safe_error_text(exc, service="read API")
             return chart_placeholder(
-                f"Could not load legend: {exc.detail}",
+                f"Could not load legend: {message}",
                 error=True,
                 kind="legend",
             )
@@ -1526,9 +1577,9 @@ class WorkspaceScenesMixin:
 
         try:
             host = linked_legend_figure(view, hidden_channels=legend.get("hidden_channels") or [])
-        except (AttributeError, TypeError, ValueError) as exc:
+        except Exception as exc:
             return chart_placeholder(
-                f"Could not load legend: {exc}",
+                f"Could not load legend: {safe_error_text(exc, service='read API')}",
                 error=True,
                 kind="legend",
             )

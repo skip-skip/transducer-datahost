@@ -14,8 +14,9 @@ from typing import Any
 
 import panel as pn
 
-from . import scenes
+from . import datasets, scenes
 from . import ui_tokens as ui
+from .api_errors import safe_error_text
 from .auth import CSRF_COOKIE_NAME, CSRF_FORM_FIELD, LOGIN_ROUTE, LOGOUT_ROUTE
 from .notifications import ChangeEvent
 from .state import (
@@ -24,9 +25,24 @@ from .state import (
     PAGE_DATASOURCES,
     PAGE_USERS,
     PAGES,
+    StateError,
 )
 
 RAIL_TAB_WIDTH = 44
+
+
+def retry_button(label: str, callback: Any) -> pn.widgets.Button:
+    """Build a small consistent retry control for a failed section/card."""
+
+    button = pn.widgets.Button(
+        label=label,
+        button_type=ui.BUTTON_SECONDARY,
+        width=110,
+        margin=(4, 0, 0, 0),
+        css_classes=["td-retry-button"],
+    )
+    button.on_click(lambda _event: callback())
+    return button
 
 
 DRAWER_WIDTH = 340
@@ -456,17 +472,51 @@ class WorkspaceCommonMixin:
         self.notice.visible = False
 
 
-    def _recover(self, message: str) -> None:
-        """Reload the latest state after a failed operation and show the error."""
+    def _recover(
+        self,
+        message: str,
+        *,
+        exc: BaseException | None = None,
+        reload: bool | None = None,
+    ) -> None:
+        """Show a scoped error without losing selection, drafts, or other cards.
 
-        previous = self._selected_scene_id
-        self._state = self.store.load()
-        self._selected_scene_id = self._resolve_scene(previous)
-        self._selected_figure_id = None
-        self._selected_legend_id = None
-        self._delete_confirm = False
+        A full state reload is reserved for true state conflicts/corruption
+        (``StateError`` or explicit ``reload=True``). Ordinary domain errors
+        keep all unaffected workspace context; selections are adjusted only if
+        the selected object no longer exists.
+        """
+
+        should_reload = isinstance(exc, StateError) if reload is None else reload
+        if should_reload:
+            previous = self._selected_scene_id
+            self._state = self.store.load()
+            self._selected_scene_id = self._resolve_scene(previous)
+            self._selected_figure_id = None
+            self._selected_legend_id = None
+            self._delete_confirm = False
+            self._notify(message, error=True)
+            self.refresh()
+            return
+
+        selection_changed = False
+        if (
+            self._selected_scene_id is not None
+            and scenes.find_scene(self._state, self._selected_scene_id) is None
+        ):
+            self._selected_scene_id = self._resolve_scene(None)
+            self._selected_figure_id = None
+            self._selected_legend_id = None
+            selection_changed = True
+        if (
+            self._selected_dataset_id is not None
+            and datasets.find_dataset(self._state, self._selected_dataset_id) is None
+        ):
+            self._selected_dataset_id = None
+            selection_changed = True
         self._notify(message, error=True)
-        self.refresh()
+        if selection_changed:
+            self.refresh()
 
 
     def _publish_change(self, event: ChangeEvent) -> None:

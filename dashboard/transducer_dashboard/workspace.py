@@ -30,6 +30,7 @@ from . import chart_templates, datasets, scenes
 from .auth import Session
 from .grid import FigureCard, LegendCard, SceneGrid
 from .notifications import ChangeBroker
+from .api_errors import safe_error_text
 from .read_client import ReadApiError, ReadClient
 from .settings import DashboardSettings
 from .state import (
@@ -470,10 +471,18 @@ class DashboardShell(
             self._catalog_error = None
         except ReadApiError as exc:
             self._catalog = chart_templates.fallback_catalog()
-            self._catalog_error = f"read API error {exc.status_code}: {exc.detail}"
+            if exc.safe_detail:
+                from .api_errors import sanitize_detail
+
+                safe = sanitize_detail(exc.detail)
+                self._catalog_error = (
+                    f"read API error {exc.status_code}: {safe}" if safe else exc.user_message
+                )
+            else:
+                self._catalog_error = exc.user_message
         except (chart_templates.CatalogError, TypeError, ValueError) as exc:
             self._catalog = chart_templates.fallback_catalog()
-            self._catalog_error = str(exc) or exc.__class__.__name__
+            self._catalog_error = safe_error_text(exc, service="read API")
 
 
     def _resolve_scene(self, stored: str | None) -> str | None:

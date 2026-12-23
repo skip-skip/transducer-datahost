@@ -18,6 +18,7 @@ from transducer_dashboard.state import (
     GRID_ROW_HEIGHT,
     GRID_ROWS,
     GRID_WIDTH,
+    StateError,
     StateStore,
 )
 from transducer_dashboard.workspace import (
@@ -1627,11 +1628,10 @@ def test_settings_warns_when_the_catalog_is_unavailable(tmp_path) -> None:
     shell.create_scene()
     shell.create_figure(0, 0)
 
-    text = "\n".join(
-        getattr(obj, "object", "") for obj in shell.settings_body.objects
-    )
+    text = _all_text(shell.settings_body)
     assert "Chart template catalog unavailable" in text
-    assert "read API error 503: template catalog is unavailable" in text
+    assert "HTTP 503" in text
+    assert "Retry catalog" in text
 
 
 def test_a_new_figure_starts_with_the_past_month(tmp_path, monkeypatch) -> None:
@@ -2492,7 +2492,7 @@ def test_a_failed_chart_load_does_not_break_the_scene(tmp_path, monkeypatch) -> 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.HTML)
     assert "Could not load chart" in chart.object
-    assert "read API is unreachable" in chart.object
+    assert "HTTP 502" in chart.object
     assert figure["id"] in shell.figure_cards
 
 
@@ -5296,3 +5296,142 @@ def test_datasource_and_dataset_mutations_reject_invalidated_session(tmp_path) -
     assert stored is not None
     assert stored.get("name") == "Protected dataset"
     assert any("session is no longer valid" in t.lower() for t in _pane_texts(shell.view))
+
+
+def test_partial_chart_failure_is_isolated_with_retry(tmp_path, monkeypatch) -> None:
+    shell, _ = make_shell(tmp_path)
+    shell.create_scene()
+    first = shell.create_figure(0, 0)
+    second = shell.create_figure(3, 0)
+    assert first is not None and second is not None
+    original = shell.client.chart_png
+    calls = {"n": 0}
+
+    def chart_png(token, *, params):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ReadApiError(502, "read API is unreachable", category="unreachable")
+        return original(token, params=params)
+
+    monkeypatch.setattr(shell.client, "chart_png", chart_png)
+    shell.load_charts(shell.selected_scene_id)  # type: ignore[arg-type]
+
+    first_card = shell.figure_cards[first["id"]]
+    second_card = shell.figure_cards[second["id"]]
+    assert isinstance(first_card.chart, pn.pane.HTML)
+    assert "Could not load chart" in first_card.chart.object
+    assert "HTTP 502" in first_card.chart.object
+    assert first_card.retry_button is not None
+    assert isinstance(second_card.chart, pn.pane.Image)
+    assert second_card.retry_button is None
+    assert shell.selected_figure_id == second["id"]
+
+    # Retry should reload only that card; make next call succeed.
+    first_card.retry_button.clicks += 1
+    assert isinstance(first_card.chart, pn.pane.Image)
+    assert shell.selected_figure_id == second["id"]
+
+
+def test_catalog_failure_retry_preserves_selection_and_draft(tmp_path) -> None:
+    client = FakeReadClient(catalog_error=True)
+    shell, _ = make_shell(tmp_path, client=client)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.select_figure(figure["id"])
+    shell.settings_title.value = "Unpublished draft"
+
+    text = _all_text(shell.settings_body)
+    assert "Chart template catalog unavailable" in text
+    assert "Retry catalog" in text
+
+    client.catalog_error = False
+    shell._retry_catalog()
+    assert "Chart template catalog unavailable" not in _all_text(shell.settings_body)
+    assert shell.selected_figure_id == figure["id"]
+    assert shell.settings_title.value == "Unpublished draft"
+
+
+def test_scoped_recovery_keeps_selection_and_draft_for_domain_errors(tmp_path, monkeypatch) -> None:
+    shell, store = make_shell(tmp_path)
+    shell.create_scene()
+    figure = shell.create_figure(0, 0)
+    assert figure is not None
+    shell.select_figure(figure["id"])
+    shell.settings_title.value = "Unpublished draft"
+
+    shell._recover("duplicate title", exc=scenes.SceneError("duplicate title"))
+    assert shell.selected_figure_id == figure["id"]
+    assert shell.settings_title.value == "Unpublished draft"
+    assert "duplicate title" in shell.notice.object
+
+    loads: list[int] = []
+    real_load = store.load
+
+    def tracked_load():
+        loads.append(1)
+        return real_load()
+
+    monkeypatch.setattr(store, "load", tracked_load)
+    shell._recover("state conflict", exc=StateError("state conflict"))
+    assert loads == [1]
+    assert shell.selected_figure_id is None
+    assert "state conflict" in shell.notice.object
+
+
+def test_export_probe_failure_offers_retry_and_redacts_details(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path, label="alice")
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Retry export")
+    assert ds is not None
+
+    def set_ops(data):
+        datasets.get_dataset(data, ds["id"])["operations"] = [
+            datasets.make_date_range("ts", start="2026-01-01T00:00:00", end="2026-01-31T00:00:00"),
+        ]
+
+    shell.store.mutate(set_ops)
+    shell._state = shell.store.load()
+    shell.client.readings = lambda token, **params: (_ for _ in ()).throw(  # type: ignore[attr-defined]
+        ReadApiError(
+            401,
+            "invalid token Bearer super-secret-value",
+            category="unauthorized",
+            safe_detail=False,
+        )
+    )
+
+    row = shell._render_dataset_row(datasets.get_dataset(shell._state, ds["id"]))
+    widgets = shell._dataset_export_widgets[ds["id"]]
+    assert "Export unavailable" in widgets["status"].object
+    assert "HTTP 401" in widgets["status"].object
+    assert "super-secret-value" not in _all_text(row)
+    export_column = row.objects[4]
+    retry = next(obj for obj in export_column.objects if getattr(obj, "label", None) == "Retry check")
+
+    shell.client.readings = lambda token, **params: {"data": [{"ts": "2026-01-02T00:00:00", "value": 1.0}]}  # type: ignore[attr-defined]
+    retry.clicks += 1
+    assert widgets["button"].disabled is False
+    assert "Export ready" in widgets["status"].object
+
+
+def test_datasource_list_failure_offers_retry_without_clearing_context(tmp_path) -> None:
+    from transducer_dashboard.admin_client import AdminApiError
+
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    original = admin.list_datasources
+
+    def fail(*args, **kwargs):
+        raise AdminApiError(502, "admin API is unreachable", category="unreachable", safe_detail=False)
+
+    admin.list_datasources = fail  # type: ignore[method-assign]
+    shell.page_selector.value = "datasources"
+    text = _all_text(shell.view)
+    assert "Failed to load datasources" in text
+    assert "Retry" in text
+
+    admin.list_datasources = original  # type: ignore[method-assign]
+    shell._ds_retry_load()
+    assert "API Endpoints" in _all_text(shell.view)
+    assert "Failed to load datasources" not in _all_text(shell.view)

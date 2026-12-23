@@ -299,8 +299,20 @@ class FigureCard(pn.Column):
     def set_title(self, title: str) -> None:
         self.ribbon.label = title
 
-    def set_chart(self, chart: Any) -> None:
-        self.objects = [self.ribbon, chart]
+    def set_chart(self, chart: Any, *, retry: Callable[[], None] | None = None) -> None:
+        objects: list[Any] = [self.ribbon, chart]
+        self.retry_button: pn.widgets.Button | None = None
+        if retry is not None:
+            self.retry_button = pn.widgets.Button(
+                label="Retry",
+                button_type="light",
+                width=80,
+                margin=(4, 0, 0, 0),
+                css_classes=["td-retry-button"],
+            )
+            self.retry_button.on_click(lambda _event: retry())
+            objects.append(self.retry_button)
+        self.objects = objects
         self.chart = chart
 
 
@@ -360,8 +372,20 @@ class LegendCard(pn.Column):
     def set_title(self, title: str) -> None:
         self.ribbon.label = title
 
-    def set_chart(self, chart: Any) -> None:
-        self.objects = [self.ribbon, chart]
+    def set_chart(self, chart: Any, *, retry: Callable[[], None] | None = None) -> None:
+        objects: list[Any] = [self.ribbon, chart]
+        self.retry_button: pn.widgets.Button | None = None
+        if retry is not None:
+            self.retry_button = pn.widgets.Button(
+                label="Retry",
+                button_type="light",
+                width=80,
+                margin=(4, 0, 0, 0),
+                css_classes=["td-retry-button"],
+            )
+            self.retry_button.on_click(lambda _event: retry())
+            objects.append(self.retry_button)
+        self.objects = objects
         self.chart = chart
 
 

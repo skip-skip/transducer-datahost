@@ -185,6 +185,21 @@ def test_login_page_renders(client: TestClient) -> None:
     assert "Email" in response.text
     assert "Password" in response.text
 
+def test_create_app_closes_clients_on_shutdown(tmp_path) -> None:
+    read = FakeReadClient()
+    admin = FakeReadClient()
+    read.closed = False
+    admin.closed = False
+    read.close = lambda: setattr(read, "closed", True)  # type: ignore[attr-defined]
+    admin.close = lambda: setattr(admin, "closed", True)  # type: ignore[attr-defined]
+    auth = FakeAuthStore()
+
+    with TestClient(create_app(make_settings(tmp_path), read, auth_store=auth, admin_client=admin)):  # type: ignore[arg-type]
+        pass
+
+    assert read.closed is True
+    assert admin.closed is True
+
 
 def test_login_rejects_bad_password(client: TestClient) -> None:
     response = login(client, password="wrong-password")

@@ -13,7 +13,8 @@ import panel as pn
 
 from . import datasets
 from . import ui_tokens as ui
-from .workspace_common import _json_dumps, _tags_from_text, _tags_to_text
+from .api_errors import safe_error_text
+from .workspace_common import _json_dumps, _tags_from_text, _tags_to_text, retry_button
 
 
 class WorkspaceDatasourcesMixin:
@@ -28,7 +29,12 @@ class WorkspaceDatasourcesMixin:
             items = self.admin_client.list_datasources()
         except Exception as exc:
             return pn.Column(
-                pn.pane.HTML(ui.banner(f"Failed to load datasources: {exc}", kind="error"))
+                pn.pane.HTML(ui.banner(
+                    f"Failed to load datasources: {safe_error_text(exc, service='admin API')}",
+                    kind="error",
+                )),
+                retry_button("Retry", self._ds_retry_load),
+                margin=0,
             )
         templates = [ds for ds in items if str(ds.get("kind") or "instance") == "template"]
         instances = [ds for ds in items if str(ds.get("kind") or "instance") == "instance"]
@@ -218,6 +224,14 @@ class WorkspaceDatasourcesMixin:
             margin=0,
         )
 
+
+    def _ds_retry_load(self) -> None:
+        """Retry the datasource/list load without clearing modal or page context."""
+
+        if not self._require_active_session(action="retry datasource load"):
+            return
+        self._ds_notice = ""
+        self._render()
 
     def _render_template_views(self, templates: list[dict[str, Any]], notice: str) -> pn.Column:
         """Templates are reusable definitions: no runtime status, no secret inputs."""
@@ -1271,7 +1285,7 @@ class WorkspaceDatasourcesMixin:
             self._ds_selected_id = body["config_id"]
             self._ds_loaded_raw = body
         except Exception as exc:
-            self._ds_notice = f"Save failed: {exc}"
+            self._ds_notice = f"Save failed: {safe_error_text(exc, service='admin API')}"
         self._render()
 
 
@@ -1283,7 +1297,7 @@ class WorkspaceDatasourcesMixin:
             self._ds_selected_id = config_id
             self._ds_notice = f"Loaded {config_id}"
         except Exception as exc:
-            self._ds_notice = f"Load failed: {exc}"
+            self._ds_notice = f"Load failed: {safe_error_text(exc, service='admin API')}"
         self._render()
 
 
@@ -1298,7 +1312,7 @@ class WorkspaceDatasourcesMixin:
             self._ds_template_selected_id = config_id
             self._ds_notice = f"Loaded template {config_id}"
         except Exception as exc:
-            self._ds_notice = f"Template load failed: {exc}"
+            self._ds_notice = f"Template load failed: {safe_error_text(exc, service='admin API')}"
         self._render()
 
 
@@ -1345,7 +1359,7 @@ class WorkspaceDatasourcesMixin:
             self._ds_template_selected_id = body["config_id"]
             self._ds_template_loaded_raw = body
         except Exception as exc:
-            self._ds_notice = f"Template save failed: {exc}"
+            self._ds_notice = f"Template save failed: {safe_error_text(exc, service='admin API')}"
         self._render()
 
 
@@ -1363,7 +1377,7 @@ class WorkspaceDatasourcesMixin:
             self._ds_notice = f"Template definition looks valid for {body.get('config_id')} (server validation occurs on save)."
             self._audit("dashboard.datasource.template.validate", config_id=str(body.get("config_id") or ""))
         except Exception as exc:
-            self._ds_notice = f"Template validation failed: {exc}"
+            self._ds_notice = f"Template validation failed: {safe_error_text(exc, service='admin API')}"
         self._render()
 
 
@@ -1378,7 +1392,7 @@ class WorkspaceDatasourcesMixin:
             self._audit("dashboard.datasource.toggle", config_id=config_id, enabled=rec["enabled"])
             self._ds_notice = f"{'Enabled' if rec['enabled'] else 'Disabled'} {config_id}"
         except Exception as exc:
-            self._ds_notice = f"Enable/disable failed: {exc}"
+            self._ds_notice = f"Enable/disable failed: {safe_error_text(exc, service='admin API')}"
         self._render()
 
 
@@ -1390,7 +1404,7 @@ class WorkspaceDatasourcesMixin:
             res = self.admin_client.validate_datasource(config_id)
             self._ds_notice = f"Validate {config_id}: ok={res.get('ok', True)} {res}"
         except Exception as exc:
-            self._ds_notice = f"Validate failed: {exc}"
+            self._ds_notice = f"Validate failed: {safe_error_text(exc, service='admin API')}"
         self._audit("dashboard.datasource.validate", config_id=config_id)
         self._render()
 
@@ -1411,7 +1425,7 @@ class WorkspaceDatasourcesMixin:
                 raise ValueError("metadata must be an object")
             self._ds_notice = f"Unsaved config looks structurally valid for {body.get('config_id')} (server-side validation occurs on save/test)."
         except Exception as exc:
-            self._ds_notice = f"Validate failed: {exc}"
+            self._ds_notice = f"Validate failed: {safe_error_text(exc, service='admin API')}"
         self._render()
 
 
@@ -1423,7 +1437,7 @@ class WorkspaceDatasourcesMixin:
             res = self.admin_client.test_connection(config_id)
             self._ds_notice = f"Test {config_id}: ok={res.get('ok')} {res}"
         except Exception as exc:
-            self._ds_notice = f"Test failed: {exc}"
+            self._ds_notice = f"Test failed: {safe_error_text(exc, service='admin API')}"
         self._audit("dashboard.datasource.test", config_id=config_id)
         self._render()
 
@@ -1439,7 +1453,7 @@ class WorkspaceDatasourcesMixin:
             res = self.admin_client.test_connection_unsaved(config=body, secrets=secrets)
             self._ds_notice = f"Unsaved test {body['config_id']}: ok={res.get('ok')} {res}"
         except Exception as exc:
-            self._ds_notice = f"Unsaved test failed: {exc}"
+            self._ds_notice = f"Unsaved test failed: {safe_error_text(exc, service='admin API')}"
         self._audit("dashboard.datasource.test_unsaved", config_id=(config_id or "").strip())
         self._render()
 
@@ -1456,7 +1470,7 @@ class WorkspaceDatasourcesMixin:
             res = self.admin_client.test_connection_unsaved(config=body, secrets=secrets)
             self._ds_notice = f"Unsaved test {body.get('config_id')}: ok={res.get('ok')} {res}"
         except Exception as exc:
-            self._ds_notice = f"Unsaved test failed: {exc}"
+            self._ds_notice = f"Unsaved test failed: {safe_error_text(exc, service='admin API')}"
         self._audit("dashboard.datasource.test_unsaved", config_id=str(body.get('config_id','')).strip())
         self._render()
 
@@ -1495,7 +1509,7 @@ class WorkspaceDatasourcesMixin:
                 f"runs={run_summary}"
             )
         except Exception as exc:
-            self._ds_notice = f"Status failed: {exc}"
+            self._ds_notice = f"Status failed: {safe_error_text(exc, service='admin API')}"
         self._render()
 
 
@@ -1508,7 +1522,7 @@ class WorkspaceDatasourcesMixin:
             self._audit("dashboard.datasource.delete", config_id=config_id)
             self._ds_notice = f"Deleted {config_id}"
         except Exception as exc:
-            self._ds_notice = f"Delete failed: {exc}"
+            self._ds_notice = f"Delete failed: {safe_error_text(exc, service='admin API')}"
         self._render()
 
 
@@ -1530,7 +1544,7 @@ class WorkspaceDatasourcesMixin:
             self._audit("dashboard.credential.upsert", credential_id=body["credential_id"], kind=body["kind"])
             self._ds_notice = f"Saved credential {body['credential_id']} (value not shown)."
         except ValueError as exc:
-            self._ds_notice = f"Credential save failed: {exc}"
+            self._ds_notice = f"Credential save failed: {safe_error_text(exc, service='admin API')}"
         except Exception:
             # Admin errors may echo the credential payload; redact the summary.
             self._ds_notice = "Credential save failed; details were redacted."

@@ -29,6 +29,7 @@ from .workspace_common import (
     SCALE_OPTIONS,
     PublishConflict,
     drawer_title,
+    retry_button,
 )
 
 
@@ -64,7 +65,18 @@ class WorkspaceSettingsMixin:
         self.settings_body.objects = self._settings_objects()
 
 
-    def _catalog_warning(self) -> pn.pane.HTML | None:
+    def _retry_catalog(self) -> None:
+        """Reload catalog templates without disturbing selections or drafts."""
+
+        if not self._require_active_session(action="retry catalog load"):
+            return
+        self._load_catalog()
+        self._fill_settings()
+        if self._catalog_error is None:
+            self._notify("Chart template catalog loaded.")
+
+
+    def _catalog_warning(self) -> Any:
         if self._catalog_error is None:
             return None
         message = (
@@ -73,8 +85,13 @@ class WorkspaceSettingsMixin:
             "is available; check the read-api logs and rebuild it with "
             "docker-compose.geofig.yml."
         )
-        return pn.pane.HTML(
-            f'<p class="td-status td-status-error">{html.escape(message)}</p>',
+        return pn.Column(
+            pn.pane.HTML(
+                f'<p class="td-status td-status-error">{html.escape(message)}</p>',
+                sizing_mode="stretch_width",
+            ),
+            retry_button("Retry catalog", self._retry_catalog),
+            margin=0,
             sizing_mode="stretch_width",
         )
 
@@ -592,7 +609,7 @@ class WorkspaceSettingsMixin:
                 lambda data: scenes.update_legend(data, scene_id, legend_id, **changes)
             )
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
 
         self._clear_notice()
@@ -922,13 +939,13 @@ class WorkspaceSettingsMixin:
             self.refresh()
             return
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
 
         self._drop_draft(target_figure)
         card = self._figure_cards.get(target_figure)
         if card is not None:
-            card.set_chart(self._render_chart(figure))
+            self._set_figure_chart(card, figure)
         self._refresh_linked_legends(target_figure)
         self._update_figure_indicators()
         self._set_settings_message("")
@@ -1051,7 +1068,7 @@ class WorkspaceSettingsMixin:
                     lambda data: scenes.delete_figure(data, scene_id, figure_id)
                 )
             except (scenes.SceneError, StateError) as exc:
-                self._recover(str(exc))
+                self._recover(str(exc), exc=exc)
                 return
 
             self._selected_figure_id = None
@@ -1095,7 +1112,7 @@ class WorkspaceSettingsMixin:
                 lambda data: scenes.delete_legend(data, scene_id, legend_id)
             )
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
 
         self._selected_legend_id = None

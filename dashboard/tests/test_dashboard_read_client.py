@@ -453,3 +453,40 @@ def test_transport_failure_becomes_502() -> None:
         client.loggers("t")
 
     assert excinfo.value.status_code == 502
+
+
+def test_read_client_redacts_validation_error_detail() -> None:
+    client = make_client(
+        lambda request: httpx.Response(422, json={"detail": 'invalid "password": "hunter2"'})
+    )
+    with pytest.raises(ReadApiError) as excinfo:
+        client.whoami("t")
+    assert excinfo.value.category == "validation"
+    assert excinfo.value.status_code == 422
+    assert "hunter2" not in excinfo.value.user_message
+    assert "password" not in excinfo.value.user_message.lower()
+    assert "HTTP 422" in excinfo.value.user_message
+
+
+def test_read_client_redacts_bearer_and_userinfo_details() -> None:
+    client = make_client(
+        lambda request: httpx.Response(400, json={"detail": "Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijklmnop"})
+    )
+    with pytest.raises(ReadApiError) as excinfo:
+        client.whoami("t")
+    assert "eyJhbGciOiJIUzI1NiJ9" not in excinfo.value.user_message
+
+    client = make_client(
+        lambda request: httpx.Response(400, json={"detail": "connection to https://user:supersecret@host failed"})
+    )
+    with pytest.raises(ReadApiError) as excinfo:
+        client.whoami("t")
+    assert "supersecret" not in excinfo.value.user_message
+
+
+def test_read_client_malformed_list_payload_is_not_silently_empty() -> None:
+    client = make_client(lambda request: httpx.Response(200, json={"data": {"oops": 1}}))
+    with pytest.raises(ReadApiError) as excinfo:
+        client.loggers("t")
+    assert excinfo.value.category == "invalid_payload"
+    assert "invalid payload" in excinfo.value.user_message.lower()

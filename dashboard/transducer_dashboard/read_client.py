@@ -6,36 +6,77 @@ from typing import Any
 
 import httpx
 
+from .api_errors import (
+    category_for_status,
+    format_api_error,
+    sanitize_detail,
+)
+
 
 class ReadApiError(RuntimeError):
-    def __init__(self, status_code: int, detail: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        detail: str,
+        *,
+        category: str | None = None,
+        safe_detail: bool = False,
+    ) -> None:
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.category = category or category_for_status(status_code)
+        self.safe_detail = bool(safe_detail)
+
+    @property
+    def user_message(self) -> str:
+        """Return a redacted, actionable user-facing message."""
+
+        return format_api_error(
+            "read API",
+            self.status_code,
+            self.detail,
+            category=self.category,
+            safe_detail=self.safe_detail,
+        )
 
 
 class ReadClient:
     def __init__(self, base_url: str, timeout: float = 15.0) -> None:
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.Client(base_url=self.base_url, timeout=timeout)
+        self.timeout = float(timeout)
+        self._client = httpx.Client(
+            base_url=self.base_url,
+            timeout=httpx.Timeout(self.timeout, connect=min(self.timeout, 5.0)),
+        )
 
     def close(self) -> None:
         self._client.close()
 
     def _check_response(self, response: httpx.Response) -> httpx.Response:
-        if response.status_code == 401:
-            raise ReadApiError(401, "invalid or expired token")
+        if response.status_code in (401, 403):
+            raise ReadApiError(
+                response.status_code, "invalid or expired token", category="unauthorized"
+            )
         if response.status_code == 404:
-            raise ReadApiError(404, "not found")
+            raise ReadApiError(404, "not found", category="not_found")
         if response.status_code >= 400:
             detail = "read API rejected the request"
-            try:
-                payload = response.json()
-                if isinstance(payload, dict) and payload.get("detail"):
-                    detail = str(payload["detail"])
-            except ValueError:
-                pass
-            raise ReadApiError(response.status_code, detail)
+            safe_detail = False
+            category = category_for_status(response.status_code)
+            if category == "validation":
+                try:
+                    payload = response.json()
+                    if isinstance(payload, dict) and payload.get("detail"):
+                        safe = sanitize_detail(payload["detail"])
+                        if safe:
+                            detail = safe
+                            safe_detail = True
+                except ValueError:
+                    pass
+            raise ReadApiError(
+                response.status_code, detail, category=category, safe_detail=safe_detail
+            )
         return response
 
     def _request(
@@ -47,8 +88,14 @@ class ReadClient:
                 params=params,
                 headers={"Authorization": f"Bearer {token}"},
             )
+        except httpx.TimeoutException as exc:
+            raise ReadApiError(
+                504, "read API request timed out", category="unreachable"
+            ) from exc
         except httpx.HTTPError as exc:
-            raise ReadApiError(502, "read API is unreachable") from exc
+            raise ReadApiError(
+                502, "read API is unreachable", category="unreachable"
+            ) from exc
         return self._check_response(response)
 
     def _post(
@@ -66,8 +113,14 @@ class ReadClient:
                 json=payload,
                 headers={"Authorization": f"Bearer {token}"},
             )
+        except httpx.TimeoutException as exc:
+            raise ReadApiError(
+                504, "read API request timed out", category="unreachable"
+            ) from exc
         except httpx.HTTPError as exc:
-            raise ReadApiError(502, "read API is unreachable") from exc
+            raise ReadApiError(
+                502, "read API is unreachable", category="unreachable"
+            ) from exc
         return self._check_response(response)
 
     def _get(
@@ -77,33 +130,50 @@ class ReadClient:
         try:
             return response.json()
         except ValueError as exc:
-            raise ReadApiError(502, "read API returned invalid JSON") from exc
+            raise ReadApiError(
+                502,
+                "read API returned invalid JSON",
+                category="invalid_payload",
+            ) from exc
+
+    def _get_data_list(
+        self, token: str, path: str, label: str, params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Fetch a ``{"data": [...]}`` endpoint without hiding malformed payloads."""
+
+        payload = self._get(token, path, params)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, list):
+            raise ReadApiError(
+                502,
+                f"read API returned an invalid {label} payload",
+                category="invalid_payload",
+            )
+        return data
 
     def whoami(self, token: str) -> str:
         payload = self._get(token, "/whoami")
         label = payload.get("label") if isinstance(payload, dict) else None
         if not isinstance(label, str) or not label:
-            raise ReadApiError(502, "read API did not return a token label")
+            raise ReadApiError(
+                502,
+                "read API did not return a token label",
+                category="invalid_payload",
+            )
         return label
 
     def loggers(self, token: str) -> list[dict[str, Any]]:
-        payload = self._get(token, "/loggers")
-        data = payload.get("data") if isinstance(payload, dict) else None
-        return data if isinstance(data, list) else []
+        return self._get_data_list(token, "/loggers", "loggers")
 
     def locations(self, token: str) -> list[dict[str, Any]]:
-        payload = self._get(token, "/locations")
-        data = payload.get("data") if isinstance(payload, dict) else None
-        return data if isinstance(data, list) else []
+        return self._get_data_list(token, "/locations", "locations")
 
     def series_at_location(
         self, token: str, location_id: int, *, limit: int = 1000
     ) -> list[dict[str, Any]]:
-        payload = self._get(
-            token, f"/locations/{location_id}/series", params={"limit": limit}
+        return self._get_data_list(
+            token, f"/locations/{location_id}/series", "location series", {"limit": limit}
         )
-        data = payload.get("data") if isinstance(payload, dict) else None
-        return data if isinstance(data, list) else []
 
     def series(
         self,
@@ -115,15 +185,13 @@ class ReadClient:
         params: dict[str, Any] = {"limit": limit}
         if serial is not None:
             params["serial"] = serial
-        payload = self._get(token, "/series", params=params)
-        data = payload.get("data") if isinstance(payload, dict) else None
-        return data if isinstance(data, list) else []
+        return self._get_data_list(token, "/series", "series", params)
 
     def series_detail(self, token: str, series_id: int) -> dict[str, Any]:
         payload = self._get(token, f"/series/{series_id}")
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
-            raise ReadApiError(404, "series not found")
+            raise ReadApiError(404, "series not found", category="not_found")
         return data
 
     def readings(
@@ -151,12 +219,13 @@ class ReadClient:
         ):
             if value is not None:
                 params[key] = value
-        payload = self._get(token, "/readings", params=params)
-        if not isinstance(payload, dict):
-            raise ReadApiError(502, "read API returned an invalid readings response")
-        data = payload.get("data")
-        if not isinstance(data, list):
-            payload = {**payload, "data": []}
+        payload = self._get(token, "/readings", params)
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise ReadApiError(
+                502,
+                "read API returned an invalid readings response",
+                category="invalid_payload",
+            )
         return payload
 
     def points(
@@ -178,13 +247,9 @@ class ReadClient:
         }
         if location_id is not None:
             params["location_id"] = location_id
-        payload = self._get(
-            token,
-            f"/series/{series_id}/points",
-            params=params,
+        return self._get_data_list(
+            token, f"/series/{series_id}/points", "points", params
         )
-        data = payload.get("data") if isinstance(payload, dict) else None
-        return data if isinstance(data, list) else []
 
     def grouped_points(
         self,
@@ -210,16 +275,18 @@ class ReadClient:
         }
         if group_by is not None:
             params["group_by"] = group_by
-        payload = self._get(token, "/points", params=params)
-        data = payload.get("data") if isinstance(payload, dict) else None
-        return data if isinstance(data, list) else []
+        return self._get_data_list(token, "/points", "grouped points", params)
 
     def chart_templates(self, token: str) -> dict[str, Any]:
         """Fetch geofig's data-free template catalog from the read API."""
 
         payload = self._get(token, "/charts/templates")
         if not isinstance(payload, dict):
-            raise ReadApiError(502, "read API returned an invalid template catalog")
+            raise ReadApiError(
+                502,
+                "read API returned an invalid template catalog",
+                category="invalid_payload",
+            )
         return payload
 
     @staticmethod
@@ -228,9 +295,17 @@ class ReadClient:
             return None
         content_type = response.headers.get("content-type", "")
         if not content_type.lower().startswith("image/png"):
-            raise ReadApiError(502, "read API returned a non-PNG chart")
+            raise ReadApiError(
+                502,
+                "read API returned a non-PNG chart",
+                category="invalid_payload",
+            )
         if not response.content.startswith(b"\x89PNG\r\n\x1a\n"):
-            raise ReadApiError(502, "read API returned an invalid PNG")
+            raise ReadApiError(
+                502,
+                "read API returned an invalid PNG",
+                category="invalid_payload",
+            )
         return response.content
 
     def chart_png(
@@ -279,14 +354,20 @@ class ReadClient:
             item = response.json()
         except ValueError as exc:
             raise ReadApiError(
-                502, "read API returned an invalid Bokeh document"
+                502,
+                "read API returned an invalid Bokeh document",
+                category="invalid_payload",
             ) from exc
         if (
             not isinstance(item, dict)
             or not isinstance(item.get("doc"), dict)
             or not isinstance(item.get("root_id"), str)
         ):
-            raise ReadApiError(502, "read API returned an invalid Bokeh document")
+            raise ReadApiError(
+                502,
+                "read API returned an invalid Bokeh document",
+                category="invalid_payload",
+            )
         return item
 
     def render_legend_png(
@@ -324,9 +405,17 @@ class ReadClient:
         try:
             data = response.json()
         except ValueError as exc:
-            raise ReadApiError(502, "read API returned invalid JSON") from exc
+            raise ReadApiError(
+                502,
+                "read API returned invalid JSON",
+                category="invalid_payload",
+            ) from exc
         if not isinstance(data, dict):
-            raise ReadApiError(502, "read API returned an invalid legend")
+            raise ReadApiError(
+                502,
+                "read API returned an invalid legend",
+                category="invalid_payload",
+            )
         return data
 
     def result_points(
@@ -379,6 +468,4 @@ class ReadClient:
         ):
             if value is not None:
                 params[key] = value
-        payload = self._get(token, "/results/points", params=params)
-        data = payload.get("data") if isinstance(payload, dict) else None
-        return data if isinstance(data, list) else []
+        return self._get_data_list(token, "/results/points", "result points", params)

@@ -1,4 +1,5 @@
 import httpx
+import pytest
 
 from transducer_dashboard.admin_client import AdminApiError, AdminClient
 
@@ -75,3 +76,58 @@ def test_admin_client_filters_datasources_by_kind() -> None:
     finally:
         client.close()
     assert seen == ["template", "instance", None]
+
+
+def test_admin_client_redacts_validation_error_detail() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": 'invalid "password": "hunter2"'}})
+
+    transport = httpx.MockTransport(handler)
+    client = AdminClient("http://admin", "tok")
+    client._client = httpx.Client(base_url="http://admin", transport=transport)
+    try:
+        try:
+            client.list_datasources()
+        except AdminApiError as exc:
+            assert exc.category == "validation"
+            assert exc.status_code == 400
+            assert "hunter2" not in exc.user_message
+            assert "password" not in exc.user_message.lower()
+            assert "HTTP 400" in exc.user_message
+        else:
+            raise AssertionError("expected AdminApiError")
+    finally:
+        client.close()
+
+
+def test_admin_client_redacts_bearer_detail() -> None:
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(
+            422, json={"detail": "Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijklmnop"}
+        )
+    )
+    client = AdminClient("http://admin", "tok")
+    client._client = httpx.Client(base_url="http://admin", transport=transport)
+    try:
+        with pytest.raises(AdminApiError) as excinfo:
+            client.list_datasources()
+        assert excinfo.value.category == "validation"
+        assert "eyJhbGciOiJIUzI1NiJ9" not in excinfo.value.user_message
+    finally:
+        client.close()
+
+
+def test_admin_client_rejects_malformed_items_payload() -> None:
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json={"items": "bad"}))
+    client = AdminClient("http://admin", "tok")
+    client._client = httpx.Client(base_url="http://admin", transport=transport)
+    try:
+        try:
+            client.list_datasources()
+        except AdminApiError as exc:
+            assert exc.category == "invalid_payload"
+            assert "invalid datasources list" in exc.user_message.lower() or "invalid payload" in exc.user_message.lower()
+        else:
+            raise AssertionError("expected AdminApiError")
+    finally:
+        client.close()

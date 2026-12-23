@@ -12,7 +12,9 @@ import panel as pn
 
 from . import datasets, scenes
 from . import ui_tokens as ui
+from .api_errors import safe_error_text
 from .read_client import ReadApiError
+from .workspace_common import retry_button
 from .state import (
     AGGREGATION_WINDOWS,
     DATASET_AGGREGATIONS,
@@ -269,7 +271,7 @@ class WorkspaceDatasetsMixin:
         try:
             self._state, _ = self.store.mutate(operation)
         except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
 
         self._selected_dataset_id = dataset_id
@@ -314,7 +316,7 @@ class WorkspaceDatasetsMixin:
             try:
                 self._state, _ = self.store.mutate(operation)
             except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-                self._recover(str(exc))
+                self._recover(str(exc), exc=exc)
                 return
 
             # Best-effort: remove inferred demand rows for deleted dataset.
@@ -344,7 +346,7 @@ class WorkspaceDatasetsMixin:
                 )
             )
         except (scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
         self._selected_dataset_id = None
         self._dataset_delete_confirm_id = None
@@ -577,7 +579,10 @@ class WorkspaceDatasetsMixin:
         try:
             self.admin_client.sync_dataset_demands(body)
         except Exception as exc:
-            self._show_notice(f"Dataset saved, but demand sync failed: {exc}", "error")
+            self._show_notice(
+                f"Dataset saved, but demand sync failed: {safe_error_text(exc, service='admin API')}",
+                "error",
+            )
             return False
         return True
 
@@ -1089,7 +1094,10 @@ class WorkspaceDatasetsMixin:
                 return buf
             except Exception as exc:
                 if status is not None:
-                    status.object = ui.banner(f"Export failed: {exc}", kind="error")
+                    status.object = ui.banner(
+                        f"Export failed: {safe_error_text(exc, service='read API')}",
+                        kind="error",
+                    )
                 raise
             finally:
                 self._dataset_export_pending.discard(did)
@@ -1115,17 +1123,64 @@ class WorkspaceDatasetsMixin:
         elif row_count is not None:
             download.description = f"Export {row_count:,} matching rows as CSV. {ops_summary}"
         self._dataset_export_widgets[dataset_id] = {"button": download, "status": export_status}
+        export_controls: list[Any] = [download]
+        if not eligible and reason.startswith("Export unavailable:"):
+            export_controls.append(
+                retry_button("Retry check", lambda did=dataset_id: self._retry_export_check(did))
+            )
+        export_controls.append(export_status)
 
         return pn.Row(
             name_button,
             pn.pane.HTML(f"<div>{ops}</div>", width=120, margin=0),
             pn.pane.HTML(f"<div>{refs}</div>", width=120, margin=0),
             pn.Row(delete_control, width=100, margin=0),
-            pn.Column(download, export_status, width=380, margin=0),
+            pn.Column(*export_controls, width=380, margin=0),
             sizing_mode="stretch_width",
             styles=ui.table_row_styles(),
             margin=0,
         )
+
+
+    def _retry_export_check(self, dataset_id: str) -> None:
+        """Re-probe one dataset's export eligibility without re-rendering the page."""
+
+        if dataset_id in self._dataset_export_pending:
+            return
+        if not self._require_active_session(action="check dataset export"):
+            return
+        widgets = self._dataset_export_widgets.get(dataset_id, {})
+        btn = widgets.get("button")
+        status = widgets.get("status")
+        if btn is not None:
+            btn.disabled = True
+            btn.label = "Checking..."
+        if status is not None:
+            status.object = ui.muted_text("Checking export eligibility...")
+        try:
+            ds = datasets.find_dataset(self._state, dataset_id)
+            eligible, row_count, reason = self._dataset_export_status(ds)
+            summary = self._dataset_export_filter_summary(ds) if isinstance(ds, dict) else ""
+            if status is not None:
+                status.object = ui.muted_text(
+                    (reason if not eligible else f"Export ready: {row_count:,} matching rows. {summary}")
+                    + (" Export cap: 10,000 rows." if eligible or "10,000" in reason else "")
+                )
+            if btn is not None:
+                btn.disabled = not eligible
+                btn.label = "Download"
+                btn.description = (
+                    reason if not eligible else f"Export {row_count:,} matching rows as CSV. {summary}"
+                )
+        except Exception as exc:
+            if status is not None:
+                status.object = ui.banner(
+                    f"Export check failed: {safe_error_text(exc, service='read API')}",
+                    kind="error",
+                )
+            if btn is not None:
+                btn.disabled = True
+                btn.label = "Download"
 
 
     def _render_operation_row(
@@ -1470,7 +1525,7 @@ class WorkspaceDatasetsMixin:
         try:
             self._state, _ = self.store.mutate(operation)
         except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
         self._sync_dataset_demands(dataset_id)
         self.refresh()
@@ -1506,7 +1561,7 @@ class WorkspaceDatasetsMixin:
         try:
             self._state, _ = self.store.mutate(operation)
         except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
         self._clear_notice()
         self.refresh()
@@ -1524,7 +1579,7 @@ class WorkspaceDatasetsMixin:
         try:
             self._state, _ = self.store.mutate(operation)
         except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
         self._clear_notice()
         # No full refresh needed for every keystroke, but keeps UI consistent/easy.
@@ -1543,7 +1598,7 @@ class WorkspaceDatasetsMixin:
         try:
             self._state, _ = self.store.mutate(operation)
         except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
         self._clear_notice()
         self.refresh()
@@ -1565,7 +1620,7 @@ class WorkspaceDatasetsMixin:
         try:
             self._state, _ = self.store.mutate(operation)
         except (datasets.DatasetError, scenes.SceneError, StateError) as exc:
-            self._recover(str(exc))
+            self._recover(str(exc), exc=exc)
             return
         self._clear_notice()
         self.refresh()
@@ -1635,7 +1690,7 @@ class WorkspaceDatasetsMixin:
                 dataset, max_rows=DATASET_EXPORT_ROW_LIMIT + 1
             )
         except Exception as exc:
-            return False, None, f"Export unavailable: {exc}"
+            return False, None, f"Export unavailable: {safe_error_text(exc, service='read API')}"
         if total > DATASET_EXPORT_ROW_LIMIT:
             return (
                 False,
