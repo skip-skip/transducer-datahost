@@ -10,7 +10,7 @@ from typing import Any
 
 import panel as pn
 
-from . import datasets, scenes
+from . import dataset_contract, datasets, scenes
 from . import ui_tokens as ui
 from .api_errors import safe_error_text
 from .read_client import ReadApiError
@@ -23,7 +23,7 @@ from .state import (
     default_dataset_sync,
 )
 
-DATASET_EXPORT_ROW_LIMIT = 10000
+DATASET_EXPORT_ROW_LIMIT = dataset_contract.DATASET_EXPORT_ROW_LIMIT
 
 
 DATASET_PROBE_ROWS = 2000
@@ -1062,16 +1062,12 @@ class WorkspaceDatasetsMixin:
             delete_button.on_click(lambda event, did=dataset_id: self._request_delete_dataset(did))
             delete_control = delete_button
 
-        eligible, row_count, reason = self._dataset_export_status(dataset)
-        ops_summary = self._dataset_export_filter_summary(dataset)
-        export_status = pn.pane.HTML(
-            ui.muted_text(
-                (reason if not eligible else f"Export ready: {row_count:,} matching rows. {ops_summary}")
-                + (" Export cap: 10,000 rows." if eligible or '10,000' in reason else "")
-            ),
-            width=360,
-            margin=0,
-        )
+        preview = self._dataset_preview(dataset)
+        eligible = preview["eligible"]
+        row_count = preview["count"]
+        reason = preview["reason"]
+        ops_summary = preview["summary"]
+        export_status = pn.pane.HTML(ui.muted_text(preview["text"]), width=360, margin=0)
         def _export(did: str = dataset_id):
             if did in self._dataset_export_pending:
                 raise ValueError("Export already in progress.")
@@ -1088,9 +1084,7 @@ class WorkspaceDatasetsMixin:
                 buf = self._dataset_csv(did)
                 if status is not None:
                     ds = datasets.find_dataset(self._state, did)
-                    _, row_count, reason = self._dataset_export_status(ds)
-                    summary = self._dataset_export_filter_summary(ds) if isinstance(ds, dict) else ""
-                    status.object = ui.muted_text(f"Export ready: {row_count:,} matching rows. {summary} Export cap: 10,000 rows.") if row_count is not None else ui.muted_text(reason)
+                    status.object = ui.muted_text(self._dataset_preview(ds)["text"])
                 return buf
             except Exception as exc:
                 if status is not None:
@@ -1104,10 +1098,14 @@ class WorkspaceDatasetsMixin:
                 if btn is not None:
                     # Recompute eligibility after export attempt.
                     ds = datasets.find_dataset(self._state, did)
-                    eligible2, row_count2, reason2 = self._dataset_export_status(ds)
-                    btn.disabled = not eligible2
+                    latest = self._dataset_preview(ds)
+                    btn.disabled = not latest["eligible"]
                     btn.label = "Download"
-                    btn.description = reason2 if not eligible2 else (f"Export {row_count2:,} matching rows as CSV. {self._dataset_export_filter_summary(ds) if isinstance(ds, dict) else ''}")
+                    btn.description = (
+                        latest["reason"]
+                        if not latest["eligible"]
+                        else f"Export {latest['count']:,} matching rows as CSV. {latest['summary']}"
+                    )
 
         download = pn.widgets.FileDownload(
             label="Download",
@@ -1122,8 +1120,20 @@ class WorkspaceDatasetsMixin:
             download.description = reason
         elif row_count is not None:
             download.description = f"Export {row_count:,} matching rows as CSV. {ops_summary}"
-        self._dataset_export_widgets[dataset_id] = {"button": download, "status": export_status}
-        export_controls: list[Any] = [download]
+        preview_button = pn.widgets.Button(
+            label="Preview count",
+            button_type=ui.BUTTON_QUIET,
+            width=110,
+            margin=0,
+            description="Re-check matching rows, window/filters, and client-side-only operations.",
+        )
+        preview_button.on_click(lambda event, did=dataset_id: self._preview_dataset(did))
+        self._dataset_export_widgets[dataset_id] = {
+            "button": download,
+            "status": export_status,
+            "preview": preview_button,
+        }
+        export_controls: list[Any] = [download, preview_button]
         if not eligible and reason.startswith("Export unavailable:"):
             export_controls.append(
                 retry_button("Retry check", lambda did=dataset_id: self._retry_export_check(did))
@@ -1140,6 +1150,53 @@ class WorkspaceDatasetsMixin:
             styles=ui.table_row_styles(),
             margin=0,
         )
+
+
+    def _preview_dataset(self, dataset_id: str) -> None:
+        """Run the shared count/preview step and show its result before export."""
+
+        if dataset_id in self._dataset_export_pending:
+            return
+        if not self._require_active_session(action="preview dataset"):
+            return
+        widgets = self._dataset_export_widgets.get(dataset_id, {})
+        btn = widgets.get("button")
+        preview_btn = widgets.get("preview")
+        status = widgets.get("status")
+        prior_disabled = btn.disabled if btn is not None else True
+        prior_description = btn.description if btn is not None else ""
+        if btn is not None:
+            btn.disabled = True
+        if preview_btn is not None:
+            preview_btn.disabled = True
+            preview_btn.label = "Checking..."
+        if status is not None:
+            status.object = ui.muted_text("Previewing matching rows and applied filters...")
+        try:
+            ds = datasets.find_dataset(self._state, dataset_id)
+            result = self._dataset_preview(ds)
+            if status is not None:
+                status.object = ui.muted_text("Preview: " + result["text"])
+            if btn is not None:
+                btn.disabled = not result["eligible"]
+                btn.description = (
+                    result["reason"]
+                    if not result["eligible"]
+                    else f"Export {result['count']:,} matching rows as CSV. {result['summary']}"
+                )
+        except Exception as exc:
+            if status is not None:
+                status.object = ui.banner(
+                    f"Preview failed: {safe_error_text(exc, service='read API')}",
+                    kind="error",
+                )
+            if btn is not None:
+                btn.disabled = prior_disabled
+                btn.description = prior_description
+        finally:
+            if preview_btn is not None:
+                preview_btn.disabled = False
+                preview_btn.label = "Preview count"
 
 
     def _retry_export_check(self, dataset_id: str) -> None:
@@ -1159,18 +1216,16 @@ class WorkspaceDatasetsMixin:
             status.object = ui.muted_text("Checking export eligibility...")
         try:
             ds = datasets.find_dataset(self._state, dataset_id)
-            eligible, row_count, reason = self._dataset_export_status(ds)
-            summary = self._dataset_export_filter_summary(ds) if isinstance(ds, dict) else ""
+            result = self._dataset_preview(ds)
             if status is not None:
-                status.object = ui.muted_text(
-                    (reason if not eligible else f"Export ready: {row_count:,} matching rows. {summary}")
-                    + (" Export cap: 10,000 rows." if eligible or "10,000" in reason else "")
-                )
+                status.object = ui.muted_text(result["text"])
             if btn is not None:
-                btn.disabled = not eligible
+                btn.disabled = not result["eligible"]
                 btn.label = "Download"
                 btn.description = (
-                    reason if not eligible else f"Export {row_count:,} matching rows as CSV. {summary}"
+                    result["reason"]
+                    if not result["eligible"]
+                    else f"Export {result['count']:,} matching rows as CSV. {result['summary']}"
                 )
         except Exception as exc:
             if status is not None:
@@ -1637,150 +1692,145 @@ class WorkspaceDatasetsMixin:
 
 
     def _dataset_has_bounded_window(self, dataset: dict[str, Any]) -> bool:
-        ops = dataset.get("operations", []) if isinstance(dataset.get("operations"), list) else []
-        return any(
-            isinstance(op, dict) and op.get("type") == "date_range" and op.get("field") == "ts"
-            for op in ops
-        )
+        return dataset_contract.compile_operations(dataset).has_bounded_window
 
 
     def _dataset_export_filter_summary(self, dataset: dict[str, Any]) -> str:
-        ops = dataset.get("operations", []) if isinstance(dataset.get("operations"), list) else []
-        parts: list[str] = []
-        for op in ops:
-            if not isinstance(op, dict):
-                continue
-            kind = str(op.get("type") or "")
-            if kind == "date_range":
-                field = str(op.get("field") or "?")
-                parts.append(f"{field} {op.get('start')} to {op.get('end')}")
-            elif kind == "column_filter":
-                field = str(op.get("field") or "?")
-                inc = op.get("include") if isinstance(op.get("include"), list) else []
-                exc = op.get("exclude") if isinstance(op.get("exclude"), list) else []
-                if inc:
-                    parts.append(f"{field} in {len(inc)}")
-                if exc:
-                    parts.append(f"{field} not in {len(exc)}")
-            elif kind == "value_range":
-                parts.append(f"{op.get('field', '?')} {op.get('min')}..{op.get('max')}")
-        if not parts:
-            return "No filters applied."
-        # Keep summary compact and non-secret.
-        return "Filters: " + "; ".join(parts[:4]) + ("; ..." if len(parts) > 4 else "")
+        return dataset_contract.compile_operations(dataset).filter_summary()
 
 
-    def _dataset_export_status(
-        self, dataset: dict[str, Any] | None
-    ) -> tuple[bool, int | None, str]:
-        """Return (eligible, count_or_none, reason).
+    @staticmethod
+    def _dataset_export_status_text(preview: dict[str, Any]) -> str:
+        """Format the shared preview/count result for status panes and tooltips."""
 
-        Uses a capped probe (max 10,001 matching rows). Export requires a bounded
-        ts date_range operation because /readings requires start/end.
+        if not preview["eligible"]:
+            base = preview["reason"]
+            extra = " ".join(
+                part for part in (preview["summary"], preview["explanation"]) if part
+            )
+            return f"{base} {extra}".strip() if extra else base
+        count = preview["count"]
+        cap_text = (
+            f"Count capped at {DATASET_EXPORT_ROW_LIMIT:,} rows; narrow the range or filters."
+            if preview["capped"]
+            else f"Exact count (under the {DATASET_EXPORT_ROW_LIMIT:,}-row cap)."
+        )
+        parts = [
+            f"Export ready: {count:,} matching rows.",
+            cap_text,
+            preview["summary"],
+            " ".join(part for part in (preview["explanation"], "Export cap: 10,000 rows.") if part),
+        ]
+        return " ".join(part for part in parts if part)
+
+
+    def _dataset_preview(self, dataset: dict[str, Any] | None) -> dict[str, Any]:
+        """Shared preview/count probe used by the UI and export guardrails.
+
+        Returns a structured result with compiled contract details, capped/uncapped
+        status, filter/window summary, and client-side-only explanations.
         """
+
         if not isinstance(dataset, dict):
-            return False, None, "Dataset not found."
-        if not self._dataset_has_bounded_window(dataset):
-            return False, None, "Add a Date range (ts) operation before export. Export limit: 10,000 rows."
+            return {
+                "eligible": False,
+                "count": None,
+                "capped": False,
+                "reason": "Dataset not found.",
+                "summary": "",
+                "explanation": "",
+                "compiled": None,
+                "text": "Dataset not found.",
+            }
+        compiled = dataset_contract.compile_operations(dataset)
+        summary = compiled.filter_summary()
+        explanation = compiled.preview_explanation()
+        base = {
+            "compiled": compiled,
+            "summary": summary,
+            "explanation": explanation,
+            "capped": False,
+        }
+        if not compiled.has_bounded_window:
+            reason = (
+                "Add a Date range (ts) operation before export: the read API requires a bounded "
+                "window, and the synchronous CSV export is capped at 10,000 rows."
+            )
+            return {
+                **base,
+                "eligible": False,
+                "count": None,
+                "reason": reason,
+                "text": self._dataset_export_status_text({**base, "eligible": False, "count": None, "reason": reason}),
+            }
         readings = getattr(self.client, "readings", None)
         if not callable(readings):
-            return False, None, "Export unavailable: read API client does not support readings export."
+            reason = "Export unavailable: read API client does not support readings export."
+            return {
+                **base,
+                "eligible": False,
+                "count": None,
+                "reason": reason,
+                "text": self._dataset_export_status_text({**base, "eligible": False, "count": None, "reason": reason}),
+            }
         try:
             _rows, total = self._collect_dataset_rows(
                 dataset, max_rows=DATASET_EXPORT_ROW_LIMIT + 1
             )
         except Exception as exc:
-            return False, None, f"Export unavailable: {safe_error_text(exc, service='read API')}"
+            reason = f"Export unavailable: {safe_error_text(exc, service='read API')}"
+            return {
+                **base,
+                "eligible": False,
+                "count": None,
+                "reason": reason,
+                "text": self._dataset_export_status_text({**base, "eligible": False, "count": None, "reason": reason}),
+            }
         if total > DATASET_EXPORT_ROW_LIMIT:
-            return (
-                False,
-                total,
-                f"Dataset too large to export (>{DATASET_EXPORT_ROW_LIMIT:,} rows). Narrow the Date range (ts) or filters.",
+            reason = (
+                f"Dataset too large to export (>{DATASET_EXPORT_ROW_LIMIT:,} rows; capped probe). "
+                "Narrow the Date range (ts) or filters."
             )
-        return True, total, ""
+            return {
+                **base,
+                "eligible": False,
+                "count": total,
+                "capped": True,
+                "reason": reason,
+                "text": self._dataset_export_status_text(
+                    {**base, "eligible": False, "count": total, "capped": True, "reason": reason}
+                ),
+            }
+        result = {
+            **base,
+            "eligible": True,
+            "count": total,
+            "reason": "",
+        }
+        return {**result, "text": self._dataset_export_status_text(result)}
+
+
+    def _dataset_export_status(
+        self, dataset: dict[str, Any] | None
+    ) -> tuple[bool, int | None, str]:
+        """Return (eligible, count_or_none, reason) from the shared preview probe."""
+
+        preview = self._dataset_preview(dataset)
+        return preview["eligible"], preview["count"], preview["reason"]
 
 
     def _collect_dataset_rows(
         self, dataset: dict[str, Any], *, max_rows: int | None = None
     ) -> tuple[list[dict[str, Any]], int]:
-        """Fetch matching reading rows for dataset operations.
+        """Fetch matching reading rows using the shared compiled dataset contract.
 
-        Compiles supported operations to /readings filters where possible:
-        - single column_filter on serial_number/channel_no/data_kind -> API params
-        - single date_range on ts -> start/end params
-        Remaining operations are applied client-side. Probe mode stops after max_rows.
+        Preview/count probes and export both call this helper, so their pushdown
+        params and client-side operation evaluation cannot drift.
         """
-        operations = (
-            dataset.get("operations", []) if isinstance(dataset.get("operations"), list) else []
-        )
-        params: dict[str, Any] = {"tz": "local"}
-        client_ops: list[dict[str, Any]] = []
 
-        serial_values: list[str] | None = None
-        channel_values: list[int] | None = None
-        data_kind_values: list[str] | None = None
-        start_value: str | None = None
-        end_value: str | None = None
-
-        for op in operations:
-            if not isinstance(op, dict):
-                continue
-            op_type = op.get("type")
-            if op_type == "column_filter":
-                field = str(op.get("field", ""))
-                include = [
-                    v for v in op.get("include", []) if isinstance(v, (str, int, float, bool))
-                ]
-                exclude = [
-                    v for v in op.get("exclude", []) if isinstance(v, (str, int, float, bool))
-                ]
-                # Compile simple single-value include filters to API params for narrowing.
-                if (
-                    field == "serial_number"
-                    and len(include) == 1
-                    and not exclude
-                    and isinstance(include[0], str)
-                ):
-                    serial_values = [include[0]]
-                elif field == "channel_no" and len(include) == 1 and not exclude:
-                    try:
-                        channel_values = [int(include[0])]
-                    except (TypeError, ValueError):
-                        pass
-                elif (
-                    field == "data_kind"
-                    and len(include) == 1
-                    and not exclude
-                    and isinstance(include[0], str)
-                ):
-                    data_kind_values = [include[0]]
-                # Always apply client-side too for correctness.
-                client_ops.append(op)
-            elif op_type == "date_range":
-                if str(op.get("field")) == "ts" and start_value is None and end_value is None:
-                    start_value = str(op.get("start"))
-                    end_value = str(op.get("end"))
-                client_ops.append(op)
-            elif op_type == "value_range":
-                client_ops.append(op)
-            else:
-                client_ops.append(op)
-
-        # /readings requires a bounded start/end window; fall back defensively.
-        if start_value is None or end_value is None:
-            end_dt = datetime.now()
-            start_dt = end_dt - timedelta(days=30)
-            start_value = start_value or start_dt.isoformat()
-            end_value = end_value or end_dt.isoformat()
-
-        params["start"] = start_value
-        params["end"] = end_value
-        if serial_values and len(serial_values) == 1:
-            params["serial"] = serial_values[0]
-        if channel_values and len(channel_values) == 1:
-            params["channel"] = channel_values[0]
-        if data_kind_values and len(data_kind_values) == 1:
-            params["data_kind"] = data_kind_values[0]
+        compiled = dataset_contract.compile_operations(dataset)
+        params = compiled.params
+        client_ops = compiled.client_operations
 
         matched: list[dict[str, Any]] = []
         total = 0
@@ -1815,69 +1865,17 @@ class WorkspaceDatasetsMixin:
 
     @staticmethod
     def _dataset_row_matches(row: dict[str, Any], operations: list[dict[str, Any]]) -> bool:
-        for op in operations:
-            op_type = op.get("type")
-            if op_type == "column_filter":
-                field = str(op.get("field", ""))
-                value = row.get(field)
-                include = op.get("include", [])
-                exclude = op.get("exclude", [])
-                if isinstance(include, list) and include:
-                    if value not in include:
-                        return False
-                if isinstance(exclude, list) and value in exclude:
-                    return False
-            elif op_type == "date_range":
-                field = str(op.get("field", "ts"))
-                raw = row.get(field)
-                if raw is None:
-                    return False
-                try:
-                    dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-                    start = datetime.fromisoformat(str(op.get("start")).replace("Z", "+00:00"))
-                    end = datetime.fromisoformat(str(op.get("end")).replace("Z", "+00:00"))
-                except Exception:
-                    return False
-                if dt.tzinfo is None and start.tzinfo is not None:
-                    start = start.replace(tzinfo=None)
-                    end = end.replace(tzinfo=None)
-                if dt.tzinfo is not None and start.tzinfo is None:
-                    dt = dt.replace(tzinfo=None)
-                if dt < start or dt > end:
-                    return False
-            elif op_type == "value_range":
-                field = str(op.get("field", "value"))
-                value = row.get(field)
-                min_raw = op.get("min")
-                max_raw = op.get("max")
-                if value is None or min_raw is None or max_raw is None:
-                    return False
-                try:
-                    num = float(value)
-                    min_v = float(min_raw)
-                    max_v = float(max_raw)
-                except (TypeError, ValueError):
-                    return False
-                if num < min_v or num > max_v:
-                    return False
-        return True
+        return dataset_contract.row_matches(row, operations)
 
 
     def _dataset_csv(self, dataset_id: str) -> io.StringIO:
         dataset = datasets.find_dataset(self._state, dataset_id)
         if not isinstance(dataset, dict):
             raise ValueError("dataset not found")
-        if not self._dataset_has_bounded_window(dataset):
-            raise ValueError(
-                "Add a Date range (ts) operation before export "
-                "(read API requires a bounded time window)."
-            )
-
-        rows, total = self._collect_dataset_rows(dataset, max_rows=DATASET_EXPORT_ROW_LIMIT + 1)
-        if total > DATASET_EXPORT_ROW_LIMIT:
-            raise ValueError(
-                f"Dataset too large to export ({total} rows; limit is {DATASET_EXPORT_ROW_LIMIT})."
-            )
+        preview = self._dataset_preview(dataset)
+        if not preview["eligible"]:
+            raise ValueError(preview["reason"])
+        rows, _total = self._collect_dataset_rows(dataset, max_rows=DATASET_EXPORT_ROW_LIMIT + 1)
 
         columns: list[str] = [c for c in DATASET_READING_FIELDS if any(c in row for row in rows)]
         extra = sorted({k for row in rows for k in row.keys() if k not in columns})

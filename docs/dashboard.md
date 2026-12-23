@@ -652,26 +652,35 @@ dataset configuration; users do not manage demand rows directly in the UI.
 Editors can edit dataset config for now (server-side admin/API authz still
 applies where used).
 
-Download:
+Preview, count, and export contract:
 
+- `dataset_contract.compile_operations()` is the single compiler shared by the
+  preview/count probe, export eligibility check, and CSV row collection. It
+  validates operations (ISO `date_range`, numeric `value_range`, scalar
+  `column_filter`), returns the bounded `/readings` `start`/`end` plus optional
+  pushdown narrowing params, and returns the ordered client-side operations.
+  Only a single include-only `column_filter` on `serial_number`, `channel_no`,
+  or `data_kind`, plus one `date_range` on `ts`, can be pushed down. Every
+  operation is still applied client-side so results match the dataset definition.
+- The row shows a `Preview count` action and an inline preview status before
+  export: matching row count, exact vs capped status, the applied filters and
+  `ts` window summary, the 10,000-row cap, and an explicit statement of which
+  operations are applied client-side only (not enforced by the read API) or
+  skipped as invalid. The status and `Download` tooltip share the same text.
 - `Download` produces a CSV named `dataset-<safe-name>-<YYYYmmdd-HHMMSS>.csv`
   containing the reading rows that match the dataset operations, not only the
-  dataset definition.
-- The row source is the read API `/readings`, paged with `limit`/`offset`.
-  Supported operations are compiled to API filters to narrow the fetch: a single
-  `serial_number`, `channel_no`, or `data_kind` include and the `ts` date range
-  become query parameters. Every operation is still applied client-side so the
-  CSV matches the definition even when an operation cannot be compiled.
+  dataset definition. It uses the same compiled request as the preview/count
+  probe and enforces the same guardrails.
 - Export is enabled only when the dataset has a `date_range` operation on `ts`
   (the read API requires a bounded `start`/`end`) and a capped probe finds at
   most 10,000 matching rows. The probe stops at 10,001 rows.
-- When the probe exceeds 10,000 rows the button is disabled with a tooltip such
-  as `Dataset too large to export (>10,000 rows)`. When the dataset has no `ts`
-  date range it is disabled with `Add a Date range (ts) operation before export.`
-  Other read API failures surface as `Export unavailable: <reason>`.
-- The row shows an inline export status with the probe's matching row count
-  boundary, the active export filter/date-range summary, and the 10,000-row cap.
-  While exporting, the button shows `Preparing...` and is disabled; admin and
+- When the probe exceeds 10,000 rows the button is disabled with
+  `Dataset too large to export (>10,000 rows; capped probe)`. When the dataset
+  has no `ts` date range it is disabled with a message explaining the bounded
+  window requirement and the 10,000-row synchronous cap. Other read API errors
+  surface as `Export unavailable: <redacted reason>` with a `Retry check`
+  action.
+- While exporting, the button shows `Preparing...` and is disabled; admin and
   mutation actions similarly disable/pending-guard their controls and show
   inline success or redacted error banners near the affected workflow.
 - Larger-than-memory exports are not attempted; there is no background export
