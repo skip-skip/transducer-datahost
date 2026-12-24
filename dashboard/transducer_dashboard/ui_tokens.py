@@ -31,6 +31,7 @@ FONT_WEIGHT_LABEL = "600"
 # -- neutral palette ----------------------------------------------------------
 COLOR_TEXT = "#1d2433"
 COLOR_MUTED = "#5b6472"
+COLOR_FOCUS = "#1f6feb"
 COLOR_SURFACE = "#ffffff"
 COLOR_SURFACE_ALT = "#fbfcfe"
 COLOR_BORDER = "#d8dde6"
@@ -61,6 +62,20 @@ BUTTON_PRIMARY = "primary"
 BUTTON_SECONDARY = "default"
 BUTTON_DANGER = "danger"
 BUTTON_QUIET = "light"  # for inline row-name actions; not a primary CTA
+
+# Visible keyboard focus hook applied to shell, drawers, tables, modals, and canvas.
+FOCUS_CSS = f"""
+.bk-btn:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {{
+  outline: 3px solid {COLOR_FOCUS} !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 0 2px #fff !important;
+}}
+"""
 
 
 def muted_text(text: str, *, tag: str = "div") -> str:
@@ -192,6 +207,10 @@ def table_header_styles() -> dict[str, str]:
         "border-bottom": BORDER,
         "align-items": "center",
         "gap": SPACE_MD,
+        "position": "sticky",
+        "top": "0",
+        "background": COLOR_SURFACE,
+        "z-index": "2",
     }
 
 

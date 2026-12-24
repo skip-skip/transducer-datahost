@@ -53,11 +53,13 @@ from .workspace_common import (
     ASPECT_OPTIONS,
     DRAWER_CSS,
     DRAWER_TITLE_CSS,
+    FOCUS_CSS,
     HEADER_CENTER_STYLE,
     HEADER_GRID_STYLE,
     HEADER_HEIGHT,
     HEADER_RIGHT_STYLE,
     LEGEND_CHANNEL_LABELS,
+    MODAL_CSS,
     MUTED_STYLE,
     NOTICE_CSS,
     PAGE_LABELS,
@@ -65,6 +67,7 @@ from .workspace_common import (
     PAGE_OPTIONS_OWNER,
     RAIL_CSS,
     RAIL_TAB_WIDTH,
+    RESPONSIVE_CSS,
     RENDERER_OPTIONS,
     SCALE_OPTIONS,
     SHELL_CSS,
@@ -77,6 +80,8 @@ from .workspace_common import (
     _tags_from_text,
     _tags_to_text,
     drawer_title,
+    row_open_button,
+    scrollable_table,
 )
 from .workspace_datasets import (
     DATASET_COLUMN_FILTER_FIELDS,
@@ -106,6 +111,7 @@ __all__ = [
     "BokehChartView",
     "DRAWER_CSS",
     "DRAWER_TITLE_CSS",
+    "FOCUS_CSS",
     "DATASET_COLUMN_FILTER_FIELDS",
     "DATASET_DATE_FIELDS",
     "DATASET_END_MODE_LABELS",
@@ -120,6 +126,7 @@ __all__ = [
     "HEADER_HEIGHT",
     "HEADER_RIGHT_STYLE",
     "LEGEND_CHANNEL_LABELS",
+    "MODAL_CSS",
     "MUTED_STYLE",
     "NOTICE_CSS",
     "PAGES",
@@ -129,6 +136,7 @@ __all__ = [
     "PublishConflict",
     "RAIL_CSS",
     "RAIL_TAB_WIDTH",
+    "RESPONSIVE_CSS",
     "RENDERER_OPTIONS",
     "SCALE_OPTIONS",
     "SHELL_CSS",
@@ -154,6 +162,8 @@ __all__ = [
     "bokeh_chart_view",
     "drawer_title",
     "linked_legend_figure",
+    "row_open_button",
+    "scrollable_table",
 ]
 
 

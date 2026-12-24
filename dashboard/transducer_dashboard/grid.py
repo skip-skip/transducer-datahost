@@ -22,6 +22,7 @@ from typing import Any
 import panel as pn
 import param
 
+from .ui_tokens import FOCUS_CSS
 from .state import (
     GRID_COLUMNS,
     GRID_ROW_HEIGHT,
@@ -106,7 +107,7 @@ GRID_CSS = """
 }
 .figure-chart-placeholder svg { width: 100%; height: 100%; }
 .figure-chart-error { color: #b42318; }
-""" + f"""
+""" + FOCUS_CSS + f"""
 :host(.scene-grid) {{ background: {GRID_BACKGROUND}; }}
 .grid-stack {{
   background-color: {GRID_BACKGROUND};
@@ -252,6 +253,7 @@ class FigureCard(pn.Column):
         ribbon = pn.widgets.Button(
             label=figure["title"],
             color="light",
+            description=f"Select figure {figure['title']}",
             css_classes=["figure-ribbon"],
             sizing_mode="stretch_width",
             margin=(0, 0, 0, 0),
@@ -298,6 +300,7 @@ class FigureCard(pn.Column):
 
     def set_title(self, title: str) -> None:
         self.ribbon.label = title
+        self.ribbon.description = f"Select figure {title}"
 
     def set_chart(self, chart: Any, *, retry: Callable[[], None] | None = None) -> None:
         objects: list[Any] = [self.ribbon, chart]
@@ -305,9 +308,11 @@ class FigureCard(pn.Column):
         if retry is not None:
             self.retry_button = pn.widgets.Button(
                 label="Retry",
+                name="Retry chart load",
                 button_type="light",
                 width=80,
                 margin=(4, 0, 0, 0),
+                description="Retry loading this chart",
                 css_classes=["td-retry-button"],
             )
             self.retry_button.on_click(lambda _event: retry())
@@ -328,6 +333,7 @@ class LegendCard(pn.Column):
         ribbon = pn.widgets.Button(
             label=legend["title"],
             color="light",
+            description=f"Select legend {legend['title']}",
             css_classes=["figure-ribbon", "legend-ribbon"],
             sizing_mode="stretch_width",
             margin=(0, 0, 0, 0),
@@ -371,6 +377,7 @@ class LegendCard(pn.Column):
 
     def set_title(self, title: str) -> None:
         self.ribbon.label = title
+        self.ribbon.description = f"Select legend {title}"
 
     def set_chart(self, chart: Any, *, retry: Callable[[], None] | None = None) -> None:
         objects: list[Any] = [self.ribbon, chart]
@@ -378,9 +385,11 @@ class LegendCard(pn.Column):
         if retry is not None:
             self.retry_button = pn.widgets.Button(
                 label="Retry",
+                name="Retry legend load",
                 button_type="light",
                 width=80,
                 margin=(4, 0, 0, 0),
+                description="Retry loading this legend",
                 css_classes=["td-retry-button"],
             )
             self.retry_button.on_click(lambda _event: retry())

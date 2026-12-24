@@ -14,7 +14,7 @@ from . import dataset_contract, datasets, scenes
 from . import ui_tokens as ui
 from .api_errors import safe_error_text
 from .read_client import ReadApiError
-from .workspace_common import retry_button
+from .workspace_common import RESPONSIVE_CSS, retry_button, row_open_button, scrollable_table
 from .state import (
     AGGREGATION_WINDOWS,
     DATASET_AGGREGATIONS,
@@ -441,6 +441,7 @@ class WorkspaceDatasetsMixin:
 
         create_button = pn.widgets.Button(
             name="Create dataset",
+            description="Create dataset",
             button_type=ui.BUTTON_PRIMARY,
             width=140,
             margin=0,
@@ -461,6 +462,8 @@ class WorkspaceDatasetsMixin:
                 pn.Column(pn.pane.HTML(ui.field_label("Window length (days)", required=True, help_text="Data coverage window (>= 1 day)."), margin=0), window_days, margin=0),
                 pn.Column(pn.pane.HTML(ui.field_label("Window end", required=True, help_text="Choose a sliding or fixed end date."), margin=0), end_mode, margin=0),
                 pn.Column(pn.pane.HTML(ui.field_label("End date", required=False, help_text="Required only when Window end is Fixed date."), margin=0), end_date, margin=0),
+                css_classes=["td-form-row"],
+                stylesheets=[RESPONSIVE_CSS],
                 sizing_mode="stretch_width",
                 styles={"align-items": "end"},
                 margin=0,
@@ -470,6 +473,8 @@ class WorkspaceDatasetsMixin:
                 pn.Column(pn.pane.HTML(ui.field_label("Aggregation method", required=True), margin=0), aggregation, margin=0),
                 pn.Column(pn.pane.HTML(ui.field_label("Frame size", required=True), margin=0), frame_size, margin=0),
                 pn.Column(pn.pane.HTML(ui.field_label("Frame unit", required=True), margin=0), frame_unit, margin=0),
+                css_classes=["td-form-row"],
+                stylesheets=[RESPONSIVE_CSS],
                 sizing_mode="stretch_width",
                 styles={"align-items": "end"},
                 margin=(4, 0, 0, 0),
@@ -501,6 +506,7 @@ class WorkspaceDatasetsMixin:
             ),
             pn.widgets.Button(
                 label="Add dataset",
+                description="Create a new dataset",
                 button_type=ui.BUTTON_PRIMARY,
                 width=120,
                 margin=0,
@@ -511,13 +517,10 @@ class WorkspaceDatasetsMixin:
             margin=(0, 0, 16, 0),
         )
 
-        rows: list[Any] = [
-            self._render_dataset_create_section(),
-            self._render_dataset_list_header(),
-        ]
+        table_rows: list[Any] = [self._render_dataset_list_header()]
         dataset_items = datasets.list_datasets(self._state)
         if not dataset_items:
-            rows.append(
+            table_rows.append(
                 pn.pane.HTML(
                     ui.empty_state("No datasets yet. Add a dataset to get started."),
                     sizing_mode="stretch_width",
@@ -526,9 +529,17 @@ class WorkspaceDatasetsMixin:
             )
         else:
             for dataset in dataset_items:
-                rows.append(self._render_dataset_row(dataset))
+                table_rows.append(self._render_dataset_row(dataset))
 
-        sections = [header, pn.Column(*rows, sizing_mode="stretch_width", margin=0)]
+        sections = [
+            header,
+            pn.Column(
+                self._render_dataset_create_section(),
+                scrollable_table(*table_rows),
+                sizing_mode="stretch_width",
+                margin=0,
+            ),
+        ]
         return pn.Column(
             *sections,
             css_classes=["td-canvas"],
@@ -942,7 +953,7 @@ class WorkspaceDatasetsMixin:
             width=220,
             margin=0,
         )
-        add_button = pn.widgets.Button(name="Add", button_type="primary", width=90, margin=0)
+        add_button = pn.widgets.Button(name="Add", description="Add selected filter operation", button_type="primary", width=90, margin=0)
         add_button.on_click(
             lambda event, did=dataset_id, sel=add_type: self._add_dataset_operation(
                 did, str(sel.value)
@@ -977,11 +988,13 @@ class WorkspaceDatasetsMixin:
             pn.Row(
                 add_type,
                 add_button,
+                css_classes=["td-form-row"],
+                stylesheets=[RESPONSIVE_CSS],
                 sizing_mode="stretch_width",
                 styles={"align-items": "end"},
                 margin=(0, 0, 12, 0),
             ),
-            pn.Column(*op_rows, sizing_mode="stretch_width", margin=0),
+            scrollable_table(*op_rows),
             sizing_mode="stretch_width",
             margin=0,
         )
@@ -990,6 +1003,7 @@ class WorkspaceDatasetsMixin:
             pn.Row(
                 pn.widgets.Button(
                     name="Back to datasets",
+                    description="Return to datasets list",
                     button_type="default",
                     width=150,
                     margin=0,
@@ -1022,13 +1036,10 @@ class WorkspaceDatasetsMixin:
             pn.pane.HTML("<strong>References</strong>", width=120, margin=0),
             pn.pane.HTML("<strong>Delete</strong>", width=100, margin=0),
             pn.pane.HTML("<strong>Download</strong>", width=120, margin=0),
+            css_classes=["td-table-head"],
+            stylesheets=[RESPONSIVE_CSS],
             sizing_mode="stretch_width",
-            styles={
-                "padding": "0.5rem 0.25rem",
-                "border-bottom": "1px solid #d8dde6",
-                "align-items": "center",
-                "gap": "0.75rem",
-            },
+            styles=ui.table_header_styles(),
             margin=0,
         )
 
@@ -1039,25 +1050,27 @@ class WorkspaceDatasetsMixin:
         ops = datasets.count_operations(dataset)
         refs = datasets.count_references(self._state, dataset_id)
 
-        name_button = pn.widgets.Button(
-            label=name,
-            button_type=ui.BUTTON_QUIET,
-            align="start",
+        name_button = row_open_button(
+            name,
+            lambda event, did=dataset_id: self._open_dataset(did),
             width=300,
-            margin=0,
+            description=f"Open dataset {name}",
         )
-        name_button.on_click(lambda event, did=dataset_id: self._open_dataset(did))
 
         delete_control: Any
         if self._dataset_delete_confirm_id == dataset_id:
-            confirm = pn.widgets.Button(label="Confirm", button_type="danger", width=72, margin=0)
-            cancel = pn.widgets.Button(label="Cancel", button_type="default", width=72, margin=0)
+            confirm = pn.widgets.Button(label="Confirm", description="Confirm dataset deletion", button_type="danger", width=72, margin=0)
+            cancel = pn.widgets.Button(label="Cancel", description="Cancel dataset deletion", button_type="default", width=72, margin=0)
             confirm.on_click(lambda event, did=dataset_id: self._confirm_delete_dataset(did))
             cancel.on_click(lambda event: self._cancel_delete_dataset())
             delete_control = pn.Row(confirm, cancel, margin=0, sizing_mode="fixed")
         else:
             delete_button = pn.widgets.Button(
-                label="Delete", button_type=ui.BUTTON_DANGER, width=72, margin=0
+                label="Delete",
+                description=f"Delete dataset {name}",
+                button_type=ui.BUTTON_DANGER,
+                width=72,
+                margin=0,
             )
             delete_button.on_click(lambda event, did=dataset_id: self._request_delete_dataset(did))
             delete_control = delete_button
@@ -1146,6 +1159,8 @@ class WorkspaceDatasetsMixin:
             pn.pane.HTML(f"<div>{refs}</div>", width=120, margin=0),
             pn.Row(delete_control, width=100, margin=0),
             pn.Column(*export_controls, width=380, margin=0),
+            css_classes=["td-table-row"],
+            stylesheets=[RESPONSIVE_CSS],
             sizing_mode="stretch_width",
             styles=ui.table_row_styles(),
             margin=0,
@@ -1250,12 +1265,14 @@ class WorkspaceDatasetsMixin:
         }.get(op_type, op_type or "Operation")
 
         up = pn.widgets.Button(
-            name="Up", button_type="default", width=55, margin=0, disabled=index == 0
+            name="Up", description="Move filter up", button_type="default", width=55, margin=0, disabled=index == 0
         )
         down = pn.widgets.Button(
-            name="Down", button_type="default", width=65, margin=0, disabled=index >= total - 1
+            name="Down", description="Move filter down", button_type="default", width=65, margin=0, disabled=index >= total - 1
         )
-        delete = pn.widgets.Button(name="Delete", button_type="danger", width=75, margin=0)
+        delete = pn.widgets.Button(
+            name="Delete", description="Delete filter", button_type="danger", width=75, margin=0
+        )
         up.on_click(
             lambda event, did=dataset_id, oid=op_id, i=index: self._move_dataset_operation(
                 did, oid, i - 1

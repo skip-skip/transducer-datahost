@@ -39,10 +39,96 @@ def retry_button(label: str, callback: Any) -> pn.widgets.Button:
         button_type=ui.BUTTON_SECONDARY,
         width=110,
         margin=(4, 0, 0, 0),
+        description=label,
         css_classes=["td-retry-button"],
+        stylesheets=[FOCUS_CSS],
     )
     button.on_click(lambda _event: callback())
     return button
+
+
+def row_open_button(
+    label: str, callback: Any, *, width: int = 220, description: str | None = None
+) -> pn.widgets.Button:
+    """Build a keyboard-operable row action with an explicit accessible name."""
+
+    button = pn.widgets.Button(
+        name=label,
+        label=label,
+        button_type=ui.BUTTON_QUIET,
+        align="start",
+        width=width,
+        margin=0,
+        description=description or f"Open {label}",
+        css_classes=["td-row-open"],
+        stylesheets=[FOCUS_CSS],
+    )
+    button.on_click(callback)
+    return button
+
+
+def scrollable_table(*objects: Any) -> pn.Column:
+    """Wrap table header/rows so narrow viewports scroll instead of clipping."""
+
+    return pn.Column(
+        *objects,
+        css_classes=["td-table-scroll"],
+        stylesheets=[FOCUS_CSS, RESPONSIVE_CSS],
+        sizing_mode="stretch_width",
+        styles={
+            "width": "100%",
+            "max-width": "100%",
+            "overflow-x": "auto",
+            "overflow-y": "visible",
+        },
+        margin=0,
+    )
+
+
+FOCUS_CSS = ui.FOCUS_CSS
+
+
+RESPONSIVE_CSS = """
+.td-table-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: visible;
+}
+.td-table-head, .td-table-row { flex-wrap: nowrap; }
+.td-header-bar { flex-wrap: wrap; }
+.td-form-row { flex-wrap: wrap; }
+@media (max-width: 900px) {
+  .td-header-bar {
+    grid-template-columns: auto 1fr !important;
+    gap: 0.5rem !important;
+    padding: 0.5rem 0.75rem !important;
+  }
+  .td-header-center { display: none !important; }
+  .td-header-right {
+    flex-wrap: wrap !important;
+    justify-content: flex-end !important;
+    gap: 0.4rem !important;
+    font-size: 0.85rem;
+  }
+  .td-form-row { gap: 0.5rem !important; }
+  .td-page-header, .td-section-header, .td-banner { overflow-wrap: anywhere; }
+}
+"""
+
+
+MODAL_CSS = f"""
+:host {{
+  max-height: calc(100vh - 2rem) !important;
+  max-width: calc(100vw - 1rem) !important;
+}}
+.bk-modal-content, .td-modal-body {{
+  max-height: calc(100vh - 4rem) !important;
+  overflow-y: auto !important;
+  box-sizing: border-box !important;
+}}
+{FOCUS_CSS}
+"""
 
 
 DRAWER_WIDTH = 340
@@ -53,6 +139,7 @@ HEADER_HEIGHT = 56
 
 SHELL_CSS = """
 .td-shell { background: #f5f6f8; }
+.td-shell :focus-visible { outline-offset: 2px; }
 .td-rail { background: #fff; }
 .td-rail-card { border: 0; }
 .td-canvas { background: #fff; padding: 1rem 1.25rem; }
@@ -69,7 +156,7 @@ SHELL_CSS = """
 .td-scene-button { text-align: left; }
 .td-pill { display:inline-block; }
 .td-banner { margin: 0.25rem 0; }
-"""
+""" + FOCUS_CSS + RESPONSIVE_CSS
 
 
 HEADER_GRID_STYLE = (
@@ -285,7 +372,7 @@ DRAWER_CSS = f"""
   padding: 0.75rem;
   box-shadow: 6px 0 16px rgba(0, 0, 0, 0.12);
 }}
-"""
+""" + FOCUS_CSS
 
 
 DRAWER_TITLE_CSS = """
@@ -567,6 +654,7 @@ class WorkspaceCommonMixin:
             self._selected_page if self._selected_page in page_options.values() else PAGE_DASHBOARDS
         )
         self.page_selector = pn.widgets.Select(
+            name="Page",
             options=page_options,
             value=page_value,
             width=160,
@@ -583,7 +671,7 @@ class WorkspaceCommonMixin:
             styles={"justify-self": "start", "align-items": "center"},
         )
         center = pn.pane.HTML(
-            f'<div style="{HEADER_CENTER_STYLE}">{summary}</div>',
+            f'<div class="td-header-center" style="{HEADER_CENTER_STYLE}">{summary}</div>',
             sizing_mode="stretch_width",
             margin=0,
         )
@@ -591,12 +679,12 @@ class WorkspaceCommonMixin:
         # Relative action resolves under the app root_path (/dashboard/ in prod).
         logout_action = LOGOUT_ROUTE.lstrip("/")
         right = pn.pane.HTML(
-            f'<div style="{HEADER_RIGHT_STYLE}">'
+            f'<div class="td-header-right" style="{HEADER_RIGHT_STYLE}">'
             f'<span class="td-muted" style="{MUTED_STYLE}">'
             f"Signed in as {label}</span>"
             f'<form method="post" action="{logout_action}" style="margin:0">'
             f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{csrf_token}">'
-            '<button type="submit">Sign out</button></form>'
+            '<button type="submit" aria-label="Sign out" title="Sign out">Sign out</button></form>'
             "</div>",
             sizing_mode="stretch_width",
             margin=0,
@@ -605,6 +693,8 @@ class WorkspaceCommonMixin:
             left,
             center,
             right,
+            css_classes=["td-header-bar"],
+            stylesheets=[RESPONSIVE_CSS],
             height=HEADER_HEIGHT,
             sizing_mode="stretch_width",
             margin=0,

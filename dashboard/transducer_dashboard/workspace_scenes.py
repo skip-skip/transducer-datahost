@@ -42,6 +42,7 @@ from .state import (
 from .workspace_charts import BokehChartView, linked_legend_figure, observation_chart_view
 from .workspace_common import (
     DRAWER_CSS,
+    FOCUS_CSS,
     RAIL_CSS,
     SPEEDDIAL_CSS,
     TOOL_OPTIONS,
@@ -804,6 +805,7 @@ class WorkspaceScenesMixin:
         self.tool_button = pn.widgets.Button(
             label=active["label"],
             icon=active["icon"],
+            description="Open canvas tool selector",
             css_classes=["td-speeddial-main"],
             margin=0,
         )
@@ -815,6 +817,7 @@ class WorkspaceScenesMixin:
             button = pn.widgets.Button(
                 label=option["label"],
                 icon=option["icon"],
+                description=f"Select {option['label']} tool",
                 margin=0,
                 sizing_mode="stretch_width",
             )
@@ -837,7 +840,7 @@ class WorkspaceScenesMixin:
             self.tool_options,
             self.tool_button,
             css_classes=["td-speeddial"],
-            stylesheets=[SPEEDDIAL_CSS],
+            stylesheets=[SPEEDDIAL_CSS, FOCUS_CSS],
             margin=0,
         )
         self._refresh_tool()
@@ -1129,6 +1132,7 @@ class WorkspaceScenesMixin:
             selected = scene["id"] == self._selected_scene_id
             button = pn.widgets.Button(
                 label=scene["name"],
+                description=f"Select scene {scene['name']}",
                 color="primary" if selected else "default",
                 sizing_mode="stretch_width",
                 css_classes=["td-scene-button"] + (["td-scene-selected"] if selected else []),
@@ -1155,6 +1159,7 @@ class WorkspaceScenesMixin:
     def _render_scene_actions(self) -> pn.Column:
         self.new_scene_button = pn.widgets.Button(
             label="+ New scene",
+            description="Create a new scene",
             color="primary",
             sizing_mode="stretch_width",
         )
@@ -1162,6 +1167,7 @@ class WorkspaceScenesMixin:
 
         self.delete_scene_button = pn.widgets.Button(
             label="Delete scene",
+            description="Delete the selected scene",
             color="danger",
             sizing_mode="stretch_width",
             disabled=self._selected_scene_id is None,
@@ -1177,12 +1183,14 @@ class WorkspaceScenesMixin:
         if self._delete_confirm and scene is not None:
             self.confirm_delete_button = pn.widgets.Button(
                 label="Delete",
+                description="Confirm scene deletion",
                 color="danger",
                 width=90,
             )
             self.confirm_delete_button.on_click(self.confirm_delete_scene)
             self.cancel_delete_button = pn.widgets.Button(
                 label="Cancel",
+                description="Cancel scene deletion",
                 color="default",
                 width=90,
             )

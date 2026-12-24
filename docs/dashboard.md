@@ -920,6 +920,18 @@ Manual browser checklist:
     releasing the local drag leaves the last local position.
 20. Test backup and restore of the volume.
 
+### Accessibility and responsive manual checks (ticket 049)
+
+Run these checks on the non-canvas pages (`Datasets`, `Connections`/`Data sources`, `Users`) and on canvas controls:
+
+- Keyboard focus is visible on buttons, inputs/selects, row-open controls, drawer toggles, and modal controls (Tab/Shift+Tab).
+- Dataset and configured-instance rows can be opened with keyboard (focus row name button, press Enter/Space) and by pointer click.
+- Icon/ambiguous controls expose an accessible name/tooltip (page selector, sign-out, canvas tool selector/options, figure/legend ribbon select, retry/delete actions).
+- At narrow widths (for example ~900px and ~390px), page header actions wrap without overlap and table/list regions scroll horizontally instead of hiding actions.
+- Forms wrap to the available width without forcing off-screen primary actions.
+- Modals (conflict, instance create/edit, user disable confirmation) fit the viewport height and keep actions reachable via internal scroll.
+- Canvas/chart behavior is unchanged: GridStack drag/resize/selection behavior and chart rendering remain the same; only surrounding controls gain focus/responsive affordances.
+
 ## 9. Boundaries
 
 Current (implemented):

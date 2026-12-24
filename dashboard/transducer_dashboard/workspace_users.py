@@ -9,6 +9,7 @@ from typing import Any
 import panel as pn
 
 from . import ui_tokens as ui
+from .workspace_common import FOCUS_CSS, RESPONSIVE_CSS
 
 
 class WorkspaceUsersMixin:
@@ -38,8 +39,18 @@ class WorkspaceUsersMixin:
             pw = pn.widgets.PasswordInput(
                 name="New password", placeholder="min 12 chars", width=180
             )
-            save_btn = pn.widgets.Button(name="Save role/active", button_type=ui.BUTTON_PRIMARY, width=130)
-            reset_btn = pn.widgets.Button(name="Reset password", button_type=ui.BUTTON_SECONDARY, width=130)
+            save_btn = pn.widgets.Button(
+                name="Save role/active",
+                description=f"Save role and active state for {u['email']}",
+                button_type=ui.BUTTON_PRIMARY,
+                width=130,
+            )
+            reset_btn = pn.widgets.Button(
+                name="Reset password",
+                description=f"Reset password for {u['email']}",
+                button_type=ui.BUTTON_SECONDARY,
+                width=130,
+            )
 
             def _save(_event, user_id=uid, role_sel=role_sel, active_toggle=active_toggle, btn=save_btn):
                 with self._pending_button(btn, busy_label="Saving...") as already:
@@ -66,8 +77,21 @@ class WorkspaceUsersMixin:
                         f"role={html.escape(str(u['role']))} · active={bool(u['is_active'])} · "
                         f"last login: {html.escape(str(u.get('last_login_at') or 'never'))}</div>"
                     ),
-                    pn.Row(role_sel, active_toggle, save_btn, sizing_mode="stretch_width"),
-                    pn.Row(pw, reset_btn, sizing_mode="stretch_width"),
+                    pn.Row(
+                        role_sel,
+                        active_toggle,
+                        save_btn,
+                        css_classes=["td-form-row"],
+                        stylesheets=[FOCUS_CSS, RESPONSIVE_CSS],
+                        sizing_mode="stretch_width",
+                    ),
+                    pn.Row(
+                        pw,
+                        reset_btn,
+                        css_classes=["td-form-row"],
+                        stylesheets=[FOCUS_CSS, RESPONSIVE_CSS],
+                        sizing_mode="stretch_width",
+                    ),
                     pn.layout.Divider(),
                     sizing_mode="stretch_width",
                 )
@@ -80,7 +104,12 @@ class WorkspaceUsersMixin:
         password = pn.widgets.PasswordInput(
             name="Initial password", placeholder="min 12 chars", width=220
         )
-        create = pn.widgets.Button(name="Create user", button_type=ui.BUTTON_PRIMARY, width=140)
+        create = pn.widgets.Button(
+            name="Create user",
+            description="Create a new user account",
+            button_type=ui.BUTTON_PRIMARY,
+            width=140,
+        )
 
         def _create(_event):
             with self._pending_button(create, busy_label="Creating...") as already:
@@ -100,17 +129,32 @@ class WorkspaceUsersMixin:
                 + notice_html
             ),
             pn.Card(
-                pn.Row(email, role, password, create, sizing_mode="stretch_width"),
+                pn.Row(
+                    email,
+                    role,
+                    password,
+                    create,
+                    css_classes=["td-form-row"],
+                    stylesheets=[FOCUS_CSS, RESPONSIVE_CSS],
+                    sizing_mode="stretch_width",
+                ),
                 title="Create user",
                 sizing_mode="stretch_width",
             ),
             pn.Card(
-                *(rows if rows else [pn.pane.HTML(ui.empty_state("No users."))]),
+                pn.Column(
+                    *(rows if rows else [pn.pane.HTML(ui.empty_state("No users."))]),
+                    css_classes=["td-table-scroll"],
+                    stylesheets=[FOCUS_CSS, RESPONSIVE_CSS],
+                    sizing_mode="stretch_width",
+                    styles={"overflow-x": "auto", "width": "100%", "max-width": "100%"},
+                ),
                 title="Accounts",
                 sizing_mode="stretch_width",
             ),
             sizing_mode="stretch_width",
             styles={"padding": "1rem", "max-width": "1100px"},
+            stylesheets=[FOCUS_CSS, RESPONSIVE_CSS],
         )
 
 

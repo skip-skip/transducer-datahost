@@ -14,7 +14,15 @@ import panel as pn
 from . import datasets
 from . import ui_tokens as ui
 from .api_errors import safe_error_text
-from .workspace_common import _json_dumps, _tags_from_text, _tags_to_text, retry_button
+from .workspace_common import (
+    MODAL_CSS,
+    RESPONSIVE_CSS,
+    _json_dumps,
+    _tags_from_text,
+    _tags_to_text,
+    retry_button,
+    row_open_button,
+)
 
 
 class WorkspaceDatasourcesMixin:
@@ -52,11 +60,13 @@ class WorkspaceDatasourcesMixin:
         )
         tpl_btn = pn.widgets.Button(
             name="Templates",
+            description="Show templates",
             button_type=ui.BUTTON_PRIMARY if self._ds_view == "templates" else ui.BUTTON_SECONDARY,
             width=120,
         )
         inst_btn = pn.widgets.Button(
             name="Instances",
+            description="Show configured instances",
             button_type=ui.BUTTON_PRIMARY if self._ds_view != "templates" else ui.BUTTON_SECONDARY,
             width=120,
         )
@@ -108,7 +118,7 @@ class WorkspaceDatasourcesMixin:
             restrict=True,
             width=340,
         )
-        add_btn = pn.widgets.Button(name="Add instance", button_type=ui.BUTTON_PRIMARY, width=130)
+        add_btn = pn.widgets.Button(name="Add instance", description="Add a configured instance", button_type=ui.BUTTON_PRIMARY, width=130)
 
         def _add_instance(_event: Any) -> None:
             raw = str(template_select.value or "").strip()
@@ -156,6 +166,8 @@ class WorkspaceDatasourcesMixin:
             title="Configured instances",
             collapsible=False,
             collapsed=False,
+            css_classes=["td-table-scroll"],
+            styles={"overflow-x": "auto", "max-width": "100%"},
             sizing_mode="stretch_width",
         )
 
@@ -169,6 +181,8 @@ class WorkspaceDatasourcesMixin:
             pn.pane.HTML("<strong>Last attempted</strong>", width=220, margin=0),
             pn.pane.HTML("<strong>Missing bindings</strong>", width=280, margin=0),
             pn.pane.HTML("<strong>Refs</strong>", width=70, margin=0),
+            css_classes=["td-table-head"],
+            stylesheets=[RESPONSIVE_CSS],
             sizing_mode="stretch_width",
             styles=ui.table_header_styles(),
             margin=0,
@@ -203,10 +217,12 @@ class WorkspaceDatasourcesMixin:
             else "All required credential bindings present"
         )
 
-        name_button = pn.widgets.Button(
-            label=name, button_type=ui.BUTTON_QUIET, align="start", width=220, margin=0
+        name_button = row_open_button(
+            name,
+            lambda _event, record=ds: self._ds_open_instance_row(record),
+            width=220,
+            description=f"Open instance {name}",
         )
-        name_button.on_click(lambda _event, record=ds: self._ds_open_instance_row(record))
 
         return pn.Row(
             name_button,
@@ -219,6 +235,8 @@ class WorkspaceDatasourcesMixin:
             pn.pane.HTML(ui.muted_text(f"last attempted: {last_attempt}"), width=220, margin=0),
             pn.pane.HTML(ui.muted_text(missing_text), width=280, margin=0),
             pn.pane.HTML(ui.muted_text(str(int(refs))), width=70, margin=0),
+            css_classes=["td-table-row"],
+            stylesheets=[RESPONSIVE_CSS],
             sizing_mode="stretch_width",
             styles=ui.table_row_styles(),
             margin=0,
@@ -279,7 +297,7 @@ class WorkspaceDatasourcesMixin:
                 ("Enable/Disable", lambda e, c=tid: self._ds_toggle_enabled(c)),
                 ("Delete", lambda e, c=tid: self._ds_delete(c)),
             ):
-                b = pn.widgets.Button(name=label, width=115)
+                b = pn.widgets.Button(name=label, description=f"{label} template", width=115)
                 b.on_click(action)
                 btn_row.append(b)
             rows.append(pn.Column(info, btn_row, pn.layout.Divider(), sizing_mode="stretch_width"))
@@ -342,10 +360,10 @@ class WorkspaceDatasourcesMixin:
             body.pop("status", None)
             return body
 
-        save_new = pn.widgets.Button(name="Create template", button_type="primary", width=140)
-        save_upd = pn.widgets.Button(name="Update template", width=140)
-        load_btn = pn.widgets.Button(name="Load by ID", width=110)
-        validate_btn = pn.widgets.Button(name="Validate definition", width=150)
+        save_new = pn.widgets.Button(name="Create template", description="Create a new template", button_type="primary", width=140)
+        save_upd = pn.widgets.Button(name="Update template", description="Update selected template", width=140)
+        load_btn = pn.widgets.Button(name="Load by ID", description="Load template by ID", width=110)
+        validate_btn = pn.widgets.Button(name="Validate definition", description="Validate template definition", width=150)
         load_btn.on_click(lambda e: self._ds_template_load(config_id.value.strip()) if config_id.value.strip() else None)
         save_new.on_click(lambda e: self._ds_template_save(False, _collect_body))
         save_upd.on_click(lambda e: self._ds_template_save(True, _collect_body))
@@ -353,14 +371,14 @@ class WorkspaceDatasourcesMixin:
 
         return pn.Column(
             pn.Card(
-                pn.Row(search, tag_filter, sizing_mode="stretch_width"),
+                pn.Row(search, tag_filter, css_classes=["td-form-row"], stylesheets=[RESPONSIVE_CSS], sizing_mode="stretch_width"),
                 *(rows or [pn.pane.HTML("<p class='td-muted'>No endpoint templates.</p>")]),
                 title="Templates (reusable definitions, no runtime status)",
                 sizing_mode="stretch_width",
             ),
             pn.Card(
-                pn.Row(config_id, name, enabled, version, sizing_mode="stretch_width"),
-                pn.Row(api_name, owner, protocol, sizing_mode="stretch_width"),
+                pn.Row(config_id, name, enabled, version, css_classes=["td-form-row"], stylesheets=[RESPONSIVE_CSS], sizing_mode="stretch_width"),
+                pn.Row(api_name, owner, protocol, css_classes=["td-form-row"], stylesheets=[RESPONSIVE_CSS], sizing_mode="stretch_width"),
                 description,
                 tags_text,
                 pn.pane.HTML("<p class='td-muted' style='margin:0.25rem 0;'>Templates declare connector/transform contracts and credential field names only. Runtime secret refs belong on instances. Unknown keys are preserved on edit.</p>"),
@@ -372,7 +390,7 @@ class WorkspaceDatasourcesMixin:
                 credential_schema_json,
                 transform_json,
                 metadata_json,
-                pn.Row(load_btn, save_new, save_upd, validate_btn, sizing_mode="stretch_width"),
+                pn.Row(load_btn, save_new, save_upd, validate_btn, css_classes=["td-form-row"], stylesheets=[RESPONSIVE_CSS], sizing_mode="stretch_width"),
                 title="Create / edit template (definition only; no secrets)",
                 sizing_mode="stretch_width",
             ),
@@ -924,15 +942,17 @@ class WorkspaceDatasourcesMixin:
 
         save_btn = pn.widgets.Button(
             name="Save instance" if is_edit else "Create instance",
+            description="Save instance configuration",
             button_type="primary",
             width=130,
         )
         test_btn = pn.widgets.Button(
             name="Test connection",
+            description="Test connection with these settings",
             button_type="default",
             width=140,
         )
-        cancel_btn = pn.widgets.Button(name="Cancel", width=90)
+        cancel_btn = pn.widgets.Button(name="Cancel", description="Close instance modal", width=90)
 
         def _on_cancel(_event: Any) -> None:
             self._ds_close_instance_modal()
@@ -1107,6 +1127,9 @@ class WorkspaceDatasourcesMixin:
             *rows,
             pn.Row(cancel_btn, test_btn, save_btn, sizing_mode="stretch_width"),
             width=620,
+            css_classes=["td-modal"],
+            stylesheets=[MODAL_CSS],
+            scroll=True,
             show_close_button=True,
             background_close=True,
         )

@@ -21,6 +21,9 @@ from .state import (
     validate_template_settings,
 )
 from .workspace_common import (
+    FOCUS_CSS,
+    MODAL_CSS,
+    RESPONSIVE_CSS,
     AGGREGATION_OPTIONS,
     ASPECT_OPTIONS,
     DRAWER_CSS,
@@ -362,6 +365,7 @@ class WorkspaceSettingsMixin:
 
         publish = pn.widgets.Button(
             label="Published",
+            description="No unpublished figure changes",
             color="default",
             disabled=True,
             sizing_mode="stretch_width",
@@ -376,11 +380,13 @@ class WorkspaceSettingsMixin:
         if self._figure_delete_confirm_id == figure_id:
             confirm = pn.widgets.Button(
                 label="Confirm delete",
+                description="Confirm figure deletion",
                 color="danger",
                 sizing_mode="stretch_width",
             )
             cancel = pn.widgets.Button(
                 label="Cancel",
+                description="Cancel figure deletion",
                 color="light",
                 sizing_mode="stretch_width",
             )
@@ -396,6 +402,7 @@ class WorkspaceSettingsMixin:
         else:
             delete = pn.widgets.Button(
                 label="Delete figure",
+                description="Delete selected figure",
                 color="danger",
                 sizing_mode="stretch_width",
             )
@@ -614,11 +621,13 @@ class WorkspaceSettingsMixin:
         if self._legend_delete_confirm_id == legend_id:
             confirm = pn.widgets.Button(
                 label="Confirm delete",
+                description="Confirm legend deletion",
                 color="danger",
                 sizing_mode="stretch_width",
             )
             cancel = pn.widgets.Button(
                 label="Cancel",
+                description="Cancel legend deletion",
                 color="light",
                 sizing_mode="stretch_width",
             )
@@ -634,6 +643,7 @@ class WorkspaceSettingsMixin:
         else:
             delete = pn.widgets.Button(
                 label="Delete legend",
+                description="Delete selected legend",
                 color="danger",
                 sizing_mode="stretch_width",
             )
@@ -1103,12 +1113,14 @@ class WorkspaceSettingsMixin:
         self.conflict_message = pn.pane.HTML("", sizing_mode="stretch_width")
         overwrite = pn.widgets.Button(
             label="Overwrite",
+            description="Overwrite server state with this draft",
             color="primary",
             sizing_mode="stretch_width",
         )
         overwrite.on_click(self._on_conflict_overwrite)
         revert = pn.widgets.Button(
             label="Revert to server state",
+            description="Discard draft and reload server state",
             color="default",
             sizing_mode="stretch_width",
         )
@@ -1120,6 +1132,9 @@ class WorkspaceSettingsMixin:
             self.conflict_message,
             pn.Row(overwrite, revert, sizing_mode="stretch_width"),
             width=520,
+            css_classes=["td-modal"],
+            stylesheets=[MODAL_CSS],
+            scroll=True,
             show_close_button=True,
             background_close=True,
         )
