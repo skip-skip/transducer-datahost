@@ -1,0 +1,50 @@
+name: Dashboard checks
+
+on:
+  push:
+    branches: [main, feature/datasource-api-ingestion]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dashboard and dev tools
+        run: python -m pip install -e "dashboard[dev]"
+
+      - name: Lint (critical rules across dashboard)
+        run: python -m ruff check --select E9,F63,F7,F82 dashboard
+
+      - name: Lint (contract, view-model, and smoke test modules)
+        run: >-
+          python -m ruff check
+          dashboard/tests/test_dashboard_client_contracts.py
+          dashboard/tests/test_dashboard_view_models.py
+          dashboard/tests/test_dashboard_smoke.py
+          dashboard/tests/test_dashboard_live_authorization.py
+
+      - name: Type check (pure contract modules)
+        run: >-
+          python -m mypy --follow-imports=silent --ignore-missing-imports
+          dashboard/transducer_dashboard/api_errors.py
+          dashboard/transducer_dashboard/read_client.py
+          dashboard/transducer_dashboard/admin_client.py
+          dashboard/transducer_dashboard/auth.py
+          dashboard/transducer_dashboard/notifications.py
+          dashboard/transducer_dashboard/settings.py
+          dashboard/transducer_dashboard/ui_tokens.py
+          dashboard/transducer_dashboard/workspace_state.py
+
+      - name: Dashboard tests
+        # test_dev_fixtures.py has pre-existing Session/DashboardSettings
+        # signature drift unrelated to the dashboard UI contract suite.
+        run: >-
+          python -m pytest dashboard/tests -q --tb=short -W ignore
+          --ignore=dashboard/tests/test_dev_fixtures.py

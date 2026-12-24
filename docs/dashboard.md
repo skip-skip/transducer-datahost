@@ -872,6 +872,31 @@ tests with 5 skips using `geofig-engine==0.9.0`. `ruff check api dashboard inges
 `mypy dashboard/transducer_dashboard`, `mypy transducer_api` (from `api/`), and
 `pip check` are clean. Browser verification remains in the checklist below.
 
+### Frontend contract tests and CI (ticket 051)
+
+- `dashboard/tests/test_dashboard_client_contracts.py` checks `ReadClient` and
+  `AdminClient` response contracts against mocked HTTP fixtures: success payloads,
+  `204` no-content chart/sync responses, `401/403/404/400/422/429/5xx` error
+  envelopes, malformed JSON/payloads, invalid PNG/Bokeh bodies, transport
+  timeouts, and redacted admin error messages.
+- `dashboard/tests/test_dashboard_view_models.py` covers the pure helpers behind
+  tickets 041-045: status/error category mapping, detail redaction, `ui_tokens`
+  status rendering, pending-button guards, shared accessible controls, page
+  selection state, dataset export status/filter summaries, and redacted
+  connection-test errors.
+- `dashboard/tests/test_dashboard_smoke.py` exercises mounted FastAPI/Panel
+  flows: login, `/dashboard/` mount, dashboards/datasets/connections page
+  renders, logout, and a representative scene/figure mutation that persists to
+  state and broadcasts to a second live shell. All fixtures are in-memory.
+- CI runs `.github/workflows/dashboard.yml` (ruff critical rules across
+  `dashboard`, full ruff on the contract/smoke modules, mypy on the pure contract
+  modules, and pytest). The local equivalent is
+  `.\scripts\check_dashboard.ps1` (see
+  [`../dashboard/README.md`](../dashboard/README.md#development)). The pytest
+  step excludes `dashboard/tests/test_dev_fixtures.py` because of pre-existing
+  `Session`/`DashboardSettings` signature drift in `dashboard/dev_fixtures.py`;
+  full-suite runs still report those two baseline failures.
+
 Manual browser checklist:
 
 1. Log in with a valid read token; an invalid token is rejected.
