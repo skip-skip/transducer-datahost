@@ -64,12 +64,22 @@ created via `DASHBOARD_BOOTSTRAP_OWNER=true`).
    role to an invalid value, or bumping `session_version` invalidates existing
    sessions. Panel actions that can mutate dashboard state or users also
    revalidate the session before acting; an invalidated session replaces the
-   view with a sign-in prompt.
+   view with a sign-in prompt and drops its live-update subscription.
 5. `POST /dashboard/logout` requires a matching CSRF field/cookie token; on
    mismatch it redirects to login without clearing the session cookie. On a
    valid token it clears the session and CSRF cookies (root-path scoped).
    Login and logout forms use shared route/CSRF constants with relative
    actions so they stay under `/dashboard/` behind Caddy.
+6. Long-lived Panel websocket sessions revalidate on a bounded interval
+   (`DASHBOARD_LIVE_SESSION_REVALIDATE_SECONDS`, default 30s, max 300s) through
+   `LiveSessionValidator`: a document periodic callback and `ChangeBroker`
+   deliveries reuse a cached DB validation within that interval, while
+   sensitive actions always revalidate immediately. On revocation
+   (deactivation, invalid role, or `session_version` bump), the shell
+   unsubscribes from the broker, clears session-local drafts/pending state,
+   replaces its view with a sign-in prompt, and the sign-in page clears the
+   stale session cookie. In-process broker delivery is fail-closed if
+   revalidation errors.
 
 Cookie properties:
 
@@ -727,6 +737,7 @@ read role needs no new table grants.
 | `DASHBOARD_SECRET_KEY` | required | Signs the session cookie; at least 16 characters |
 | `DASHBOARD_STATE_DIR` | `/var/lib/transducer-dashboard` | State directory |
 | `DASHBOARD_SESSION_MAX_AGE` | `28800` | Session lifetime (seconds); must be a positive integer |
+| `DASHBOARD_LIVE_SESSION_REVALIDATE_SECONDS` | `30` | Bounded DB revalidation interval for live Panel websocket sessions (seconds); must be 1-300 |
 | `DASHBOARD_DEFAULT_WINDOW_DAYS` | `7` | Fallback window for figures without dates (new figures default to the past 30 days); must be a positive integer and <= `DASHBOARD_MAX_RANGE_DAYS` |
 | `DASHBOARD_MAX_RANGE_DAYS` | `430` | Maximum stored figure date span; must be a positive integer and <= `READ_MAX_WINDOW_DAYS` when that read API cap is configured |
 | `DASHBOARD_MAX_POINTS` | `2000` | Chart point cap per figure; must be a positive integer |

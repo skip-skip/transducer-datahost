@@ -234,6 +234,10 @@ def create_app(
         csrf = request.cookies.get(CSRF_COOKIE_NAME) or new_csrf_token()
         resp = HTMLResponse(_login_page(None, csrf_token=csrf))
         ensure_csrf_cookie(request, resp, csrf)
+        if request.cookies.get(COOKIE_NAME):
+            # Clear a revoked/expired session cookie on the sign-in page so
+            # browsers stop sending it on subsequent requests.
+            resp.delete_cookie(COOKIE_NAME, path=cookie_path(request))
         return resp
 
     @app.post(LOGIN_ROUTE, name="login")

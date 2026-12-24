@@ -27,7 +27,7 @@ from typing import Any
 import panel as pn
 
 from . import chart_templates, datasets, scenes
-from .auth import Session
+from .auth import DEFAULT_LIVE_SESSION_REVALIDATE_SECONDS, LiveSessionValidator, Session
 from .grid import FigureCard, LegendCard, SceneGrid
 from .notifications import ChangeBroker
 from .api_errors import safe_error_text
@@ -197,6 +197,15 @@ class DashboardShell(
         self.auth_store = auth_store
         self.admin_client = admin_client
         self._document = pn.state.curdoc
+        self._session_invalidated = False
+        self._live_validator = LiveSessionValidator(
+            auth_store,
+            interval_seconds=getattr(
+                settings,
+                "live_session_revalidate_seconds",
+                DEFAULT_LIVE_SESSION_REVALIDATE_SECONDS,
+            ),
+        )
 
         self._state: dict[str, Any] = {}
         self._selected_scene_id: str | None = None
@@ -374,6 +383,25 @@ class DashboardShell(
         self.refresh()
         if self._broker is not None:
             self._broker.register(self, self._document)
+        if self._document is not None and hasattr(self._document, "add_periodic_callback"):
+            revalidate_seconds = max(
+                1,
+                int(
+                    getattr(
+                        settings,
+                        "live_session_revalidate_seconds",
+                        DEFAULT_LIVE_SESSION_REVALIDATE_SECONDS,
+                    )
+                ),
+            )
+            try:
+                self._document.add_periodic_callback(
+                    self._periodic_live_revalidation, revalidate_seconds * 1000
+                )
+            except Exception:
+                # A closing document can refuse the callback; live delivery and
+                # action guards still enforce revalidation.
+                pass
 
 
     @property

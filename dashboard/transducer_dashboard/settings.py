@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import chart_sources
+from .auth import DEFAULT_LIVE_SESSION_REVALIDATE_SECONDS, MAX_LIVE_SESSION_REVALIDATE_SECONDS
 
 DEFAULT_SITE_TIMEZONE = "America/New_York"
 DEFAULT_STATE_DIR = "/var/lib/transducer-dashboard"
@@ -97,6 +98,7 @@ class DashboardSettings:
     owner_email: str = ""
     owner_password: str = ""
     session_max_age: int = 28_800
+    live_session_revalidate_seconds: int = DEFAULT_LIVE_SESSION_REVALIDATE_SECONDS
     default_window_days: int = 7
     max_points: int = 2_000
     max_range_days: int = 430
@@ -131,6 +133,14 @@ class DashboardSettings:
 
         session_max_age = _require_positive_int(
             "DASHBOARD_SESSION_MAX_AGE", _env_int("DASHBOARD_SESSION_MAX_AGE", 28_800)
+        )
+        live_session_revalidate_seconds = _require_positive_int(
+            "DASHBOARD_LIVE_SESSION_REVALIDATE_SECONDS",
+            _env_int(
+                "DASHBOARD_LIVE_SESSION_REVALIDATE_SECONDS",
+                DEFAULT_LIVE_SESSION_REVALIDATE_SECONDS,
+            ),
+            maximum=MAX_LIVE_SESSION_REVALIDATE_SECONDS,
         )
         default_window_days = _require_positive_int(
             "DASHBOARD_DEFAULT_WINDOW_DAYS", _env_int("DASHBOARD_DEFAULT_WINDOW_DAYS", 7)
@@ -216,6 +226,7 @@ class DashboardSettings:
             owner_email=owner_email,
             owner_password=owner_password,
             session_max_age=session_max_age,
+            live_session_revalidate_seconds=live_session_revalidate_seconds,
             default_window_days=default_window_days,
             max_points=max_points,
             max_range_days=max_range_days,

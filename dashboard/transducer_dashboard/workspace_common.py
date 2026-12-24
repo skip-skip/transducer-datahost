@@ -17,7 +17,13 @@ import panel as pn
 from . import datasets, scenes
 from . import ui_tokens as ui
 from .api_errors import safe_error_text
-from .auth import CSRF_COOKIE_NAME, CSRF_FORM_FIELD, LOGIN_ROUTE, LOGOUT_ROUTE
+from .auth import (
+    CSRF_COOKIE_NAME,
+    CSRF_FORM_FIELD,
+    LOGIN_ROUTE,
+    LOGOUT_ROUTE,
+    validate_live_session,
+)
 from .notifications import ChangeEvent
 from .state import (
     PAGE_DASHBOARDS,
@@ -482,55 +488,19 @@ class WorkspaceCommonMixin:
 
     def _current_validated_session(self):
         """Return current session revalidated against auth store, or None."""
-        auth_store = getattr(self, "auth_store", None)
-        session = getattr(self, "session", None)
-        if auth_store is None or session is None:
-            return session
-        getter = getattr(auth_store, "get_by_id", None)
-        if getter is None:
-            return session
-        try:
-            user = getter(session.user_id)
-        except Exception:
-            # Fail closed for sensitive actions when session state cannot be confirmed.
-            return None
-        from .auth import validate_user_record
+        return validate_live_session(
+            getattr(self, "session", None), getattr(self, "auth_store", None)
+        )
 
-        current = validate_user_record(user)
-        if current is None:
-            return None
-        if current.user_id != int(getattr(session, "user_id", 0)):
-            return None
-        if current.session_version != int(getattr(session, "session_version", 0)):
-            return None
-        return current
+    def _sync_validated_session(
+        self, current: Any, *, refresh_cache: bool = False
+    ) -> None:
+        """Keep session identity in sync with DB; optionally refresh the cache.
 
-    def _require_active_session(self, *, action: str = "continue") -> bool:
-        """Revalidate session before sensitive Panel mutations/actions.
-
-        Returns True when action may proceed. On invalidation, replaces the view
-        with a sign-in prompt and returns False. When no auth store is configured
-        (e.g. tests/legacy wiring), the existing session is accepted.
+        Cache hits during live-update authorization must not extend the TTL,
+        otherwise frequent updates would postpone DB revalidation indefinitely.
         """
-        auth_store = getattr(self, "auth_store", None)
-        if auth_store is None:
-            return True
-        current = self._current_validated_session()
-        if current is None:
-            self._session_invalidated = True
-            self._clear_notice()
-            self._view.objects = [
-                pn.Column(
-                    pn.pane.Markdown("# Transducer dashboard"),
-                    pn.pane.HTML(
-                        "<p>Your session is no longer valid. "
-                        f'<a href="{LOGIN_ROUTE.lstrip("/")}">Sign in again</a>.</p>'
-                    ),
-                )
-            ]
-            return False
-        # Keep role/email/version in sync with DB for this session, but avoid
-        # replacing legacy session objects when nothing changed.
+
         session = getattr(self, "session", None)
         if (
             str(getattr(session, "role", "")) != current.role
@@ -538,7 +508,97 @@ class WorkspaceCommonMixin:
             or int(getattr(session, "session_version", 0)) != current.session_version
         ):
             self.session = current
+        validator = getattr(self, "_live_validator", None)
+        if validator is not None and refresh_cache:
+            validator.record(current)
+
+    def _invalidate_live_session(self) -> None:
+        """Stop live updates and clear session-local state on revocation."""
+
+        self._session_invalidated = True
+        validator = getattr(self, "_live_validator", None)
+        if validator is not None:
+            validator.invalidate()
+        broker = getattr(self, "_broker", None)
+        if broker is not None:
+            broker.unregister(self)
+        for field in (
+            "_drafts",
+            "_draft_baselines",
+            "_dataset_sync_pending",
+            "_dataset_export_pending",
+        ):
+            container = getattr(self, field, None)
+            if isinstance(container, (dict, set)):
+                container.clear()
+        for field in (
+            "_pending_publish",
+            "_figure_delete_confirm_id",
+            "_legend_delete_confirm_id",
+            "_dataset_delete_confirm_id",
+        ):
+            if hasattr(self, field):
+                setattr(self, field, None)
+        self._clear_notice()
+        self._view.objects = [
+            pn.Column(
+                pn.pane.Markdown("# Transducer dashboard"),
+                pn.pane.HTML(
+                    "<p>Your session is no longer valid. "
+                    f'<a href="{LOGIN_ROUTE.lstrip("/")}">Sign in again</a>.</p>'
+                ),
+            )
+        ]
+
+    def _require_active_session(self, *, action: str = "continue") -> bool:
+        """Revalidate session before sensitive Panel mutations/actions.
+
+        Returns True when action may proceed. On invalidation, drops the live
+        subscription and replaces the view with a sign-in prompt. When no auth
+        store is configured (e.g. tests/legacy wiring), the existing session is
+        accepted.
+        """
+        if getattr(self, "_session_invalidated", False):
+            return False
+        auth_store = getattr(self, "auth_store", None)
+        if auth_store is None:
+            return True
+        current = self._current_validated_session()
+        if current is None:
+            self._invalidate_live_session()
+            return False
+        self._sync_validated_session(current, refresh_cache=True)
         return True
+
+    def authorize_live_update(self) -> bool:
+        """Revalidate a long-lived websocket session on a bounded interval.
+
+        Used by ``ChangeBroker`` before queuing/flushing remote changes and by
+        the Panel document periodic callback. Fails closed on revocation or
+        auth-store errors.
+        """
+
+        if getattr(self, "_session_invalidated", False):
+            return False
+        validator = getattr(self, "_live_validator", None)
+        if validator is None:
+            return self._require_active_session(action="receive live updates")
+        current = validator.check(getattr(self, "session", None))
+        if current is None:
+            self._invalidate_live_session()
+            return False
+        self._sync_validated_session(current)
+        return True
+
+    def _refresh_live_session(self) -> bool:
+        """Periodic websocket revalidation (no DB hit within the TTL)."""
+
+        return self.authorize_live_update()
+
+    def _periodic_live_revalidation(self) -> None:
+        """Document periodic-callback wrapper with the expected None return."""
+
+        self._refresh_live_session()
 
     def _notify(self, message: str, *, error: bool = False) -> None:
         # The sequence number restarts the CSS fade when the same message is

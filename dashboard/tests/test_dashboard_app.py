@@ -520,9 +520,11 @@ def test_session_cookie_is_invalidated_after_user_deactivation(tmp_path) -> None
 
         auth.users[1]["is_active"] = False
         assert codec.validated_session_from_cookies({COOKIE_NAME: raw}, auth) is None
-        # login page should no longer treat cookie as authenticated
+        # login page should no longer treat cookie as authenticated and clears it
         resp = test_client.get("/login", follow_redirects=False)
         assert resp.status_code == 200
+        cookies = resp.headers.get_list("set-cookie")
+        assert any(c.startswith(f'{COOKIE_NAME}=""') or c.startswith(f"{COOKIE_NAME}=;") for c in cookies)
 
 
 def test_session_cookie_is_invalidated_after_session_version_bump(tmp_path) -> None:

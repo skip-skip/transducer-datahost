@@ -8,7 +8,7 @@ import hmac
 import os
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +21,8 @@ CSRF_FORM_FIELD = "csrf_token"
 LOGIN_ROUTE = "/login"
 LOGOUT_ROUTE = "/logout"
 ALLOWED_ROLES = {"owner", "editor"}
+DEFAULT_LIVE_SESSION_REVALIDATE_SECONDS = 30
+MAX_LIVE_SESSION_REVALIDATE_SECONDS = 300
 
 
 def normalize_email(email: str) -> str:
@@ -121,6 +123,101 @@ def _session_from_user_record(user: Mapping[str, Any] | None) -> Session | None:
     return validate_user_record(user)
 
 
+def validate_live_session(
+    session: Session | None,
+    auth_store: Any | None,
+) -> Session | None:
+    """Revalidate an established Session against current DB user state.
+
+    Shared invalidation rule for cookie resolution, Panel action guards, and
+    long-lived live sessions: deactivated users, invalid roles, and
+    ``session_version`` bumps revoke the session. Role/email changes are
+    allowed and return the DB-authoritative session. Fails closed when the
+    auth store cannot be read.
+    """
+
+    if session is None:
+        return None
+    if auth_store is None:
+        return session
+    getter = getattr(auth_store, "get_by_id", None)
+    if getter is None:
+        return session
+    try:
+        user = getter(session.user_id)
+    except Exception:
+        return None
+    current = validate_user_record(user)
+    if current is None:
+        return None
+    if current.user_id != int(session.user_id):
+        return None
+    if current.session_version != int(session.session_version):
+        return None
+    return current
+
+
+class LiveSessionValidator:
+    """Bounded-interval revalidation cache for one live Panel websocket session.
+
+    Broker deliveries and periodic websocket checks call ``check()``; at most
+    one DB lookup happens per ``interval_seconds``. Sensitive user actions call
+    ``_require_active_session()`` for immediate revalidation and refresh this
+    cache via ``record()``.
+    """
+
+    def __init__(
+        self,
+        auth_store: Any | None,
+        *,
+        interval_seconds: float = DEFAULT_LIVE_SESSION_REVALIDATE_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._auth_store = auth_store
+        self._interval = max(0.0, float(interval_seconds))
+        self._clock = clock
+        self._checked_at: float | None = None
+        self._cached: Session | None = None
+
+    def check(self, session: Session | None) -> Session | None:
+        """Return the validated Session, or None if revoked (cached for TTL)."""
+
+        if session is None:
+            return None
+        now = self._clock()
+        cached = self._cached
+        if (
+            self._checked_at is not None
+            and now - self._checked_at < self._interval
+            and (
+                cached is None
+                or (
+                    cached.user_id == int(session.user_id)
+                    and cached.session_version == int(session.session_version)
+                )
+            )
+        ):
+            return cached
+        current = validate_live_session(session, self._auth_store)
+        # Cache failures too (fail-closed) so an auth-store outage cannot
+        # trigger a DB attempt on every live event within the interval.
+        self._record(current, now)
+        return current
+
+    def record(self, session: Session) -> None:
+        """Seed/refresh the cache after an authoritative fresh validation."""
+
+        self._record(session, self._clock())
+
+    def invalidate(self) -> None:
+        self._checked_at = None
+        self._cached = None
+
+    def _record(self, session: Session | None, now: float) -> None:
+        self._checked_at = now
+        self._cached = session
+
+
 class SessionCodec:
     """Sign, verify, and decode the dashboard session cookie."""
 
@@ -179,14 +276,7 @@ class SessionCodec:
         session = self.from_cookies(cookies)
         if session is None or auth_store is None:
             return session
-        user = auth_store.get_by_id(session.user_id)
-        current = _session_from_user_record(user)
-        if current is None:
-            return None
-        if current.user_id != session.user_id or current.session_version != session.session_version:
-            return None
-        # Role/email may change; treat DB as source of truth after validation.
-        return current
+        return validate_live_session(session, auth_store)
 
 
 def new_csrf_token() -> str:

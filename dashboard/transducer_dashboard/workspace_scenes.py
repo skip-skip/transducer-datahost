@@ -901,6 +901,8 @@ class WorkspaceScenesMixin:
 
         if not events:
             return
+        if not self.authorize_live_update():
+            return
         try:
             self._state = self.store.load()
         except StateError as exc:

@@ -9,6 +9,7 @@ ENV_VARS = (
     "DASHBOARD_SECRET_KEY",
     "DASHBOARD_STATE_DIR",
     "DASHBOARD_SESSION_MAX_AGE",
+    "DASHBOARD_LIVE_SESSION_REVALIDATE_SECONDS",
     "DASHBOARD_DEFAULT_WINDOW_DAYS",
     "DASHBOARD_MAX_POINTS",
     "DASHBOARD_MAX_RANGE_DAYS",
@@ -72,6 +73,7 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     assert settings.state_dir == tmp_path
     assert settings.state_path == tmp_path / "state.json"
     assert settings.session_max_age == 28_800
+    assert settings.live_session_revalidate_seconds == 30
     assert settings.default_window_days == 7
     assert settings.max_points == 2_000
     assert settings.max_range_days == 430
@@ -86,6 +88,7 @@ def test_parses_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv("DASHBOARD_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("READ_API_URL", "http://read-api:9000/")
     monkeypatch.setenv("DASHBOARD_SESSION_MAX_AGE", "60")
+    monkeypatch.setenv("DASHBOARD_LIVE_SESSION_REVALIDATE_SECONDS", "45")
     monkeypatch.setenv("DASHBOARD_DEFAULT_WINDOW_DAYS", "30")
     monkeypatch.setenv("DASHBOARD_MAX_POINTS", "500")
     monkeypatch.setenv("DASHBOARD_MAX_RANGE_DAYS", "60")
@@ -96,6 +99,7 @@ def test_parses_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 
     assert settings.read_api_url == "http://read-api:9000"
     assert settings.session_max_age == 60
+    assert settings.live_session_revalidate_seconds == 45
     assert settings.default_window_days == 30
     assert settings.max_points == 500
     assert settings.max_range_days == 60
@@ -120,6 +124,16 @@ def test_max_range_days_must_be_positive(monkeypatch: pytest.MonkeyPatch, tmp_pa
     [
         ("DASHBOARD_SESSION_MAX_AGE", "0", "DASHBOARD_SESSION_MAX_AGE must be a positive integer"),
         ("DASHBOARD_SESSION_MAX_AGE", "nope", "DASHBOARD_SESSION_MAX_AGE must be an integer"),
+        (
+            "DASHBOARD_LIVE_SESSION_REVALIDATE_SECONDS",
+            "0",
+            "DASHBOARD_LIVE_SESSION_REVALIDATE_SECONDS must be a positive integer",
+        ),
+        (
+            "DASHBOARD_LIVE_SESSION_REVALIDATE_SECONDS",
+            "301",
+            "DASHBOARD_LIVE_SESSION_REVALIDATE_SECONDS must be <= 300",
+        ),
         ("DASHBOARD_DEFAULT_WINDOW_DAYS", "-1", "DASHBOARD_DEFAULT_WINDOW_DAYS must be a positive integer"),
         ("DASHBOARD_MAX_POINTS", "0", "DASHBOARD_MAX_POINTS must be a positive integer"),
         ("DASHBOARD_MAX_RANGE_DAYS", "NaN-ish", "DASHBOARD_MAX_RANGE_DAYS must be an integer"),

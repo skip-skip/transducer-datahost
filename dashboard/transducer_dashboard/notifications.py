@@ -47,13 +47,19 @@ ChangeEvent: TypeAlias = CardChanged | LayoutChanged | SceneDeleted
 
 
 class ChangeSink(Protocol):
-    """The part of a dashboard shell the broker needs."""
+    """The part of a dashboard shell the broker needs.
+
+    Shells may also implement ``authorize_live_update() -> bool``; when present,
+    the broker calls it (fail-closed) before queuing or flushing live updates so
+    revoked sessions are unsubscribed and stop receiving changes.
+    """
 
     def on_remote_changes(self, events: Sequence[ChangeEvent]) -> None: ...
 
 
 class _Subscriber:
-    def __init__(self, sink: ChangeSink, document: Any | None) -> None:
+    def __init__(self, key: int, sink: ChangeSink, document: Any | None) -> None:
+        self.key = key
         self.sink_ref: weakref.ReferenceType[ChangeSink] = weakref.ref(sink)
         self.document = document
         self.pending: list[ChangeEvent] = []
@@ -112,7 +118,7 @@ class ChangeBroker:
 
         key = id(sink)
         with self._lock:
-            subscriber = _Subscriber(sink, document)
+            subscriber = _Subscriber(key, sink, document)
             self._subscribers[key] = subscriber
         if document is not None:
             sink_ref = subscriber.sink_ref
@@ -138,6 +144,10 @@ class ChangeBroker:
                     self._subscribers.pop(key, None)
                     continue
                 if sink is origin:
+                    continue
+                if not self._authorizes(sink):
+                    # Revoked or unreadable live session: stop delivering updates.
+                    self._subscribers.pop(key, None)
                     continue
                 subscriber.pending.append(event)
                 if subscriber.document is None:
@@ -165,6 +175,9 @@ class ChangeBroker:
                 pending = subscriber.pending
                 subscriber.pending = []
                 sink = subscriber.sink_ref()
+                if sink is not None and not self._authorizes(sink):
+                    self._subscribers.pop(subscriber.key, None)
+                    sink = None
             if sink is None or not pending:
                 return
             sink.on_remote_changes(merge_events(pending))
@@ -176,6 +189,18 @@ class ChangeBroker:
             # the scheduled flag so a later publish can try again if it returns.
             with self._lock:
                 subscriber.scheduled = False
+
+    @staticmethod
+    def _authorizes(sink: ChangeSink) -> bool:
+        """Check a shell's live-session authorization; fail closed on error."""
+
+        check = getattr(sink, "authorize_live_update", None)
+        if check is None:
+            return True
+        try:
+            return bool(check())
+        except Exception:
+            return False
 
     def _remove(
         self, key: int, sink_ref: weakref.ReferenceType[ChangeSink]
