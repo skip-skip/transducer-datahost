@@ -13,7 +13,7 @@ import os
 import struct
 import tempfile
 import zlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -284,6 +284,138 @@ class FakeReadClient:
                     }
                 )
         return rows
+
+    def readings(
+        self,
+        token: str,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        serial: str | None = None,
+        channel: int | None = None,
+        data_kind: str | None = None,
+        tz: str = "local",
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Deterministic paged stand-in for ``ReadClient.readings`` (ticket 052).
+
+        Returns the same ``{"data": [...], "pagination": {...}}`` shape as the
+        read API so local dev loops exercise realistic dataset preview/export
+        code paths instead of silently skipping ``readings``.
+        """
+
+        self._check(token)
+        try:
+            end_dt = datetime.fromisoformat(end) if end else datetime.now(UTC)
+            start_dt = (
+                datetime.fromisoformat(start)
+                if start
+                else end_dt - timedelta(days=7)
+            )
+        except ValueError as exc:
+            raise ReadApiError(400, "start and end must be ISO timestamps") from exc
+        if end_dt <= start_dt:
+            return {
+                "data": [],
+                "pagination": {
+                    "limit": limit,
+                    "offset": offset,
+                    "count": 0,
+                    "has_more": False,
+                },
+                "tz": tz,
+            }
+        rows = self._reading_rows(
+            start_dt,
+            end_dt,
+            serial=serial,
+            channel=channel,
+            data_kind=data_kind,
+        )
+        total = len(rows)
+        page = rows[max(0, offset) : max(0, offset) + max(0, limit)]
+        return {
+            "data": page,
+            "pagination": {
+                "limit": limit,
+                "offset": offset,
+                "count": len(page),
+                "total": total,
+                "has_more": max(0, offset) + len(page) < total,
+            },
+            "tz": tz,
+        }
+
+    def _reading_rows(
+        self,
+        start_dt: datetime,
+        end_dt: datetime,
+        *,
+        serial: str | None = None,
+        channel: int | None = None,
+        data_kind: str | None = None,
+    ) -> list[dict[str, Any]]:
+        selected = [
+            dict(row)
+            for row in SERIES
+            if (serial is None or row["serial_number"] == serial)
+            and (channel is None or row["channel_no"] == channel)
+            and (data_kind is None or row["data_kind"] == data_kind)
+        ]
+        if not selected:
+            return []
+        target = max(2, min(POINT_LIMIT // len(selected), 32))
+        step = (end_dt - start_dt) / (target - 1)
+        rows: list[dict[str, Any]] = []
+        for member in selected:
+            series_id = member["series_id"]
+            location_id, location = self._series_location(series_id)
+            base = 2.0 + (series_id % 7)
+            amplitude = 0.6 + (series_id % 5) * 0.2
+            phase = series_id * 0.7
+            for index in range(target):
+                ts = start_dt + step * index
+                value = (
+                    base
+                    + amplitude * math.sin(index / 6.0 + phase)
+                    + 0.15 * math.sin(index / 1.7 + phase)
+                )
+                rows.append(
+                    {
+                        "location": location,
+                        "location_id": location_id,
+                        "serial_number": member["serial_number"],
+                        "channel_no": member["channel_no"],
+                        "identification": member["identification"],
+                        "unit": member["unit"],
+                        "data_kind": member["data_kind"],
+                        "series_id": series_id,
+                        "file_id": 1000 + series_id,
+                        "ts": ts.replace(microsecond=0).isoformat(),
+                        "ts_utc": (
+                            ts if ts.tzinfo else ts.replace(tzinfo=UTC)
+                        ).replace(microsecond=0).astimezone(UTC).isoformat(),
+                        "value": round(value, 4),
+                        "filename": f"dev-series-{series_id}.xle",
+                        "download_time": end_dt.replace(microsecond=0).isoformat(),
+                        "is_aquifer_test": False,
+                        "timezone": DEFAULT_SITE_TIMEZONE,
+                    }
+                )
+        rows.sort(key=lambda row: (row["ts"], row["series_id"]))
+        return rows
+
+    @staticmethod
+    def _series_location(series_id: int) -> tuple[int | None, str]:
+        for location_id, series_ids in SERIES_BY_LOCATION.items():
+            if series_id in series_ids:
+                name = next(
+                    (row["name"] for row in LOCATIONS if row["location_id"] == location_id),
+                    str(location_id),
+                )
+                return location_id, name
+        return None, ""
 
     def chart_png(self, token: str, *, params: dict[str, Any]) -> bytes:
         """Return a deterministic stand-in for the rendered chart endpoint."""

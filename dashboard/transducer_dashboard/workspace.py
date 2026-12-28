@@ -22,6 +22,7 @@ from __future__ import annotations
 # Imported for backward-compatible ``transducer_dashboard.workspace.secrets``
 # monkeypatch targets; generated instance IDs live in workspace_datasources.py.
 import secrets  # noqa: F401
+import threading
 from typing import Any
 
 import panel as pn
@@ -198,6 +199,15 @@ class DashboardShell(
         self.admin_client = admin_client
         self._document = pn.state.curdoc
         self._session_invalidated = False
+        # Monotonically increasing generation for cancellable background dataset
+        # probes. Bumped on every re-render/session teardown; workers stop paging
+        # as soon as their epoch is stale and results are applied only on a match.
+        self._dataset_render_epoch = 0
+        self._dataset_probe_lock = threading.Lock()
+        self._dataset_probe_pending: dict[str, tuple[int, str]] = {}
+        self._dataset_probe_threads: set[threading.Thread] = set()
+        self._dataset_probe_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._dataset_session_destroyed = False
         self._live_validator = LiveSessionValidator(
             auth_store,
             interval_seconds=getattr(
@@ -383,6 +393,13 @@ class DashboardShell(
         self.refresh()
         if self._broker is not None:
             self._broker.register(self, self._document)
+        if self._document is not None and hasattr(self._document, "on_session_destroyed"):
+            try:
+                self._document.on_session_destroyed(self._on_session_destroyed)
+            except Exception:
+                # A closing document can refuse registration; epoch checks still
+                # guard background probes.
+                pass
         if self._document is not None and hasattr(self._document, "add_periodic_callback"):
             revalidate_seconds = max(
                 1,
@@ -592,35 +609,107 @@ class DashboardShell(
             self._notify(str(exc), error=True)
 
 
+    def _bump_dataset_render_epoch(self) -> None:
+        """Invalidate in-flight dataset probes before replacing their widgets."""
+
+        self._dataset_render_epoch += 1
+        with self._dataset_probe_lock:
+            self._dataset_probe_pending.clear()
+            self._dataset_export_widgets.clear()
+
+
+    def _invalidate_dataset_probes(self) -> None:
+        """Cancel all background probes on session teardown/revocation."""
+
+        self._dataset_session_destroyed = True
+        self._bump_dataset_render_epoch()
+        with self._dataset_probe_lock:
+            self._dataset_probe_cache.clear()
+
+
+    def _on_session_destroyed(self, _document: Any = None) -> None:
+        """Bokeh session teardown callback: stop all outstanding probe work."""
+
+        self._invalidate_dataset_probes()
+
+
+    def _capture_render_caches(self) -> dict[str, Any]:
+        return {
+            "scene_buttons": self._scene_buttons,
+            "grid": self._grid,
+            "figure_cards": self._figure_cards,
+            "bokeh_views": self._bokeh_views,
+            "legend_cards": self._legend_cards,
+            "grid_item_ids": self._grid_item_ids,
+            "tray_card": self.tray_card,
+            "tray_body": self.tray_body,
+            "settings_card": self.settings_card,
+            "settings_body": self.settings_body,
+            "rail": self.rail,
+            "page_selector": self.page_selector,
+            "view_objects": list(self._view.objects),
+            "export_widgets": dict(self._dataset_export_widgets),
+        }
+
+
+    def _restore_render_caches(self, saved: dict[str, Any]) -> None:
+        self._scene_buttons = saved["scene_buttons"]
+        self._grid = saved["grid"]
+        self._figure_cards = saved["figure_cards"]
+        self._bokeh_views = saved["bokeh_views"]
+        self._legend_cards = saved["legend_cards"]
+        self._grid_item_ids = saved["grid_item_ids"]
+        self.tray_card = saved["tray_card"]
+        self.tray_body = saved["tray_body"]
+        self.settings_card = saved["settings_card"]
+        self.settings_body = saved["settings_body"]
+        self.rail = saved["rail"]
+        self.page_selector = saved["page_selector"]
+        self._dataset_export_widgets = saved["export_widgets"]
+        self._view.objects = saved["view_objects"]
+
+
     def refresh(self) -> None:
         self._render()
 
 
     def _render(self) -> None:
-        self._prune_drafts()
-        self._scene_buttons = {}
-        self._grid = None
-        self._figure_cards = {}
-        self._bokeh_views = {}
-        self._legend_cards = {}
-        self._grid_item_ids = {}
-        self.tray_card = None
-        self.tray_body = None
-        self.settings_card = None
-        self.settings_body = None
-        self.rail = None
-        self._refresh_tool()
-        objects: list[Any] = [
-            self._render_header(),
-            self._render_page(),
-            self.conflict_modal,
-        ]
-        if self._ds_add_modal is not None:
-            objects.append(self._ds_add_modal)
-        objects.append(self.notice)
-        if self._selected_page == PAGE_DASHBOARDS:
-            objects.append(self.tool_dial)
-        self._view.objects = objects
+        # Every render replaces the widget set, so older probe completions must
+        # no longer be allowed to mutate it.
+        saved = self._capture_render_caches()
+        self._bump_dataset_render_epoch()
+        try:
+            self._prune_drafts()
+            self._scene_buttons = {}
+            self._grid = None
+            self._figure_cards = {}
+            self._bokeh_views = {}
+            self._legend_cards = {}
+            self._grid_item_ids = {}
+            self.tray_card = None
+            self.tray_body = None
+            self.settings_card = None
+            self.settings_body = None
+            self.rail = None
+            self._refresh_tool()
+            objects: list[Any] = [
+                self._render_header(),
+                self._render_page(),
+                self.conflict_modal,
+            ]
+            if self._ds_add_modal is not None:
+                objects.append(self._ds_add_modal)
+            objects.append(self.notice)
+            if self._selected_page == PAGE_DASHBOARDS:
+                objects.append(self.tool_dial)
+            # Swap caches and visible content together, only after successful render.
+            self._view.objects = objects
+        except Exception:
+            self._restore_render_caches(saved)
+            raise
+        schedule_checks = getattr(self, "_schedule_dataset_preview_checks", None)
+        if callable(schedule_checks):
+            schedule_checks()
 
 
     def _is_owner(self) -> bool:

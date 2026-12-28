@@ -417,8 +417,13 @@ title and count are not repeated there.
 The page selector replaces the former brand text and switches between the
 Dashboards workspace and the Datasets browser. The selected page is persisted
 per token label in `ui[<label>].page` (default `dashboards`), so a reload returns
-to the last page. The Datasets page hides the scene name in the header center
-because it does not operate on a scene.
+to the last page. Switching pages swaps the visible view immediately; the page
+is persisted only after a successful swap, and a render failure rolls the
+selector, visible canvas, and persisted page back with an error notice. The
+Datasets list and detail renders use only local state and the pure compiled
+operation summary — they never call `/readings` — so switching to or refreshing
+Datasets does not block the server event loop. The Datasets page hides the scene
+name in the header center because it does not operate on a scene.
 
 Left rail (two independent full-height ribbon drawers):
 
@@ -677,13 +682,26 @@ Preview, count, and export contract:
   `ts` window summary, the 10,000-row cap, and an explicit statement of which
   operations are applied client-side only (not enforced by the read API) or
   skipped as invalid. The status and `Download` tooltip share the same text.
+- Initial render shows `Not checked yet` (or a short-TTL cached result keyed by
+  dataset configuration); `Download` stays disabled until an explicit preview or
+  a cached eligible result exists. On a live server session, entering Datasets
+  schedules bounded background automatic checks (2,000-row sample) and shows
+  `Checking...` with disabled controls while they run. All `/readings` checks
+  run off the event loop on worker threads, show busy feedback synchronously,
+  and marshal widget updates back under the Document lock. A per-shell
+  generation counter cancels in-flight checks on page switch, re-render,
+  dataset mutation, or session teardown, so stale completions never update a
+  newer widget set.
 - `Download` produces a CSV named `dataset-<safe-name>-<YYYYmmdd-HHMMSS>.csv`
   containing the reading rows that match the dataset operations, not only the
   dataset definition. It uses the same compiled request as the preview/count
   probe and enforces the same guardrails.
 - Export is enabled only when the dataset has a `date_range` operation on `ts`
   (the read API requires a bounded `start`/`end`) and a capped probe finds at
-  most 10,000 matching rows. The probe stops at 10,001 rows.
+  most 10,000 matching rows. The probe stops at 10,001 rows. An explicit
+  `Preview count` / `Retry check` performs that full capped probe; the CSV
+  export's single capped collection performs both the guardrail check and row
+  gathering without a redundant extra preview scan.
 - When the probe exceeds 10,000 rows the button is disabled with
   `Dataset too large to export (>10,000 rows; capped probe)`. When the dataset
   has no `ts` date range it is disabled with a message explaining the bounded

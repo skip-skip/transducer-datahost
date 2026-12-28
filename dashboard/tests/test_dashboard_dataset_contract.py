@@ -167,6 +167,8 @@ def test_preview_button_reports_count_cap_and_client_side_filters(tmp_path) -> N
         "pagination": {"count": 2},
     }
     shell._render_dataset_row(datasets.get_dataset(shell._state, did))
+    # Rendering alone never probes readings; trigger explicit preview first.
+    shell._preview_dataset(did)
     widgets = shell._dataset_export_widgets[did]
     preview_button = widgets["preview"]
     assert preview_button.label == "Preview count"

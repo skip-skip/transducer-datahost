@@ -516,6 +516,9 @@ class WorkspaceCommonMixin:
         """Stop live updates and clear session-local state on revocation."""
 
         self._session_invalidated = True
+        cancel_probes = getattr(self, "_invalidate_dataset_probes", None)
+        if callable(cancel_probes):
+            cancel_probes()
         validator = getattr(self, "_live_validator", None)
         if validator is not None:
             validator.invalidate()
@@ -794,14 +797,37 @@ class WorkspaceCommonMixin:
         page = event.new
         if page not in PAGES or page == self._selected_page:
             return
+        previous_page = self._selected_page
+        # Invalidate any in-flight dataset probes before replacing their widgets.
+        bump_epoch = getattr(self, "_bump_dataset_render_epoch", None)
+        if callable(bump_epoch):
+            bump_epoch()
         self._selected_page = page
         self._cancel_pending_publish()
         self._ds_close_instance_modal()
         self._delete_confirm = False
         self._dataset_delete_confirm_id = None
         self._clear_notice()
+        try:
+            # Swap the visible view first; persist only after it succeeds so a
+            # failed render never strands the dropdown against the old canvas.
+            self.refresh()
+        except Exception as exc:
+            self._selected_page = previous_page
+            if self.page_selector is not None:
+                self.page_selector.value = previous_page
+            label = PAGE_LABELS.get(page, page)
+            self._notify(
+                f"Could not open {label}: {safe_error_text(exc, service='dashboard')}",
+                error=True,
+            )
+            try:
+                self.refresh()
+            except Exception:
+                # Keep the error banner visible even if rollback rendering fails.
+                pass
+            return
         self._save_ui()
-        self.refresh()
 
 
     @contextmanager

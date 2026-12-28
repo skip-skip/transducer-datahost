@@ -42,6 +42,12 @@ class ReadApiError(RuntimeError):
 
 
 class ReadClient:
+    """Read-only API client backed by a shared, thread-safe ``httpx.Client``.
+
+    ``httpx.Client`` guards its connection pool with locks, so one instance can
+    be shared by the Panel event loop and background dataset preview workers.
+    """
+
     def __init__(self, base_url: str, timeout: float = 15.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)

@@ -1,6 +1,6 @@
 # 052 - Datasets page switch blocks on synchronous row probes and appears not to load until reload
 
-- Status: open
+- Status: closed
 - Priority: high
 - Owner: unassigned
 - Related: `docs/todos/closed/047-dataset-preview-and-export-contract.md`, `dashboard/transducer_dashboard/workspace_common.py`, `dashboard/transducer_dashboard/workspace.py`, `dashboard/transducer_dashboard/workspace_datasets.py`, `dashboard/transducer_dashboard/dataset_contract.py`, `dashboard/transducer_dashboard/read_client.py`, `dashboard/dev_fixtures.py`, `docs/dashboard.md`
@@ -57,13 +57,13 @@ Make switching to Datasets (and rendering/refreshing it) immediate and non-block
 
 ## Acceptance criteria
 
-- [ ] Selecting Datasets swaps the visible view from Dashboards to Datasets without waiting on `client.readings`; `_render_datasets_page` and `_render_dataset_row` issue zero `readings` calls.
-- [ ] With a multi-page slow `readings` fake (e.g. 51 pages per dataset at >=100 ms/call) and several bounded-window datasets, Datasets page shell becomes visible quickly (<0.5s in deterministic unit tests) and `/health` (or a concurrent document callback) responds while preview checks run — proving the event loop is not blocked.
-- [ ] Switching Datasets -> Dashboards (or closing/reloading the session) while preview checks are running stops further paging promptly and never applies stale results to a newer render's widgets.
-- [ ] Render failure on switch leaves dropdown value, `_selected_page`, persisted `ui.page`, and visible canvas consistent, shows an error notice, and does not strand the user needing a browser reload.
-- [ ] Explicit `Preview count` / `Retry check` show immediate busy state, update status/button in place on completion, and preserve ticket 047 messages, pushdown/client-side filter parity, and the 10,000-row export cap.
-- [ ] CSV export still enforces bounded `ts` window and 10,000-row cap without running redundant extra preview scans.
-- [ ] `dev_fixtures.FakeReadClient` provides a working `readings` method and fake-mode dev loops render Datasets with realistic status text rather than `"read API client does not support readings export"`.
+- [x] Selecting Datasets swaps the visible view from Dashboards to Datasets without waiting on `client.readings`; `_render_datasets_page` and `_render_dataset_row` issue zero `readings` calls.
+- [x] With a multi-page slow `readings` fake (e.g. 51 pages per dataset at >=100 ms/call) and several bounded-window datasets, Datasets page shell becomes visible quickly (<0.5s in deterministic unit tests) and `/health` (or a concurrent document callback) responds while preview checks run — proving the event loop is not blocked.
+- [x] Switching Datasets -> Dashboards (or closing/reloading the session) while preview checks are running stops further paging promptly and never applies stale results to a newer render's widgets.
+- [x] Render failure on switch leaves dropdown value, `_selected_page`, persisted `ui.page`, and visible canvas consistent, shows an error notice, and does not strand the user needing a browser reload.
+- [x] Explicit `Preview count` / `Retry check` show immediate busy state, update status/button in place on completion, and preserve ticket 047 messages, pushdown/client-side filter parity, and the 10,000-row export cap.
+- [x] CSV export still enforces bounded `ts` window and 10,000-row cap without running redundant extra preview scans.
+- [x] `dev_fixtures.FakeReadClient` provides a working `readings` method and fake-mode dev loops render Datasets with realistic status text rather than `"read API client does not support readings export"`.
 
 ## Tests to add
 
@@ -84,3 +84,69 @@ Make switching to Datasets (and rendering/refreshing it) immediate and non-block
 - `dashboard/dev_fixtures.py` (`FakeReadClient.readings`)
 - `dashboard/tests/test_dashboard_workspace.py`, `dashboard/tests/test_dashboard_smoke.py`, `dashboard/tests/test_dashboard_dataset_contract.py` (as needed)
 - `docs/dashboard.md`
+
+## Implementation notes
+
+- `dashboard/transducer_dashboard/workspace_datasets.py`: render paths now use
+  `_dataset_preview_for_render` (short-TTL cache keyed by `_dataset_config_key`
+  or pure local `_dataset_preview_placeholder`, never `/readings`). Added
+  `_start_dataset_probe`, `_execute_dataset_probe`, `_apply_dataset_probe_result`,
+  `_schedule_dataset_preview_checks`, `_set_dataset_probe_busy` /
+  `_clear_dataset_probe_busy`, `_is_dataset_probe_stale`, and
+  `_collect_dataset_rows_ex` with a 2,000-row automatic sample bound, 4-worker
+  semaphore, cancellation checks between pages, and document-lock result
+  marshalling (`_schedule_document`). Auto checks run only on live Panel
+  sessions; explicit `Preview count` / `Retry check` always show synchronous
+  busy feedback. `_dataset_csv` does one capped collection (guardrail + rows)
+  and the `FileDownload` callback reuses the last result without a redundant
+  `_dataset_preview` scan.
+- `dashboard/transducer_dashboard/workspace.py` / `workspace_common.py`: added
+  per-shell `_dataset_render_epoch`, probe pending/thread/cache state,
+  `_invalidate_dataset_probes` on `_invalidate_live_session()` and Bokeh
+  `Document.on_session_destroyed`, atomic `_capture_render_caches` /
+  `_restore_render_caches` around `_render()`, and `_on_page_change` rollback
+  (refresh before `_save_ui()`, restore selector/`_selected_page` and notify on
+  error).
+- `dashboard/transducer_dashboard/read_client.py`: documented shared
+  `httpx.Client` thread-safety for background probe workers.
+- `dashboard/dev_fixtures.py`: added paged `FakeReadClient.readings` returning
+  `{"data": [...], "pagination": {...}}` consistent with `ReadClient.readings`.
+- `docs/dashboard.md`: documented non-scanning Datasets render, cached/on-demand
+  counts, bounded cancellable background checks, atomic page switching, and
+  single-pass export.
+- Tests: added ticket-052 unit tests and a mounted smoke test in
+  `dashboard/tests/test_dashboard_workspace.py` and
+  `dashboard/tests/test_dashboard_smoke.py`; adapted five ticket-047 tests that
+  assumed implicit preview-on-render to trigger preview explicitly.
+
+## Evidence
+
+- `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check_dashboard.ps1`
+  exit `0`: ruff critical rules clean, ruff contract/smoke tests clean, mypy on
+  8 pure contract modules clean, `722 passed` in `dashboard/tests` (documented
+  `test_dev_fixtures.py` exclusion).
+- `.venv\Scripts\python.exe -m py_compile` on all 8 changed Python files: exit `0`.
+- Targeted new tests all pass: zero `readings` calls on list/detail render,
+  bounded auto probe + busy `Preview count`, switch-away/session-teardown
+  cancellation and stale-result rejection, atomic render-failure rollback,
+  mounted slow 51-page smoke test (`<0.5s` swap, `/health` responsive),
+  `FakeReadClient.readings` preview, single-scan CSV guardrails.
+- Live verification against `create_app` in headless Chrome (CDP, slow 51-page
+  fake at 150 ms/page, two client-side-only datasets): `_render_datasets_page`
+  `dt=0.282s`, first `/readings` call `+1.157s` after render on worker thread,
+  `/health` `0.047s` during auto probes and `0.078s` during explicit preview,
+  auto probes capped at 4 calls (vs 102 in the pre-fix reproduction), busy
+  `Checking...` visible, switch-away cancelled in-flight probe (`5` calls at
+  switch, `5` calls 0.7s later), reload returned to persisted `Dashboards` in
+  `1.110s`. All temporary uvicorn/Chrome processes and temp dirs were removed;
+  no orphan listeners remained.
+
+## Closure notes
+
+- Closed 2026-12-28. All 7 acceptance criteria verified; ticket 047 bounded
+  window, 10,000-row cap, pushdown/client-side filter parity, safe error
+  messages, and `state.json` schema are unchanged. No new job queue or DB table.
+- Residual risk: automatic checks are a 2,000-row sample, so a dataset with
+  >10,000 matching rows beyond the sample shows `Export ready` until an explicit
+  full `Preview count`; export itself always re-checks the 10,000-row cap before
+  streaming.

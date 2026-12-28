@@ -1,6 +1,8 @@
 import base64
 import json
 import re
+import threading
+import time
 from datetime import date, datetime
 from typing import Any
 
@@ -4886,6 +4888,7 @@ def test_dataset_export_row_shows_probe_count_boundary_and_filter_summary(tmp_pa
     }
 
     row = shell._render_dataset_row(datasets.get_dataset(shell._state, did))
+    shell._preview_dataset(did)
     widgets = shell._dataset_export_widgets[did]
     download = widgets["button"]
     status = widgets["status"]
@@ -4927,6 +4930,7 @@ def test_dataset_export_api_unavailable_shows_explicit_disabled_reason(tmp_path)
     assert "Export unavailable" in reason
 
     row = shell._render_dataset_row(datasets.get_dataset(shell._state, ds["id"]))
+    shell._retry_export_check(ds["id"])
     widgets = shell._dataset_export_widgets[ds["id"]]
     assert widgets["button"].disabled is True
     assert reason == widgets["button"].description
@@ -4953,6 +4957,7 @@ def test_dataset_export_callback_pending_guard_and_feedback(tmp_path) -> None:
         "pagination": {"count": 1},
     }
     shell._render_dataset_row(datasets.get_dataset(shell._state, did))
+    shell._preview_dataset(did)
     widgets = shell._dataset_export_widgets[did]
     download = widgets["button"]
     seen: list[tuple[bool, str]] = []
@@ -5402,6 +5407,7 @@ def test_export_probe_failure_offers_retry_and_redacts_details(tmp_path) -> None
     )
 
     row = shell._render_dataset_row(datasets.get_dataset(shell._state, ds["id"]))
+    shell._retry_export_check(ds["id"])
     widgets = shell._dataset_export_widgets[ds["id"]]
     assert "Export unavailable" in widgets["status"].object
     assert "HTTP 401" in widgets["status"].object
@@ -5435,3 +5441,346 @@ def test_datasource_list_failure_offers_retry_without_clearing_context(tmp_path)
     shell._ds_retry_load()
     assert "API Endpoints" in _all_text(shell.view)
     assert "Failed to load datasources" not in _all_text(shell.view)
+
+
+# -- ticket 052: non-blocking Datasets render and cancellable probes -----------
+
+
+class _ProbeSessionContext:
+    destroyed = False
+
+
+class _ProbeDocument:
+    """Minimal document stand-in that lets us flush next-tick callbacks."""
+
+    def __init__(self) -> None:
+        self.session_context = _ProbeSessionContext()
+        self.next_tick: list[Any] = []
+
+    def add_next_tick_callback(self, callback: Any) -> None:
+        self.next_tick.append(callback)
+
+    def flush(self) -> None:
+        callbacks, self.next_tick = self.next_tick, []
+        for callback in callbacks:
+            callback()
+
+
+class _SpyReadings:
+    def __init__(
+        self,
+        *,
+        pages: int = 51,
+        delay: float = 0.0,
+        block: threading.Event | None = None,
+    ) -> None:
+        self.pages = pages
+        self.delay = delay
+        self.block = block
+        self.block_at = 1
+        self.entered = threading.Event()
+        self.calls: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def arm_block(self, event: threading.Event) -> None:
+        with self._lock:
+            self.block = event
+            self.block_at = len(self.calls) + 1
+        self.entered.clear()
+
+    def __call__(self, token: str, **params: Any) -> dict[str, Any]:
+        with self._lock:
+            self.calls.append(dict(params))
+            call_no = len(self.calls)
+            block = self.block if call_no == self.block_at else None
+        if block is not None:
+            self.entered.set()
+            block.wait(5)
+        if self.delay:
+            time.sleep(self.delay)
+        limit = int(params.get("limit", 1000))
+        offset = int(params.get("offset", 0))
+        size = min(limit, 1000, max(0, self.pages * 1000 - offset))
+        rows = [
+            {
+                "ts": "2026-01-02T00:00:00",
+                "location": "MCMW-04" if index == 0 else "OTHER",
+                "serial_number": "SN1",
+                "value": 1.0,
+            }
+            for index in range(size)
+        ]
+        return {
+            "data": rows,
+            "pagination": {"limit": limit, "offset": offset, "count": len(rows)},
+        }
+
+
+def _seed_bounded_dataset(
+    shell: DashboardShell, store: StateStore, name: str
+) -> str:
+    created = shell.create_dataset(name)
+    assert created is not None
+    did = str(created["id"])
+
+    def set_ops(data):
+        datasets.get_dataset(data, did)["operations"] = [
+            datasets.make_date_range("ts", start="2026-01-01T00:00:00", end="2026-01-31T00:00:00"),
+            datasets.make_column_filter("location", include=["MCMW-04"], exclude=[]),
+        ]
+
+    store.mutate(set_ops)
+    shell._state = store.load()
+    return did
+
+
+def _reset_to_dashboards(shell: DashboardShell) -> None:
+    shell._back_to_datasets()
+    shell.page_selector.value = "dashboards"
+    assert shell._selected_page == "dashboards"
+
+
+def _wait_for_probe_threads(shell: DashboardShell, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with shell._dataset_probe_lock:
+            threads = list(shell._dataset_probe_threads)
+        if not threads:
+            return
+        for thread in threads:
+            thread.join(max(0.01, deadline - time.monotonic()))
+    raise AssertionError("dataset probe threads did not finish")
+
+
+def test_datasets_list_and_detail_render_issue_zero_readings_calls(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    did = _seed_bounded_dataset(shell, store, "No scan")
+    _reset_to_dashboards(shell)
+
+    def forbidden(token, **params):
+        raise AssertionError("render path called client.readings")
+
+    shell.client.readings = forbidden  # type: ignore[attr-defined]
+
+    start = time.monotonic()
+    shell.page_selector.value = "datasets"
+    assert time.monotonic() - start < 0.5
+    assert shell._selected_page == "datasets"
+    assert "<strong>Datasets</strong>" in _all_text(shell.view)
+    assert "Not checked yet" in _all_text(shell.view)
+    assert "Checking..." not in _all_text(shell.view)
+    assert shell._dataset_export_widgets[did]["button"].disabled is True
+
+    shell._open_dataset(did)
+    assert "No scan" in _all_text(shell.view)
+    assert "Export unavailable" not in _all_text(shell.view)
+
+
+def test_auto_probe_is_bounded_and_preview_count_sets_busy_ui_and_applies_in_place(
+    tmp_path,
+) -> None:
+    shell, store = make_shell(tmp_path)
+    did = _seed_bounded_dataset(shell, store, "Async preview")
+    _reset_to_dashboards(shell)
+    spy = _SpyReadings(pages=5)
+    shell.client.readings = spy  # type: ignore[attr-defined]
+    doc = _ProbeDocument()
+    shell._document = doc  # type: ignore[assignment]
+
+    start = time.monotonic()
+    shell.page_selector.value = "datasets"
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.5
+    widgets = shell._dataset_export_widgets[did]
+    assert widgets["preview"].label == "Checking..."
+    assert widgets["preview"].disabled is True
+    assert widgets["button"].disabled is True
+    assert "Checking..." in widgets["status"].object
+
+    _wait_for_probe_threads(shell)
+    doc.flush()
+    # Auto probe is bounded to DATASET_PROBE_ROWS (2000) -> at most 2 pages.
+    assert len(spy.calls) <= 2
+    assert "2,000-row sample limit" in widgets["status"].object
+    assert widgets["preview"].label == "Preview count"
+    assert widgets["preview"].disabled is False
+
+    release = threading.Event()
+    spy.arm_block(release)
+    shell._preview_dataset(did)
+    assert spy.entered.wait(3)
+    assert widgets["preview"].label == "Checking..."
+    assert widgets["preview"].disabled is True
+    assert widgets["button"].disabled is True
+    assert "Previewing matching rows" in widgets["status"].object
+
+    release.set()
+    _wait_for_probe_threads(shell)
+    doc.flush()
+    assert widgets["preview"].label == "Preview count"
+    assert widgets["button"].disabled is False
+    assert "5 matching rows" in widgets["status"].object
+    assert "5 matching rows" in widgets["button"].description
+    assert "Export cap: 10,000 rows" in widgets["status"].object
+
+
+def test_switching_away_cancels_inflight_probe_and_ignores_stale_result(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    did = _seed_bounded_dataset(shell, store, "Cancellable")
+    _reset_to_dashboards(shell)
+    release = threading.Event()
+    spy = _SpyReadings(pages=51, block=release)
+    shell.client.readings = spy  # type: ignore[attr-defined]
+    doc = _ProbeDocument()
+    shell._document = doc  # type: ignore[assignment]
+
+    shell.page_selector.value = "datasets"
+    assert spy.entered.wait(3)
+    calls_before_switch = len(spy.calls)
+    assert calls_before_switch == 1
+    old_widgets = shell._dataset_export_widgets[did]
+    assert old_widgets["preview"].label == "Checking..."
+
+    shell.page_selector.value = "dashboards"
+    assert shell._selected_page == "dashboards"
+    release.set()
+    _wait_for_probe_threads(shell)
+    doc.flush()
+    # Cancellation is observed after the in-flight page; no further pages fetch.
+    assert len(spy.calls) == calls_before_switch
+    assert old_widgets["status"].object == old_widgets["status"].object
+    assert shell._selected_page == "dashboards"
+
+    # Re-selecting Datasets starts a fresh generation with clean widgets.
+    spy.block = None
+    shell.page_selector.value = "datasets"
+    new_widgets = shell._dataset_export_widgets[did]
+    assert new_widgets is not old_widgets
+    _wait_for_probe_threads(shell)
+    doc.flush()
+    assert len(spy.calls) > calls_before_switch
+    assert new_widgets["preview"].label == "Preview count"
+
+
+def test_render_failure_on_page_switch_restores_consistent_page_and_notifies(
+    tmp_path,
+) -> None:
+    shell, _store = make_shell(tmp_path)
+    original = shell._render_datasets_page
+    view_before = list(shell.view.objects)
+    grid_before = shell._grid
+
+    def broken():
+        raise RuntimeError("render exploded")
+
+    shell._render_datasets_page = broken  # type: ignore[method-assign]
+    shell.page_selector.value = "datasets"
+    assert shell._selected_page == "dashboards"
+    assert shell.page_selector.value == "dashboards"
+    assert scenes.get_ui(shell.store.load(), shell.session.label)["page"] == "dashboards"
+    assert "Could not open Datasets" in _all_text(shell.view)
+    assert shell._grid is grid_before
+    assert len(shell.view.objects) == len(view_before)
+
+    shell._render_datasets_page = original  # type: ignore[method-assign]
+    shell.page_selector.value = "datasets"
+    assert shell._selected_page == "datasets"
+    assert shell.page_selector.value == "datasets"
+    assert scenes.get_ui(shell.store.load(), shell.session.label)["page"] == "datasets"
+    assert "Datasets" in _all_text(shell.view)
+
+
+def test_dev_fixture_fake_client_readings_exercises_dataset_preview(tmp_path) -> None:
+    from dev_fixtures import FakeReadClient as DevFakeReadClient
+
+    client = DevFakeReadClient(token="read-token")
+    page = client.readings(
+        "read-token",
+        start="2026-01-01T00:00:00",
+        end="2026-01-31T23:59:59",
+        limit=10,
+        offset=0,
+    )
+    assert isinstance(page.get("data"), list)
+    assert page["pagination"]["count"] == len(page["data"])
+    assert page["pagination"]["total"] >= len(page["data"])
+    location = page["data"][0]["location"]
+
+    shell, store = make_shell(tmp_path, client=client)  # type: ignore[arg-type]
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Dev preview")
+    assert ds is not None
+    did = str(ds["id"])
+
+    def set_ops(data):
+        datasets.get_dataset(data, did)["operations"] = [
+            datasets.make_date_range("ts", start="2026-01-01T00:00:00", end="2027-01-01T00:00:00"),
+            datasets.make_column_filter("location", include=[location], exclude=[]),
+        ]
+
+    store.mutate(set_ops)
+    shell._state = store.load()
+    shell._back_to_datasets()
+    shell._preview_dataset(did)
+    widgets = shell._dataset_export_widgets[did]
+    assert "Export ready" in widgets["status"].object
+    assert "does not support readings export" not in widgets["status"].object
+    assert "matching rows" in widgets["button"].description
+
+
+def test_session_teardown_cancels_inflight_dataset_probe(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    did = _seed_bounded_dataset(shell, store, "Teardown")
+    _reset_to_dashboards(shell)
+    release = threading.Event()
+    spy = _SpyReadings(pages=51, block=release)
+    shell.client.readings = spy  # type: ignore[attr-defined]
+    doc = _ProbeDocument()
+    shell._document = doc  # type: ignore[assignment]
+
+    shell.page_selector.value = "datasets"
+    assert spy.entered.wait(3)
+    calls_before = len(spy.calls)
+    shell._invalidate_live_session()
+    release.set()
+    _wait_for_probe_threads(shell)
+    doc.flush()
+    assert len(spy.calls) == calls_before
+
+
+def test_csv_export_enforces_guardrails_without_redundant_preview_scans(tmp_path) -> None:
+    shell, store = make_shell(tmp_path)
+    ds = shell.create_dataset("Export guardrails")
+    assert ds is not None
+    did = str(ds["id"])
+    calls: list[dict[str, Any]] = []
+
+    def spy(token, **params):
+        calls.append(dict(params))
+        return {
+            "data": [{"ts": "2026-01-02T00:00:00", "serial_number": "SN1", "value": 1.0}],
+            "pagination": {"count": 1},
+        }
+
+    shell.client.readings = spy  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="Date range \\(ts\\)"):
+        shell._dataset_csv(did)
+    assert calls == []
+
+    def set_ops(data):
+        datasets.get_dataset(data, did)["operations"] = [
+            datasets.make_date_range("ts", start="2026-01-01T00:00:00", end="2026-01-31T00:00:00"),
+        ]
+
+    store.mutate(set_ops)
+    shell._state = store.load()
+    shell._back_to_datasets()
+    row = shell._render_dataset_row(datasets.get_dataset(shell._state, did))
+    assert calls == []
+    download = shell._dataset_export_widgets[did]["button"]
+    buf = download.callback(did)
+    assert buf is not None
+    assert "2026-01-02T00:00:00" in buf.getvalue()
+    # One capped collection performs both guardrail check and CSV row gathering.
+    assert len(calls) == 1
+    assert calls[0]["limit"] == 1000

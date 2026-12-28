@@ -7,6 +7,9 @@ logout, and a representative state mutation path using in-memory fixtures only.
 from __future__ import annotations
 
 import re
+import threading
+import time
+from types import SimpleNamespace
 from typing import Any
 
 import panel as pn
@@ -25,7 +28,12 @@ from transducer_dashboard.notifications import ChangeBroker
 from transducer_dashboard.panel_app import build_view
 from transducer_dashboard.read_client import ReadApiError
 from transducer_dashboard.settings import DashboardSettings
-from transducer_dashboard.state import PAGE_DATASETS, PAGE_DATASOURCES, StateStore
+from transducer_dashboard.state import (
+    PAGE_DASHBOARDS,
+    PAGE_DATASETS,
+    PAGE_DATASOURCES,
+    StateStore,
+)
 from transducer_dashboard.workspace import DashboardShell
 
 SECRET = "smoke-service-token-do-not-log"
@@ -257,3 +265,112 @@ def test_mounted_shell_mutation_path_persists_and_broadcasts(tmp_path: Any) -> N
     assert len(observer_doc.next_tick) == 1
     observer_doc.next_tick.pop()()
     assert figure["id"] in observer.figure_cards
+
+
+class SlowMultiPageReadClient(SmokeReadClient):
+    """51-page fake at >=100 ms/page with a client-side-only location filter."""
+
+    def __init__(self, *, pages: int = 51, delay: float = 0.12) -> None:
+        self.pages = pages
+        self.delay = delay
+        self.calls = 0
+        self._lock = threading.Lock()
+
+    def readings(
+        self,
+        token: str,
+        *,
+        limit: int = 1000,
+        offset: int = 0,
+        **params: Any,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self.calls += 1
+        time.sleep(self.delay)
+        size = min(limit, 1000, max(0, self.pages * 1000 - offset))
+        rows = [
+            {
+                "ts": "2026-01-02T00:00:00",
+                "location": "MCMW-04" if index == 0 else "OTHER",
+                "serial_number": "SN1",
+                "value": 1.0,
+            }
+            for index in range(size)
+        ]
+        return {
+            "data": rows,
+            "pagination": {"limit": limit, "offset": offset, "count": len(rows)},
+        }
+
+
+def test_mounted_datasets_switch_is_non_blocking_with_slow_multi_page_readings(
+    tmp_path: Any,
+) -> None:
+    from transducer_dashboard import datasets
+
+    slow = SlowMultiPageReadClient(pages=51, delay=0.12)
+    settings = _settings(tmp_path)
+    store = StateStore(tmp_path)
+    store.ensure()
+    session = Session(
+        user_id=1, email="owner@example.com", role="owner", session_version=1
+    )
+    shell = DashboardShell(
+        store,
+        slow,  # type: ignore[arg-type]
+        session,
+        settings,
+        auth_store=SmokeAuthStore(),  # type: ignore[arg-type]
+        admin_client=SmokeAdminClient(),  # type: ignore[arg-type]
+    )
+    for index in range(3):
+        ds = shell.create_dataset(f"Slow {index}")
+        assert ds is not None
+        did = str(ds["id"])
+
+        def set_ops(data, did=did):
+            datasets.get_dataset(data, did)["operations"] = [
+                datasets.make_date_range(
+                    "ts", start="2026-01-01T00:00:00", end="2026-01-31T00:00:00"
+                ),
+                datasets.make_column_filter(
+                    "location", include=["MCMW-04"], exclude=[]
+                ),
+            ]
+
+        store.mutate(set_ops)
+        shell._state = store.load()
+    shell._back_to_datasets()
+    shell.page_selector.value = PAGE_DASHBOARDS
+
+    doc = SmokeDocument()
+    doc.session_context = SimpleNamespace(destroyed=False)
+    shell._document = doc  # type: ignore[assignment]
+
+    app = create_app(
+        settings,
+        slow,  # type: ignore[arg-type]
+        auth_store=SmokeAuthStore(),  # type: ignore[arg-type]
+        admin_client=SmokeAdminClient(),  # type: ignore[arg-type]
+    )
+    with TestClient(app) as api:
+        start = time.monotonic()
+        shell.page_selector.value = PAGE_DATASETS
+        elapsed = time.monotonic() - start
+        # View swap never waits on the 51-page /readings scans (3 datasets).
+        assert elapsed < 0.5
+        assert slow.calls <= 3
+        assert "Checking..." in _text(shell.view)
+        assert api.get("/health").json() == {"status": "ok"}
+
+        marker: list[str] = []
+        doc.add_next_tick_callback(lambda: marker.append("ran"))
+        doc.next_tick.pop()()
+        assert marker == ["ran"]
+
+        shell.page_selector.value = PAGE_DASHBOARDS
+        for thread in list(shell._dataset_probe_threads):
+            thread.join(3)
+        calls_after_cancel = slow.calls
+        time.sleep(0.25)
+        assert slow.calls == calls_after_cancel

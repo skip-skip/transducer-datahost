@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import html
 import io
+import json
+import threading
+import time
+from copy import deepcopy
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 import panel as pn
 
@@ -14,7 +19,12 @@ from . import dataset_contract, datasets, scenes
 from . import ui_tokens as ui
 from .api_errors import safe_error_text
 from .read_client import ReadApiError
-from .workspace_common import RESPONSIVE_CSS, retry_button, row_open_button, scrollable_table
+from .workspace_common import (
+    RESPONSIVE_CSS,
+    retry_button,
+    row_open_button,
+    scrollable_table,
+)
 from .state import (
     AGGREGATION_WINDOWS,
     DATASET_AGGREGATIONS,
@@ -26,7 +36,17 @@ from .state import (
 DATASET_EXPORT_ROW_LIMIT = dataset_contract.DATASET_EXPORT_ROW_LIMIT
 
 
+# Short-TTL cache for last-known preview results, keyed by dataset config hash.
+DATASET_PREVIEW_CACHE_TTL = 30.0
+# Bounded sample used for automatic status checks when entering Datasets.
 DATASET_PROBE_ROWS = 2000
+# Cap concurrent background probes per process so many sessions cannot flood the API.
+DATASET_PROBE_MAX_CONCURRENCY = 4
+_DATASET_PROBE_SEMAPHORE = threading.BoundedSemaphore(DATASET_PROBE_MAX_CONCURRENCY)
+
+
+class _DatasetProbeCancelled(Exception):
+    """Internal signal that a background preview's epoch went stale."""
 
 
 DATASET_READING_FIELDS = [
@@ -329,6 +349,7 @@ class WorkspaceDatasetsMixin:
             if was_selected:
                 self._selected_dataset_id = None
             self._dataset_delete_confirm_id = None
+            self._invalidate_dataset_preview_cache(dataset_id)
             self.refresh()
             self._show_notice(
                 f"Dataset deleted: {deleted_name} ({dataset_id[:8]}).", "info"
@@ -1049,6 +1070,8 @@ class WorkspaceDatasetsMixin:
         name = str(dataset.get("name", "Untitled dataset"))
         ops = datasets.count_operations(dataset)
         refs = datasets.count_references(self._state, dataset_id)
+        with getattr(self, "_dataset_probe_lock", threading.Lock()):
+            inflight = str(dataset_id) in getattr(self, "_dataset_probe_pending", {})
 
         name_button = row_open_button(
             name,
@@ -1075,12 +1098,21 @@ class WorkspaceDatasetsMixin:
             delete_button.on_click(lambda event, did=dataset_id: self._request_delete_dataset(did))
             delete_control = delete_button
 
-        preview = self._dataset_preview(dataset)
+        preview = self._dataset_preview_for_render(dataset, dataset_id=dataset_id)
+        if inflight:
+            preview = {
+                **preview,
+                "eligible": False,
+                "reason": "Checking export eligibility...",
+                "text": "Checking...",
+                "checking": True,
+            }
         eligible = preview["eligible"]
         row_count = preview["count"]
         reason = preview["reason"]
         ops_summary = preview["summary"]
         export_status = pn.pane.HTML(ui.muted_text(preview["text"]), width=360, margin=0)
+
         def _export(did: str = dataset_id):
             if did in self._dataset_export_pending:
                 raise ValueError("Export already in progress.")
@@ -1094,10 +1126,13 @@ class WorkspaceDatasetsMixin:
                     btn.label = "Preparing..."
                 if status is not None:
                     status.object = ui.muted_text("Preparing export... checking row count and filters.")
+                # One bounded, capped collection performs the export guardrail
+                # check and produces rows; no extra preview/probe scan is run.
                 buf = self._dataset_csv(did)
                 if status is not None:
                     ds = datasets.find_dataset(self._state, did)
-                    status.object = ui.muted_text(self._dataset_preview(ds)["text"])
+                    last = widgets.get("result") or self._dataset_preview_for_render(ds, dataset_id=did)
+                    status.object = ui.muted_text(last["text"])
                 return buf
             except Exception as exc:
                 if status is not None:
@@ -1109,9 +1144,8 @@ class WorkspaceDatasetsMixin:
             finally:
                 self._dataset_export_pending.discard(did)
                 if btn is not None:
-                    # Recompute eligibility after export attempt.
                     ds = datasets.find_dataset(self._state, did)
-                    latest = self._dataset_preview(ds)
+                    latest = widgets.get("result") or self._dataset_preview_for_render(ds, dataset_id=did)
                     btn.disabled = not latest["eligible"]
                     btn.label = "Download"
                     btn.description = (
@@ -1134,24 +1168,30 @@ class WorkspaceDatasetsMixin:
         elif row_count is not None:
             download.description = f"Export {row_count:,} matching rows as CSV. {ops_summary}"
         preview_button = pn.widgets.Button(
-            label="Preview count",
+            label="Checking..." if inflight else "Preview count",
+            disabled=inflight,
             button_type=ui.BUTTON_QUIET,
             width=110,
             margin=0,
             description="Re-check matching rows, window/filters, and client-side-only operations.",
         )
+        if inflight:
+            preview_button._td_pending = True
         preview_button.on_click(lambda event, did=dataset_id: self._preview_dataset(did))
+        retry = retry_button(
+            "Retry check", lambda did=dataset_id: self._retry_export_check(did)
+        )
+        retry.visible = bool(not eligible and reason.startswith("Export unavailable:"))
         self._dataset_export_widgets[dataset_id] = {
             "button": download,
             "status": export_status,
             "preview": preview_button,
+            "retry": retry,
+            "result": preview if preview.get("cached") else None,
+            "prior_disabled": not eligible,
+            "prior_description": download.description,
         }
-        export_controls: list[Any] = [download, preview_button]
-        if not eligible and reason.startswith("Export unavailable:"):
-            export_controls.append(
-                retry_button("Retry check", lambda did=dataset_id: self._retry_export_check(did))
-            )
-        export_controls.append(export_status)
+        export_controls: list[Any] = [download, preview_button, retry, export_status]
 
         return pn.Row(
             name_button,
@@ -1167,90 +1207,288 @@ class WorkspaceDatasetsMixin:
         )
 
 
-    def _preview_dataset(self, dataset_id: str) -> None:
-        """Run the shared count/preview step and show its result before export."""
+    def _is_dataset_probe_stale(
+        self,
+        epoch: int,
+        key: str | None = None,
+        dataset_id: str | None = None,
+    ) -> bool:
+        """True when a background probe must stop paging and discard its result."""
 
-        if dataset_id in self._dataset_export_pending:
-            return
-        if not self._require_active_session(action="preview dataset"):
-            return
-        widgets = self._dataset_export_widgets.get(dataset_id, {})
-        btn = widgets.get("button")
-        preview_btn = widgets.get("preview")
+        if getattr(self, "_session_invalidated", False) or getattr(
+            self, "_dataset_session_destroyed", False
+        ):
+            return True
+        if epoch != getattr(self, "_dataset_render_epoch", None):
+            return True
+        document = getattr(self, "_document", None)
+        if document is not None:
+            context = getattr(document, "session_context", None)
+            if context is not None and getattr(context, "destroyed", False):
+                return True
+        if dataset_id is not None:
+            with self._dataset_probe_lock:
+                if self._dataset_probe_pending.get(str(dataset_id)) != (epoch, key):
+                    return True
+        return False
+
+
+    @staticmethod
+    def _set_dataset_probe_busy(widgets: dict[str, Any], *, mode: str) -> None:
+        """Show immediate busy feedback before dispatching any read API work."""
+
+        busy_text = (
+            "Checking..."
+            if mode == "auto"
+            else "Previewing matching rows and applied filters..."
+            if mode == "preview"
+            else "Checking export eligibility..."
+        )
+        for name in ("button", "preview"):
+            widget = widgets.get(name)
+            if widget is None:
+                continue
+            widget._td_pending = True
+            widget.disabled = True
+            widget.label = "Checking..."
         status = widgets.get("status")
-        prior_disabled = btn.disabled if btn is not None else True
-        prior_description = btn.description if btn is not None else ""
-        if btn is not None:
-            btn.disabled = True
-        if preview_btn is not None:
-            preview_btn.disabled = True
-            preview_btn.label = "Checking..."
         if status is not None:
-            status.object = ui.muted_text("Previewing matching rows and applied filters...")
+            status.object = ui.muted_text(busy_text)
+
+
+    def _dataset_preview_error(self, exc: Exception) -> dict[str, Any]:
+        """Structured ineligible preview preserving ticket 047 error messaging."""
+
+        reason = f"Export unavailable: {safe_error_text(exc, service='read API')}"
+        return {
+            "eligible": False,
+            "count": None,
+            "capped": False,
+            "reason": reason,
+            "summary": "",
+            "explanation": "",
+            "compiled": None,
+            "text": self._dataset_export_status_text(
+                {
+                    "eligible": False,
+                    "count": None,
+                    "capped": False,
+                    "reason": reason,
+                    "summary": "",
+                    "explanation": "",
+                }
+            ),
+        }
+
+    @staticmethod
+    def _clear_dataset_probe_busy(widgets: dict[str, Any]) -> None:
+        for name, label in (("button", "Download"), ("preview", "Preview count")):
+            widget = widgets.get(name)
+            if widget is None:
+                continue
+            widget._td_pending = False
+            widget.label = label
+            prior_key = "prior_disabled" if name == "button" else "prior_preview_disabled"
+            widget.disabled = bool(widgets.get(prior_key, name == "button"))
+
+
+    def _start_dataset_probe(self, dataset_id: str, *, mode: str = "preview") -> None:
+        """Start an on-demand/cached eligibility check off the event loop."""
+
+        dataset_id = str(dataset_id)
+        if mode != "auto" and dataset_id in self._dataset_export_pending:
+            return
+        if not self._require_active_session(
+            action="check dataset export" if mode != "preview" else "preview dataset"
+        ):
+            return
+        if self._selected_page != PAGE_DATASETS:
+            return
+        widgets = self._dataset_export_widgets.get(dataset_id)
+        dataset = datasets.find_dataset(self._state, dataset_id)
+        if not isinstance(dataset, dict) or not isinstance(widgets, dict):
+            return
+        if mode == "auto":
+            cached = self._dataset_preview_cache_get(dataset_id, dataset)
+            if cached is not None or not dataset_contract.compile_operations(dataset).has_bounded_window:
+                return
+        epoch = self._dataset_render_epoch
+        key = self._dataset_config_key(dataset)
+        with self._dataset_probe_lock:
+            if self._dataset_probe_pending.get(dataset_id) == (epoch, key):
+                return
+            self._dataset_probe_pending[dataset_id] = (epoch, key)
+        widgets["prior_disabled"] = bool(widgets["button"].disabled) if widgets.get("button") else True
+        widgets["prior_preview_disabled"] = (
+            bool(widgets["preview"].disabled) if widgets.get("preview") else False
+        )
+        widgets["prior_description"] = str(widgets["button"].description or "") if widgets.get("button") else ""
+        # Busy UI is set synchronously, before any worker/thread is scheduled.
+        self._set_dataset_probe_busy(widgets, mode=mode)
+        snapshot = deepcopy(dataset)
+        document = getattr(self, "_document", None)
+        if document is not None and getattr(document, "session_context", None) is not None:
+            self._launch_dataset_probe_thread(
+                dataset_id, epoch, key, widgets, snapshot, mode
+            )
+        else:
+            # Outside a live Panel session there is no event loop to unblock;
+            # execute inline (same convention as pn.state.execute).
+            self._execute_dataset_probe(
+                dataset_id, epoch, key, widgets, snapshot, mode
+            )
+
+
+    def _launch_dataset_probe_thread(
+        self,
+        dataset_id: str,
+        epoch: int,
+        key: str,
+        widgets: dict[str, Any],
+        snapshot: dict[str, Any],
+        mode: str,
+    ) -> None:
+        def worker() -> None:
+            try:
+                self._execute_dataset_probe(
+                    dataset_id, epoch, key, widgets, snapshot, mode
+                )
+            finally:
+                with self._dataset_probe_lock:
+                    self._dataset_probe_threads.discard(threading.current_thread())
+
+        thread = threading.Thread(
+            target=worker, name="td-dataset-preview", daemon=True
+        )
+        with self._dataset_probe_lock:
+            self._dataset_probe_threads.add(thread)
+        thread.start()
+
+
+    def _execute_dataset_probe(
+        self,
+        dataset_id: str,
+        epoch: int,
+        key: str,
+        widgets: dict[str, Any],
+        snapshot: dict[str, Any],
+        mode: str,
+    ) -> None:
+        """Run one probe on a worker; marshal results back under the document lock."""
+
+        if self._is_dataset_probe_stale(epoch, key, dataset_id):
+            return
         try:
-            ds = datasets.find_dataset(self._state, dataset_id)
-            result = self._dataset_preview(ds)
-            if status is not None:
-                status.object = ui.muted_text("Preview: " + result["text"])
-            if btn is not None:
-                btn.disabled = not result["eligible"]
-                btn.description = (
-                    result["reason"]
-                    if not result["eligible"]
-                    else f"Export {result['count']:,} matching rows as CSV. {result['summary']}"
+            if not _DATASET_PROBE_SEMAPHORE.acquire(timeout=5):
+                result = self._dataset_preview_error(
+                    RuntimeError("too many dataset checks in progress; retry shortly")
                 )
+            else:
+                try:
+                    result = self._dataset_preview(
+                        snapshot,
+                        max_scan_rows=DATASET_PROBE_ROWS if mode == "auto" else None,
+                        is_stale=lambda: self._is_dataset_probe_stale(epoch, key, dataset_id),
+                    )
+                finally:
+                    _DATASET_PROBE_SEMAPHORE.release()
+        except _DatasetProbeCancelled:
+            return
         except Exception as exc:
-            if status is not None:
-                status.object = ui.banner(
-                    f"Preview failed: {safe_error_text(exc, service='read API')}",
-                    kind="error",
-                )
-            if btn is not None:
-                btn.disabled = prior_disabled
-                btn.description = prior_description
-        finally:
-            if preview_btn is not None:
-                preview_btn.disabled = False
-                preview_btn.label = "Preview count"
+            result = self._dataset_preview_error(exc)
+        if self._is_dataset_probe_stale(epoch, key, dataset_id):
+            return
+        self._schedule_document(
+            lambda: self._apply_dataset_probe_result(
+                dataset_id, epoch, key, widgets, mode, result
+            )
+        )
+
+
+    def _apply_dataset_probe_result(
+        self,
+        dataset_id: str,
+        epoch: int,
+        key: str,
+        widgets: dict[str, Any],
+        mode: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Apply a completed probe only if its epoch and target widgets are current."""
+
+        if self._is_dataset_probe_stale(epoch, key, dataset_id):
+            return
+        if self._dataset_export_widgets.get(dataset_id) is not widgets:
+            return
+        if self._selected_page != PAGE_DATASETS:
+            return
+        with self._dataset_probe_lock:
+            if self._dataset_probe_pending.get(dataset_id) == (epoch, key):
+                self._dataset_probe_pending.pop(dataset_id, None)
+        self._clear_dataset_probe_busy(widgets)
+        result = deepcopy(payload)
+        current_ds = datasets.find_dataset(self._state, dataset_id)
+        if not str(result.get("reason", "")).startswith("Export unavailable:"):
+            result = self._dataset_preview_cache_put(dataset_id, current_ds, result)
+        widgets["result"] = result
+        status = widgets.get("status")
+        btn = widgets.get("button")
+        retry = widgets.get("retry")
+        if status is not None:
+            unavailable = str(result.get("reason", "")).startswith("Export unavailable:")
+            if unavailable and mode == "preview":
+                text = "Preview failed: " + result["text"]
+            elif mode == "preview":
+                text = "Preview: " + result["text"]
+            else:
+                text = result["text"]
+            status.object = (
+                ui.banner(text, kind="error")
+                if unavailable and mode != "preview"
+                else ui.muted_text(text)
+            )
+        if btn is not None:
+            btn.disabled = not result["eligible"]
+            btn.description = (
+                result["reason"]
+                if not result["eligible"]
+                else f"Export {result['count']:,} matching rows as CSV. {result['summary']}"
+            )
+        if retry is not None:
+            retry.visible = bool(
+                not result["eligible"]
+                and str(result.get("reason", "")).startswith("Export unavailable:")
+            )
+
+
+    def _schedule_dataset_preview_checks(self) -> None:
+        """Queue bounded background checks for unchecked datasets on live sessions."""
+
+        if self._selected_page != PAGE_DATASETS:
+            return
+        document = getattr(self, "_document", None)
+        if document is None or getattr(document, "session_context", None) is None:
+            # Render paths issue zero readings calls outside a live server session.
+            return
+        for dataset in datasets.list_datasets(self._state):
+            did = str(dataset.get("id"))
+            if self._dataset_preview_cache_get(did, dataset) is not None:
+                continue
+            if not dataset_contract.compile_operations(dataset).has_bounded_window:
+                continue
+            self._start_dataset_probe(did, mode="auto")
+
+
+    def _preview_dataset(self, dataset_id: str) -> None:
+        """Start an explicit on-demand preview count check."""
+
+        self._start_dataset_probe(dataset_id, mode="preview")
 
 
     def _retry_export_check(self, dataset_id: str) -> None:
         """Re-probe one dataset's export eligibility without re-rendering the page."""
 
-        if dataset_id in self._dataset_export_pending:
-            return
-        if not self._require_active_session(action="check dataset export"):
-            return
-        widgets = self._dataset_export_widgets.get(dataset_id, {})
-        btn = widgets.get("button")
-        status = widgets.get("status")
-        if btn is not None:
-            btn.disabled = True
-            btn.label = "Checking..."
-        if status is not None:
-            status.object = ui.muted_text("Checking export eligibility...")
-        try:
-            ds = datasets.find_dataset(self._state, dataset_id)
-            result = self._dataset_preview(ds)
-            if status is not None:
-                status.object = ui.muted_text(result["text"])
-            if btn is not None:
-                btn.disabled = not result["eligible"]
-                btn.label = "Download"
-                btn.description = (
-                    result["reason"]
-                    if not result["eligible"]
-                    else f"Export {result['count']:,} matching rows as CSV. {result['summary']}"
-                )
-        except Exception as exc:
-            if status is not None:
-                status.object = ui.banner(
-                    f"Export check failed: {safe_error_text(exc, service='read API')}",
-                    kind="error",
-                )
-            if btn is not None:
-                btn.disabled = True
-                btn.label = "Download"
+        self._start_dataset_probe(dataset_id, mode="retry")
 
 
     def _render_operation_row(
@@ -1503,7 +1741,11 @@ class WorkspaceDatasetsMixin:
 
 
     def _dataset_field_values(self, field: str) -> list[Any]:
-        """Return unique values for a reading field (bounded probe)."""
+        """Return unique values for a reading field from local dataset state only.
+
+        Detail-page renders and operation editors never issue ``/readings`` calls.
+        """
+
         values: list[Any] = []
         seen: set[str] = set()
 
@@ -1516,45 +1758,14 @@ class WorkspaceDatasetsMixin:
             seen.add(key)
             values.append(value)
 
-        # Probe a bounded sample of readings from the read API.
-        readings = getattr(self.client, "readings", None)
-        if callable(readings):
-            end = datetime.now()
-            start = end - timedelta(days=30)
-            try:
-                offset = 0
-                limit = 1000
-                while offset < DATASET_PROBE_ROWS:
-                    payload = readings(
-                        self.settings.read_api_token,
-                        start=start.isoformat(),
-                        end=end.isoformat(),
-                        limit=min(limit, DATASET_PROBE_ROWS - offset),
-                        offset=offset,
-                        tz="local",
-                    )
-                    rows = payload.get("data", []) if isinstance(payload, dict) else []
-                    if not isinstance(rows, list) or not rows:
-                        break
-                    for row in rows:
-                        if isinstance(row, dict) and field in row:
-                            add(row.get(field))
-                    offset += len(rows)
-                    if len(rows) < limit:
-                        break
-            except (ReadApiError, TypeError, ValueError):
-                pass
-
-        # Fallback: keep any values already referenced by existing operations.
-        if not values:
-            for ds in self._state.get("datasets", []):
-                if not isinstance(ds, dict):
+        for ds in self._state.get("datasets", []):
+            if not isinstance(ds, dict):
+                continue
+            for op in ds.get("operations", []):
+                if not isinstance(op, dict) or op.get("field") != field:
                     continue
-                for op in ds.get("operations", []):
-                    if not isinstance(op, dict) or op.get("field") != field:
-                        continue
-                    for v in list(op.get("include", [])) + list(op.get("exclude", [])):
-                        add(v)
+                for v in list(op.get("include", [])) + list(op.get("exclude", [])):
+                    add(v)
 
         # Keep values JSON-friendly/stable for selectors.
         normalized: list[Any] = []
@@ -1717,6 +1928,65 @@ class WorkspaceDatasetsMixin:
 
 
     @staticmethod
+    def _dataset_config_key(dataset: dict[str, Any] | None) -> str:
+        """Stable cache key for one dataset's export-relevant configuration."""
+
+        if not isinstance(dataset, dict):
+            return "none"
+        payload = {
+            "operations": dataset.get("operations", []),
+            # Name is included because it changes the exported filename.
+            "name": str(dataset.get("name", "")),
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+    def _dataset_preview_cache_get(
+        self, dataset_id: str, dataset: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Return a fresh cached preview when config still matches."""
+
+        cache = getattr(self, "_dataset_probe_cache", None)
+        if not isinstance(cache, dict):
+            return None
+        entry = cache.get(str(dataset_id))
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            return None
+        expires_at, preview = entry
+        if expires_at < time.monotonic():
+            cache.pop(str(dataset_id), None)
+            return None
+        if not isinstance(preview, dict) or preview.get("config_key") != self._dataset_config_key(dataset):
+            cache.pop(str(dataset_id), None)
+            return None
+        return deepcopy(preview)
+
+
+    def _dataset_preview_cache_put(
+        self, dataset_id: str, dataset: dict[str, Any] | None, preview: dict[str, Any]
+    ) -> dict[str, Any]:
+        cache = getattr(self, "_dataset_probe_cache", None)
+        if not isinstance(cache, dict):
+            return preview
+        stored = deepcopy(preview)
+        stored["config_key"] = self._dataset_config_key(dataset)
+        stored["checked_at"] = time.monotonic()
+        cache[str(dataset_id)] = (time.monotonic() + DATASET_PREVIEW_CACHE_TTL, stored)
+        return deepcopy(stored)
+
+
+    def _invalidate_dataset_preview_cache(self, dataset_id: str | None = None) -> None:
+        cache = getattr(self, "_dataset_probe_cache", None)
+        if not isinstance(cache, dict):
+            return
+        if dataset_id is None:
+            cache.clear()
+            return
+        cache.pop(str(dataset_id), None)
+
+
+    @staticmethod
     def _dataset_export_status_text(preview: dict[str, Any]) -> str:
         """Format the shared preview/count result for status panes and tooltips."""
 
@@ -1741,11 +2011,95 @@ class WorkspaceDatasetsMixin:
         return " ".join(part for part in parts if part)
 
 
-    def _dataset_preview(self, dataset: dict[str, Any] | None) -> dict[str, Any]:
+    def _dataset_preview_placeholder(self, dataset: dict[str, Any] | None) -> dict[str, Any]:
+        """Local-only preview used for initial render; never touches read API."""
+
+        if not isinstance(dataset, dict):
+            return {
+                "eligible": False,
+                "count": None,
+                "capped": False,
+                "reason": "Dataset not found.",
+                "summary": "",
+                "explanation": "",
+                "compiled": None,
+                "text": "Dataset not found.",
+                "checking": False,
+                "cached": False,
+            }
+        compiled = dataset_contract.compile_operations(dataset)
+        summary = compiled.filter_summary()
+        explanation = compiled.preview_explanation()
+        if not compiled.has_bounded_window:
+            reason = (
+                "Add a Date range (ts) operation before export: the read API requires a bounded "
+                "window, and the synchronous CSV export is capped at 10,000 rows."
+            )
+            return {
+                "eligible": False,
+                "count": None,
+                "capped": False,
+                "reason": reason,
+                "summary": summary,
+                "explanation": explanation,
+                "compiled": compiled,
+                "text": self._dataset_export_status_text(
+                    {
+                        "eligible": False,
+                        "count": None,
+                        "capped": False,
+                        "reason": reason,
+                        "summary": summary,
+                        "explanation": explanation,
+                    }
+                ),
+                "checking": False,
+                "cached": False,
+            }
+        reason = "Not checked yet. Click Preview count to check matching rows and filters."
+        return {
+            "eligible": False,
+            "count": None,
+            "capped": False,
+            "reason": reason,
+            "summary": summary,
+            "explanation": explanation,
+            "compiled": compiled,
+            "text": "Not checked yet. "
+            + " ".join(part for part in (summary, explanation) if part),
+            "checking": False,
+            "cached": False,
+        }
+
+
+    def _dataset_preview_for_render(
+        self, dataset: dict[str, Any] | None, *, dataset_id: str | None = None
+    ) -> dict[str, Any]:
+        """Preview used by render paths: cached result or local placeholder only."""
+
+        if dataset_id and isinstance(dataset, dict):
+            cached = self._dataset_preview_cache_get(dataset_id, dataset)
+            if cached is not None:
+                cached["checking"] = False
+                cached["cached"] = True
+                return cached
+        return self._dataset_preview_placeholder(dataset)
+
+
+    def _dataset_preview(
+        self,
+        dataset: dict[str, Any] | None,
+        *,
+        max_scan_rows: int | None = None,
+        is_stale: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         """Shared preview/count probe used by the UI and export guardrails.
 
         Returns a structured result with compiled contract details, capped/uncapped
-        status, filter/window summary, and client-side-only explanations.
+        status, filter/window summary, and client-side-only explanations. When
+        ``max_scan_rows`` is set, the probe stops after that many scanned rows and
+        reports an incomplete preview (never claiming a full 10,000-row check).
+        ``is_stale`` is checked between pages so cancelled work stops promptly.
         """
 
         if not isinstance(dataset, dict):
@@ -1791,9 +2145,14 @@ class WorkspaceDatasetsMixin:
                 "text": self._dataset_export_status_text({**base, "eligible": False, "count": None, "reason": reason}),
             }
         try:
-            _rows, total = self._collect_dataset_rows(
-                dataset, max_rows=DATASET_EXPORT_ROW_LIMIT + 1
+            _rows, total, complete = self._collect_dataset_rows_ex(
+                dataset,
+                max_rows=DATASET_EXPORT_ROW_LIMIT + 1,
+                max_scan_rows=max_scan_rows,
+                is_stale=is_stale,
             )
+        except _DatasetProbeCancelled:
+            raise
         except Exception as exc:
             reason = f"Export unavailable: {safe_error_text(exc, service='read API')}"
             return {
@@ -1818,6 +2177,21 @@ class WorkspaceDatasetsMixin:
                     {**base, "eligible": False, "count": total, "capped": True, "reason": reason}
                 ),
             }
+        if not complete:
+            reason = (
+                f"Preview reached the {max_scan_rows:,}-row sample limit "
+                f"({total:,} matching so far). Click Preview count to verify the "
+                f"{DATASET_EXPORT_ROW_LIMIT:,}-row export cap."
+            )
+            return {
+                **base,
+                "eligible": False,
+                "count": total,
+                "reason": reason,
+                "text": self._dataset_export_status_text(
+                    {**base, "eligible": False, "count": total, "reason": reason}
+                ),
+            }
         result = {
             **base,
             "eligible": True,
@@ -1837,7 +2211,12 @@ class WorkspaceDatasetsMixin:
 
 
     def _collect_dataset_rows(
-        self, dataset: dict[str, Any], *, max_rows: int | None = None
+        self,
+        dataset: dict[str, Any],
+        *,
+        max_rows: int | None = None,
+        max_scan_rows: int | None = None,
+        is_stale: Callable[[], bool] | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Fetch matching reading rows using the shared compiled dataset contract.
 
@@ -1845,6 +2224,31 @@ class WorkspaceDatasetsMixin:
         params and client-side operation evaluation cannot drift.
         """
 
+        rows, total, _complete = self._collect_dataset_rows_ex(
+            dataset,
+            max_rows=max_rows,
+            max_scan_rows=max_scan_rows,
+            is_stale=is_stale,
+        )
+        return rows, total
+
+
+    def _collect_dataset_rows_ex(
+        self,
+        dataset: dict[str, Any],
+        *,
+        max_rows: int | None = None,
+        max_scan_rows: int | None = None,
+        is_stale: Callable[[], bool] | None = None,
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Collect rows with optional scan bound and cancellation checks.
+
+        Returns ``(matched_rows, matching_total, complete)`` where ``complete``
+        is False when a bounded scan/safety cap stopped paging early.
+        """
+
+        if is_stale is not None and is_stale():
+            raise _DatasetProbeCancelled()
         compiled = dataset_contract.compile_operations(dataset)
         params = compiled.params
         client_ops = compiled.client_operations
@@ -1852,13 +2256,27 @@ class WorkspaceDatasetsMixin:
         matched: list[dict[str, Any]] = []
         total = 0
         offset = 0
+        scanned = 0
         limit = 1000
+        complete = True
         readings = getattr(self.client, "readings", None)
         if not callable(readings):
             raise ReadApiError(501, "read client does not support readings export")
 
         while True:
-            payload = readings(self.settings.read_api_token, offset=offset, limit=limit, **params)
+            if is_stale is not None and is_stale():
+                raise _DatasetProbeCancelled()
+            page_limit = limit
+            if max_scan_rows is not None:
+                page_limit = min(page_limit, max_scan_rows - scanned)
+                if page_limit <= 0:
+                    complete = False
+                    break
+            payload = readings(
+                self.settings.read_api_token, offset=offset, limit=page_limit, **params
+            )
+            if is_stale is not None and is_stale():
+                raise _DatasetProbeCancelled()
             rows = payload.get("data", []) if isinstance(payload, dict) else []
             if not isinstance(rows, list) or not rows:
                 break
@@ -1870,14 +2288,19 @@ class WorkspaceDatasetsMixin:
                     if max_rows is None or len(matched) < max_rows:
                         matched.append(row)
                     if max_rows is not None and total > max_rows:
-                        return matched, total
+                        return matched, total, True
             offset += len(rows)
-            if len(rows) < limit:
+            scanned += len(rows)
+            if len(rows) < page_limit:
+                break
+            if max_scan_rows is not None and scanned >= max_scan_rows:
+                complete = False
                 break
             # Safety bound for export path.
             if offset > 50000:
+                complete = False
                 break
-        return matched, total
+        return matched, total, complete
 
 
     @staticmethod
@@ -1889,10 +2312,21 @@ class WorkspaceDatasetsMixin:
         dataset = datasets.find_dataset(self._state, dataset_id)
         if not isinstance(dataset, dict):
             raise ValueError("dataset not found")
-        preview = self._dataset_preview(dataset)
-        if not preview["eligible"]:
-            raise ValueError(preview["reason"])
-        rows, _total = self._collect_dataset_rows(dataset, max_rows=DATASET_EXPORT_ROW_LIMIT + 1)
+        # A single capped collection performs both the guardrail check and row
+        # gathering; no separate preview scan is issued before export.
+        if not dataset_contract.compile_operations(dataset).has_bounded_window:
+            raise ValueError(
+                "Add a Date range (ts) operation before export: the read API requires a bounded "
+                "window, and the synchronous CSV export is capped at 10,000 rows."
+            )
+        rows, total = self._collect_dataset_rows(
+            dataset, max_rows=DATASET_EXPORT_ROW_LIMIT + 1
+        )
+        if total > DATASET_EXPORT_ROW_LIMIT:
+            raise ValueError(
+                f"Dataset too large to export (>{DATASET_EXPORT_ROW_LIMIT:,} rows; capped probe). "
+                "Narrow the Date range (ts) or filters."
+            )
 
         columns: list[str] = [c for c in DATASET_READING_FIELDS if any(c in row for row in rows)]
         extra = sorted({k for row in rows for k in row.keys() if k not in columns})
