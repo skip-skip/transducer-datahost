@@ -20,6 +20,7 @@ from .workspace_common import (
     _json_dumps,
     _tags_from_text,
     _tags_to_text,
+    bind_modal_escape,
     retry_button,
     row_open_button,
 )
@@ -538,9 +539,12 @@ class WorkspaceDatasourcesMixin:
 
         self._ds_add_template_id = template_id or None
         self._ds_add_instance_id = str((existing or {}).get("config_id") or "") or None
-        self._ds_add_modal = self._ds_build_instance_modal(tpl, existing or {})
-        self._ds_add_modal.open = True
+        modal = self._ds_build_instance_modal(tpl, existing or {})
+        self._ds_add_modal = modal
+        # Mount first so open=True is sent as an open change to the client
+        # (fires ModalDialogEvent and the modal's client-side open callbacks).
         self._render()
+        modal.open = True
 
 
     def _ds_collect_instance_modal_body(
@@ -869,9 +873,21 @@ class WorkspaceDatasourcesMixin:
                 if help_text:
                     binding_help = f"{help_text} {binding_help}"
                 if self._ds_is_secret_field(label, key):
-                    widget = pn.widgets.PasswordInput(name=shown, placeholder="Leave blank to keep current value" if is_edit else "", width=300)
+                    widget = pn.widgets.PasswordInput(
+                        name=shown,
+                        placeholder="Leave blank to keep current value" if is_edit else "",
+                        width=None,
+                        min_width=0,
+                        sizing_mode="stretch_width",
+                    )
                 else:
-                    widget = pn.widgets.TextInput(name=shown, placeholder="Leave blank to keep current value" if is_edit else "", width=300)
+                    widget = pn.widgets.TextInput(
+                        name=shown,
+                        placeholder="Leave blank to keep current value" if is_edit else "",
+                        width=None,
+                        min_width=0,
+                        sizing_mode="stretch_width",
+                    )
                 widgets[key] = {"widget": widget, "field": field}
                 rows.append(
                     pn.Column(
@@ -889,7 +905,11 @@ class WorkspaceDatasourcesMixin:
                     widget = pn.widgets.Checkbox(name=shown, value=value)
                 else:
                     widget = pn.widgets.TextInput(
-                        name=shown, value="" if value is None else str(value), width=320
+                        name=shown,
+                        value="" if value is None else str(value),
+                        width=None,
+                        min_width=0,
+                        sizing_mode="stretch_width",
                     )
                 widgets[key] = {"widget": widget, "field": field}
                 rows.append(
@@ -907,13 +927,21 @@ class WorkspaceDatasourcesMixin:
             if tpath == "name":
                 value = existing.get("name", "")
                 widget = pn.widgets.TextInput(
-                    name=shown, value="" if value is None else str(value), width=320
+                    name=shown,
+                    value="" if value is None else str(value),
+                    width=None,
+                    min_width=0,
+                    sizing_mode="stretch_width",
                 )
                 help_text = help_text or "A unique name for this instance."
             elif tpath in ("api_name", "owner", "description"):
                 value = source.get(tpath, "")
                 widget = pn.widgets.TextInput(
-                    name=shown, value="" if value is None else str(value), width=320
+                    name=shown,
+                    value="" if value is None else str(value),
+                    width=None,
+                    min_width=0,
+                    sizing_mode="stretch_width",
                 )
                 help_text = help_text or ("Optional." if not required else "")
             elif tpath == "tags":
@@ -926,7 +954,11 @@ class WorkspaceDatasourcesMixin:
                 widget = pn.widgets.Checkbox(name=shown, value=bool(self._ds_get_path(existing, tpath, False)))
             else:
                 widget = pn.widgets.TextInput(
-                    name=shown, value=str(self._ds_get_path(existing, tpath, "") or ""), width=320
+                    name=shown,
+                    value=str(self._ds_get_path(existing, tpath, "") or ""),
+                    width=None,
+                    min_width=0,
+                    sizing_mode="stretch_width",
                 )
             widgets[key] = {"widget": widget, "field": field}
             rows.append(
@@ -1113,7 +1145,7 @@ class WorkspaceDatasourcesMixin:
             if is_edit
             else f"Add instance from {tpl.get('name') or tid or 'standalone'}"
         )
-        return pn.Modal(
+        modal = pn.Modal(
             pn.pane.HTML(f"<h3>{html.escape(title)}</h3>"),
             pn.pane.HTML(
                 "<p class='td-muted'>Required fields are marked with *; optional fields are unmarked. "
@@ -1125,7 +1157,13 @@ class WorkspaceDatasourcesMixin:
             ),
             status,
             *rows,
-            pn.Row(cancel_btn, test_btn, save_btn, sizing_mode="stretch_width"),
+            pn.Row(
+                cancel_btn,
+                test_btn,
+                save_btn,
+                sizing_mode="stretch_width",
+                css_classes=["td-form-row", "td-modal-actions"],
+            ),
             width=620,
             css_classes=["td-modal"],
             stylesheets=[MODAL_CSS],
@@ -1133,6 +1171,7 @@ class WorkspaceDatasourcesMixin:
             show_close_button=True,
             background_close=True,
         )
+        return bind_modal_escape(modal)
 
 
     def _ds_template_auth_definition(self, auth: Any) -> dict[str, Any]:

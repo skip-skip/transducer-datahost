@@ -31,6 +31,7 @@ from .workspace_common import (
     RENDERER_OPTIONS,
     SCALE_OPTIONS,
     PublishConflict,
+    bind_modal_escape,
     drawer_title,
     retry_button,
 )
@@ -1130,7 +1131,12 @@ class WorkspaceSettingsMixin:
         modal = pn.Modal(
             pn.pane.HTML("<h3>Figure changed on the server</h3>"),
             self.conflict_message,
-            pn.Row(overwrite, revert, sizing_mode="stretch_width"),
+            pn.Row(
+                overwrite,
+                revert,
+                sizing_mode="stretch_width",
+                css_classes=["td-form-row", "td-modal-actions"],
+            ),
             width=520,
             css_classes=["td-modal"],
             stylesheets=[MODAL_CSS],
@@ -1139,7 +1145,7 @@ class WorkspaceSettingsMixin:
             background_close=True,
         )
         modal.param.watch(self._on_conflict_close, "open")
-        return modal
+        return bind_modal_escape(modal)
 
 
     def _open_conflict_modal(self, scene_id: str, figure_id: str, message: str) -> None:

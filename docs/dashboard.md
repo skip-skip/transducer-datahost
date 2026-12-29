@@ -233,7 +233,15 @@ disabled while running to prevent duplicate submission. Entered credential
 inputs are marked required, and on edit the helper explains that leaving a
 credential blank keeps its existing binding.
 The ID is generated from the name as a slug plus a short random suffix; all
-instances are saved as enabled.
+instances are saved as enabled. The Add/Edit instance modal (and the figure
+conflict modal) fits inside the browser viewport (`max-height: calc(100vh - 2rem)`
+and `max-width: calc(100vw - 2rem)` on `.dialog-content`, `border-box` sizing) and
+scrolls internally when its form or Test connection / Save banners grow taller
+than the screen. Form inputs stretch to the modal width and the
+`Cancel` / `Test connection` / `Save instance` action row wraps on narrow screens,
+so every action stays reachable by scrolling inside the dialog without browser
+zoom. `Esc` and backdrop click close the dialog without scrolling; `Cancel` also
+closes it after scrolling and resets modal state as before.
 
 On save, each entered credential value becomes a separate write-only credential
 (`cred-<instance-id>-<field>`, kind from the template credential schema) and the
@@ -984,6 +992,7 @@ Run these checks on the non-canvas pages (`Datasets`, `Connections`/`Data source
 - At narrow widths (for example ~900px and ~390px), page header actions wrap without overlap and table/list regions scroll horizontally instead of hiding actions.
 - Forms wrap to the available width without forcing off-screen primary actions.
 - Modals (conflict, instance create/edit, user disable confirmation) fit the viewport height and keep actions reachable via internal scroll.
+- Edit instance modal scrolls internally and exposes Save/Test/Cancel at small viewport heights: check Add and Edit instance on a small template form and a large (10+ field) form at 1400x900, 1366x768, 1280x720, and 1024x600 (and narrow width such as 390x844). `.dialog-content` stays inside `window.innerHeight`/`innerWidth`, scrolls with `scrollTop`/`mouse wheel` when `scrollHeight > clientHeight`, reaches `Cancel` / `Test connection` / `Save instance` at the bottom, and stays bounded after Test connection success/failure and Save validation banners render. Confirm `Esc`, backdrop click, and `Cancel` (after scrolling) close it, and the figure conflict modal still opens/closes and runs Overwrite/Revert.
 - Canvas/chart behavior is unchanged: GridStack drag/resize/selection behavior and chart rendering remain the same; only surrounding controls gain focus/responsive affordances.
 
 ## 9. Boundaries

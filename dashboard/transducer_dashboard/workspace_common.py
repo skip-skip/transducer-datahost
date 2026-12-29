@@ -123,18 +123,95 @@ RESPONSIVE_CSS = """
 """
 
 
+# Panel 1.10 renders <div class="dialog-content"> directly inside pn.Modal's shadow
+# root (no .bk-modal-content) and installs pn.Modal(stylesheets=[...]) into that same
+# shadow root. Inline width/overflow styles on .dialog-content are overridden with
+# !important here; :host is a 0-height wrapper and is intentionally left unsized.
 MODAL_CSS = f"""
-:host {{
+.dialog-content {{
   max-height: calc(100vh - 2rem) !important;
-  max-width: calc(100vw - 1rem) !important;
-}}
-.bk-modal-content, .td-modal-body {{
-  max-height: calc(100vh - 4rem) !important;
+  max-width: calc(100vw - 2rem) !important;
+  min-width: 0 !important;
   overflow-y: auto !important;
+  box-sizing: border-box !important;
+  overflow-wrap: anywhere;
+}}
+.dialog-content .td-modal-actions {{
+  flex-wrap: wrap !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
   box-sizing: border-box !important;
 }}
 {FOCUS_CSS}
 """
+
+
+MODAL_ESCAPE_JS = r"""
+const isEvent = cb_obj && typeof cb_obj.event_name === 'string';
+const model = isEvent ? (cb_obj.model || cb_obj.origin) : cb_obj;
+if (!model) return;
+const isOpen = isEvent ? Boolean(cb_obj.open) : Boolean(model.open);
+const stack = window.__tdModalEscStack || (window.__tdModalEscStack = []);
+
+const detach = (m) => {
+  if (m.__tdEscHandler) {
+    document.removeEventListener('keydown', m.__tdEscHandler, true);
+    m.__tdEscHandler = null;
+  }
+  const i = stack.indexOf(m);
+  if (i !== -1) stack.splice(i, 1);
+};
+const prune = () => {
+  for (let i = stack.length - 1; i >= 0; i--) {
+    if (!stack[i].open || !stack[i].document) detach(stack[i]);
+  }
+};
+
+detach(model);
+prune();
+
+if (isOpen) {
+  stack.push(model);
+  model.__tdEscHandler = (ev) => {
+    if (ev.key !== 'Escape') return;
+    prune();
+    if (!model.open) return;
+    if (stack.length && stack[stack.length - 1] !== model) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    // Syncs open=False to Python; ModalDialogEvent(open=False) then runs
+    // A11yDialog.hide() cleanup on the client.
+    model.open = false;
+  };
+  document.addEventListener('keydown', model.__tdEscHandler, true);
+}
+"""
+
+
+def bind_modal_escape(modal: pn.Modal) -> pn.Modal:
+    """Make Escape close a ``pn.Modal`` in Panel 1.10's shadow DOM.
+
+    Panel 1.10's bundled ``a11y-dialog@7`` Escape guard checks
+    ``document.activeElement.closest('[aria-modal="true"]') === this.$el``.
+    Because ``.dialog-container`` lives inside ``ModalView``'s shadow root,
+    ``document.activeElement`` retargets to the shadow host and ``closest()``
+    cannot cross shadow boundaries, so native Escape never calls ``hide()``.
+
+    Hook both ``ModalDialogEvent`` (emitted by ``Modal._open`` on every Python
+    ``open`` change, including when the modal is created and opened in one
+    patch batch) and ``open`` property changes (client-side changes such as
+    ``✕`` / backdrop). While ``open`` is True, attach a capture-phase Escape
+    listener that sets ``model.open = false`` so Bokeh syncs ``open=False`` to
+    Python (running normal ``open`` watchers such as conflict cleanup) and
+    ``ModalDialogEvent(open=False)`` runs ``A11yDialog.hide()`` cleanup (visual
+    hide and listener removal). The listener detaches itself on close and
+    prunes models removed from the document.
+    """
+    modal.jscallback(
+        open=MODAL_ESCAPE_JS,
+        **{"event:modal-dialog-event": MODAL_ESCAPE_JS},
+    )
+    return modal
 
 
 DRAWER_WIDTH = 340
