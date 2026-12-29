@@ -46,7 +46,6 @@ class SelectionState:
     figure_delete_confirm_id: str | None = None
     tool: str = "figure"
     locked: bool = False
-    dial_open: bool = False
 
     def signature(self) -> tuple[Any, ...]:
         """Return the persisted selection tuple used to detect stale UI state."""
@@ -226,7 +225,6 @@ class ViewStateMixin:
     _figure_delete_confirm_id = _state_property("selection", "figure_delete_confirm_id")
     _tool = _state_property("selection", "tool")
     _locked = _state_property("selection", "locked")
-    _dial_open = _state_property("selection", "dial_open")
 
     # Pending action guards
     _dataset_create_pending = _state_property("pending", "dataset_create")

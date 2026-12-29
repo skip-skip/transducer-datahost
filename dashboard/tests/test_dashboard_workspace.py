@@ -676,65 +676,142 @@ def test_the_notice_is_a_fixed_toast(tmp_path) -> None:
     assert "animation: td-notice-dismiss 3s" in styles
 
 
+def _click_dial_item(shell: DashboardShell, tool: str) -> None:
+    """Invoke the registered native SpeedDial click callbacks with an item dict."""
+
+    item = next(i for i in shell.dial.items if i["tool"] == tool)
+    for callback in shell.dial._on_click_callbacks:
+        callback(item)
+
+
 def test_the_tool_dial_starts_on_figure(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
 
     assert shell.tool == "figure"
     assert shell.locked is False
-    assert shell.tool_button.label == "Figure"
-    assert shell.tool_button.icon == "chart-line"
+    assert isinstance(shell.dial, pn.ui.SpeedDial)
+    assert [item["tool"] for item in shell.dial.items] == ["lock", "figure", "legend"]
+    assert [item["label"] for item in shell.dial.items] == ["Lock", "Figure", "Legend"]
+    assert [item["icon"] for item in shell.dial.items] == ["lock", "insert_chart", "list"]
+    assert shell.dial.direction == "up"
+    assert shell.dial.persistent_tooltips is True
+    assert shell.dial.color == "primary"
+    assert shell.dial.label == "Canvas tool"
+    assert shell.tool_dial.objects[0] is shell.dial
     assert shell.view.objects[-1] is shell.tool_dial
-    assert shell.tool_options.visible is False
     styles = " ".join(str(sheet) for sheet in shell.tool_dial.stylesheets)
     assert "position: fixed" in styles
     assert "right: 1rem" in styles
     assert "bottom: 1rem" in styles
+    assert "z-index: 9000" in styles
+    assert "overflow: visible" in styles
 
 
 def test_the_tool_dial_is_disabled_until_a_scene_is_selected(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
 
-    assert shell.tool_button.disabled is True
+    assert shell.dial.disabled is True
 
     shell.create_scene()
 
-    assert shell.tool_button.disabled is False
+    assert shell.dial.disabled is False
 
 
 def test_the_tool_dial_switches_between_figure_legend_and_lock(tmp_path) -> None:
     shell, _ = make_shell(tmp_path)
     shell.create_scene()
 
-    shell.tool_button.clicks += 1
-    assert shell.tool_options.visible is True
-
-    shell.tool_buttons["legend"].clicks += 1
+    _click_dial_item(shell, "legend")
 
     assert shell.tool == "legend"
     assert shell.locked is False
-    assert shell.tool_button.label == "Legend"
-    assert shell.tool_options.visible is False
+    assert shell.dial.color == "primary"
+    assert shell.dial.active == 2
     assert shell.grid is not None
     assert shell.grid.tool == "legend"
     assert shell.grid.locked is False
 
-    shell.tool_buttons["lock"].clicks += 1
+    _click_dial_item(shell, "lock")
 
     assert shell.tool == "lock"
     assert shell.locked is True
-    assert shell.tool_button.label == "Lock"
-    assert shell.tool_button.button_type == "warning"
+    assert shell.dial.color == "warning"
+    assert shell.dial.active == 0
     assert shell.grid is not None
     assert shell.grid.tool == "lock"
     assert shell.grid.locked is True
 
-    shell.tool_buttons["figure"].clicks += 1
+    _click_dial_item(shell, "figure")
 
     assert shell.tool == "figure"
     assert shell.locked is False
+    assert shell.dial.color == "primary"
+    assert shell.dial.active == 1
     assert shell.grid is not None
     assert shell.grid.tool == "figure"
     assert shell.grid.locked is False
+
+
+def test_the_tool_dial_ignores_invalid_and_no_scene_clicks(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    _click_dial_item(shell, "lock")
+    assert shell.tool == "figure"
+    assert shell.locked is False
+
+    shell.create_scene()
+    shell.set_tool("legend")
+    for payload in ("lock", {"tool": "unknown"}, {"label": "Bad"}, None):
+        for callback in shell.dial._on_click_callbacks:
+            callback(payload)
+    assert shell.tool == "legend"
+    assert shell.locked is False
+    assert shell.dial.color == "primary"
+
+    shell._selected_scene_id = None
+    shell._refresh_tool()
+    _click_dial_item(shell, "lock")
+    assert shell.tool == "legend"
+    assert shell.locked is False
+    assert shell.dial.disabled is True
+
+
+def test_the_tool_dial_guard_js_is_registered_on_color_change(tmp_path) -> None:
+    from panel.links import Callback
+
+    shell, _ = make_shell(tmp_path)
+    callbacks = Callback.registry.get(shell.dial, [])
+    codes = [code for cb in callbacks for code in (cb.code or {}).values()]
+    assert any(
+        "MuiFab-warning" in code
+        and "mouseover" in code
+        and "focusin" in code
+        and "e.target === fab" in code
+        for code in codes
+    )
+    guard = next(code for code in codes if "MuiFab-warning" in code)
+    assert "//" not in guard
+    assert "__tdDialGuardStarted" in guard
+    assert "MutationObserver" in guard
+    assert any("data.color" in (cb.code or {}) for cb in callbacks)
+
+
+def test_the_tool_dial_is_only_on_the_dashboards_page(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    assert shell.tool_dial in shell.view.objects
+
+    shell.page_selector.value = "datasets"
+    shell._render()
+    assert shell.tool_dial not in shell.view.objects
+
+    shell.page_selector.value = "dashboards"
+    shell._render()
+    assert shell.tool_dial in shell.view.objects
+
+
+def test_set_tool_rejects_unknown_tools(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+    with pytest.raises(ValueError, match="unknown tool"):
+        shell.set_tool("paint")
 
 
 def test_the_lock_state_is_applied_to_the_grid_and_survives_refresh(tmp_path) -> None:

@@ -1,6 +1,6 @@
 # 054 - Replace custom tool selector with native Panel SpeedDial
 
-- Status: open
+- Status: closed
 - Priority: medium
 - Owner: unassigned
 - Related: `docs/dashboard-panel-design.md`, `docs/dashboard.md`, `dashboard/transducer_dashboard/workspace_scenes.py`, `dashboard/transducer_dashboard/workspace_common.py`, `dashboard/transducer_dashboard/workspace.py`, `dashboard/tests/test_dashboard_workspace.py`, `dashboard/tests/test_dashboard_accessibility.py`
@@ -101,17 +101,17 @@ Replace the custom button column with a native `pn.ui.SpeedDial` fixed to the bo
 
 ## Acceptance criteria
 
-- [ ] `self.tool_dial` contains a native `pn.ui.SpeedDial` (`self.dial`) as its dial widget, fixed at bottom-right (`position: fixed`, `right: 1rem`, `bottom: 1rem` in `tool_dial.stylesheets`), shown on the Dashboards page and absent from the DOM on other pages.
-- [ ] Dial items are Lock, Figure, Legend with Material-compatible icons (`lock`, `insert_chart`, `list` or valid inline SVG), labels `"Lock"` / `"Figure"` / `"Legend"`, `direction="up"`, `persistent_tooltips=True`, and accessible names on both the main FAB (`aria-label`) and each action button.
-- [ ] Tool starts as `"figure"` (`locked=False`) on session start and after full page reload; clicking **Legend** switches `shell.tool == "legend"`, clicking **Figure** switches to `"figure"`, and clicking **Lock** sets `shell.tool == "lock"`, `shell.locked is True`, `grid.tool == "lock"`, `grid.locked is True`, and locks figure/legend cards. `set_tool` and `set_locked` continue to work programmatically and unknown tool names still raise `ValueError`.
-- [ ] FAB color is `primary` (`MuiFab-primary`) in `figure` and `legend` modes and `warning` (`MuiFab-warning`) in `lock` mode, both in Python (`dial.color`) and in the rendered DOM.
-- [ ] In `figure` and `legend` modes, hovering the main FAB with the mouse opens the speed dial actions without clicking, and hovering the FAB while locked does not open it.
-- [ ] In `lock` mode, clicking the main FAB opens the actions; `focus()` on the FAB does not open it; pressing `Enter` on the focused FAB opens it; hovering action buttons keeps the dial open and clicking an action (e.g. Legend or Figure) switches to that tool and back to `color="primary"`.
-- [ ] In `lock` mode, `Escape` closes an open dial and leaves it closed (no focus-induced reopen, including when Escape is pressed while an action button is focused), and moving the mouse away closes it.
-- [ ] After switching from Dashboards to Datasets and back to Dashboards while in Lock mode, the dial is rendered only on Dashboards, is `warning`/locked, blocks hover on the main FAB, and opens on click.
-- [ ] When no scene is selected (`selected_scene_id is None`), `dial.disabled` is `True` and neither hover nor click opens the dial; selecting or creating a scene sets `dial.disabled` to `False`. Dial clicks when no scene is selected are no-ops on tool state.
-- [ ] No external (non-app-origin) network requests occur when loading or using the dial; all `panel-material-ui` JS/CSS and icon/font requests are same-origin and return HTTP 200 with no CSP violations, no uncaught JS exceptions, and no Bokeh callback syntax errors.
-- [ ] `.\scripts\check_dashboard.ps1` (dashboard pytest suite excluding pre-existing `test_dev_fixtures.py` drift) passes.
+- [x] `self.tool_dial` contains a native `pn.ui.SpeedDial` (`self.dial`) as its dial widget, fixed at bottom-right (`position: fixed`, `right: 1rem`, `bottom: 1rem` in `tool_dial.stylesheets`), shown on the Dashboards page and absent from the DOM on other pages.
+- [x] Dial items are Lock, Figure, Legend with Material-compatible icons (`lock`, `insert_chart`, `list` or valid inline SVG), labels `"Lock"` / `"Figure"` / `"Legend"`, `direction="up"`, `persistent_tooltips=True`, and accessible names on both the main FAB (`aria-label`) and each action button.
+- [x] Tool starts as `"figure"` (`locked=False`) on session start and after full page reload; clicking **Legend** switches `shell.tool == "legend"`, clicking **Figure** switches to `"figure"`, and clicking **Lock** sets `shell.tool == "lock"`, `shell.locked is True`, `grid.tool == "lock"`, `grid.locked is True`, and locks figure/legend cards. `set_tool` and `set_locked` continue to work programmatically and unknown tool names still raise `ValueError`.
+- [x] FAB color is `primary` (`MuiFab-primary`) in `figure` and `legend` modes and `warning` (`MuiFab-warning`) in `lock` mode, both in Python (`dial.color`) and in the rendered DOM.
+- [x] In `figure` and `legend` modes, hovering the main FAB with the mouse opens the speed dial actions without clicking, and hovering the FAB while locked does not open it.
+- [x] In `lock` mode, clicking the main FAB opens the actions; `focus()` on the FAB does not open it; pressing `Enter` on the focused FAB opens it; hovering action buttons keeps the dial open and clicking an action (e.g. Legend or Figure) switches to that tool and back to `color="primary"`.
+- [x] In `lock` mode, `Escape` closes an open dial and leaves it closed (no focus-induced reopen, including when Escape is pressed while an action button is focused), and moving the mouse away closes it.
+- [x] After switching from Dashboards to Datasets and back to Dashboards while in Lock mode, the dial is rendered only on Dashboards, is `warning`/locked, blocks hover on the main FAB, and opens on click.
+- [x] When no scene is selected (`selected_scene_id is None`), `dial.disabled` is `True` and neither hover nor click opens the dial; selecting or creating a scene sets `dial.disabled` to `False`. Dial clicks when no scene is selected are no-ops on tool state.
+- [x] No external (non-app-origin) network requests occur when loading or using the dial; all `panel-material-ui` JS/CSS and icon/font requests are same-origin and return HTTP 200 with no CSP violations, no uncaught JS exceptions, and no Bokeh callback syntax errors.
+- [x] `.\scripts\check_dashboard.ps1` (dashboard pytest suite excluding pre-existing `test_dev_fixtures.py` drift) passes.
 
 ## Tests to add
 
@@ -142,3 +142,110 @@ Replace the custom button column with a native `pn.ui.SpeedDial` fixed to the bo
 - `dashboard/tests/test_dashboard_accessibility.py`
 - `docs/dashboard.md`
 - `docs/dashboard-panel-design.md`
+
+## Implementation notes
+
+- `dashboard/transducer_dashboard/workspace_scenes.py`: `_build_tool_dial` now
+  builds `self.dial = pn.ui.SpeedDial(...)` from `TOOL_OPTIONS` order (`Lock`,
+  `Figure`, `Legend`) with `direction="up"`, `size="medium"`, `color="primary"`,
+  `label="Canvas tool"`, `margin=0`, `persistent_tooltips=True`; registers
+  `self.dial.on_click(self._on_tool_select)` and
+  `self.dial.jscallback(**{"data.color": SPEEDDIAL_GUARD_JS})` before
+  `get_root()`, then wraps it in `self.tool_dial = pn.Column(self.dial,
+  css_classes=["td-speeddial"], stylesheets=[SPEEDDIAL_CSS, FOCUS_CSS], margin=0)`.
+  `_on_tool_select(value)` validates a dict payload whose `"tool"` is in
+  `TOOL_OPTIONS` and ignores clicks when `_selected_scene_id is None`.
+  `_refresh_tool` sets `dial.disabled`, `dial.color` (`"warning"` in Lock,
+  `"primary"` otherwise), and `dial.active` only when the index changes.
+  Removed `_on_tool_button_click`, `_dial_open` handling, and the old button
+  column; `set_tool` / `set_locked` semantics are unchanged.
+- `dashboard/transducer_dashboard/workspace_common.py`: rewrote `SPEEDDIAL_CSS`
+  for the native FAB (`width: 64px !important`, `height: auto !important`,
+  `min-width: 0 !important`, `overflow: visible !important`, fixed at
+  `right: 1rem; bottom: 1rem; z-index: 9000`), removed dead
+  `.td-speeddial-options` / `.td-speeddial-main` rules, added comment-free
+  `SPEEDDIAL_GUARD_JS`, and changed `TOOL_OPTIONS["figure"]["icon"]` from
+  `"chart-line"` to Material icon `"insert_chart"`.
+- `SPEEDDIAL_GUARD_JS` installs once (`window.__tdDialGuardStarted`) via a
+  `MutationObserver` over `document.documentElement` and discovered shadow
+  roots; capture listeners on each SpeedDial `ShadowRoot` for `mouseover`,
+  `pointerover`, and `focusin` return immediately unless `.MuiSpeedDial-fab`
+  has `MuiFab-warning`. For `focusin` it stops propagation only when
+  `e.target === fab`; for hover events it stops propagation only when no
+  ancestor `button` exists or the hovered button is the FAB (so hovering an
+  open lock menu keeps it open). Native MUI close behavior (mouse-leave,
+  `Escape`, FAB click) is preserved.
+- `dashboard/transducer_dashboard/workspace.py` and `workspace_state.py`:
+  exported `SPEEDDIAL_GUARD_JS`, declared `self.dial: pn.ui.SpeedDial`, removed
+  `lock_control`, `tool_button`, `tool_buttons`, `tool_options`, `_dial_open`,
+  and `SelectionState.dial_open` / `_dial_open` property. `self.tool_dial` is
+  still built once in `__init__` and included in `self.view.objects` only on
+  the Dashboards page.
+- `dashboard/tests/test_dashboard_workspace.py`: rewrote dial tests to drive
+  `shell.dial._on_click_callbacks` directly, added tests for invalid/no-scene
+  payloads, guard JS registration on `panel.links.Callback.registry[shell.dial]`
+  (`data.color` path), page-only presence, and unknown tool rejection.
+- `dashboard/tests/test_dashboard_accessibility.py`: replaced old button
+  description assertions with `shell.dial.label`, item labels, and
+  `persistent_tooltips is True`.
+- `docs/dashboard.md` and `docs/dashboard-panel-design.md`: documented the
+  native `pn.ui.SpeedDial`, primary/warning modes, click-only lock guard, and
+  expected same-origin `panel-material-ui` bundle/font loads; updated manual
+  checklist item 6 and console/CSP checklist.
+
+## Evidence
+
+- `python -m py_compile` on all six changed Python files: exit 0.
+- Targeted `pytest dashboard/tests/test_dashboard_workspace.py
+  dashboard/tests/test_dashboard_accessibility.py -q`: 239 passed.
+- Full CI `powershell -NoProfile -ExecutionPolicy Bypass -File
+  .\scripts\check_dashboard.ps1`: ruff (critical + contract/smoke) and mypy
+  (pure contract modules) clean; `728 passed in 106.04s` (dashboard pytest
+  suite excluding pre-existing `test_dev_fixtures.py` drift).
+- Live headless Chrome CDP verification against `create_app` +
+  uvicorn (`127.0.0.1`, `root_path=""`), real `/login` form submission, `1400x900`
+  viewport, smoke auth/read/admin clients, and production `CSP_PANEL`:
+  - Login reached `/` with 1 shell; native FAB measured `48x48` at `(1344, 860)`,
+    `.td-speeddial` wrapper `position: fixed; right: 16px; bottom: 16px;
+    z-index: 9000; width: 64px; overflow: visible`; `aria-label="Canvas tool"`,
+    `aria-haspopup="true"`, `aria-expanded="false"`, `aria-controls="Canvastool-actions"`,
+    three action buttons with accessible names `Lock`, `Figure`, `Legend` via
+    `aria-labelledby` and visible static tooltips when open.
+  - Initial state (`figure`, `locked=False`, `primary`/`MuiFab-primary`,
+    `disabled=True` with no scene): hover and click did not open, and dial click
+    callbacks were no-ops. Creating a scene enabled the dial; full page reload
+    reset tool to `figure` / `primary`.
+  - Hover on the `primary` FAB opened all three actions without clicking;
+    mouse-leave closed it. Real clicks on Legend, Figure, and Lock updated
+    `shell.tool`, `shell.locked`, `grid.tool`, `grid.locked`, and figure-card
+    lock state; Lock turned the FAB `MuiFab-warning` (`rgb(237, 108, 2)`).
+  - In Lock mode: 0.85s FAB hover and `focus()` did not open; `Enter` opened;
+    hovering an open action button kept the menu open; clicking Legend switched
+    back to `figure`-family editing and `MuiFab-primary`.
+  - In Lock mode: `Escape` with an action focused, `ArrowUp`-focused action,
+    and FAB-focused all closed the dial with no reopen after 0.8s; mouse-leave
+    also closed it.
+  - Dashboards -> Datasets -> Dashboards remount while Locked: FAB absent on
+    Datasets, reappeared `MuiFab-warning`/locked on Dashboards with guard still
+    active (hover blocked, click opened). With no scene selected after remount,
+    the `Mui-disabled` warning FAB did not open on hover or click and callbacks
+    were no-ops; reselecting the scene re-enabled it.
+  - Network/Runtime audit: 140 requests (35 same-origin
+    `/static/extensions/panel-material-ui/` assets), 0 external requests,
+    0 HTTP >=400, 0 loading failures, 0 console errors, 0 CSP violations,
+    0 syntax errors, 0 uncaught exceptions.
+
+## Closure notes
+
+- Closed 2026-12-29. All 11 acceptance criteria verified via unit tests, full
+  CI, and live headless Chrome pointer/keyboard interaction across all ACs.
+  No `app.py` CSP changes, no new CI browser dependency, no tool semantic
+  changes, no persisted tool/lock/dial-open state, and no plaintext secrets in
+  code, logs, or responses.
+- Panel 1.10 / `panel-material-ui` 0.16.7 findings applied: use `pn.ui.SpeedDial`
+  (not nonexistent `pn.widgets.SpeedDial`), Material icon names (not
+  FontAwesome `"chart-line"`), `jscallback` with plain comment-free string on
+  `"data.color"`, and shadow-root capture listeners for the Lock click-only
+  guard (window-level listeners and blocking action `focusin` both fail).
+- Temporary verification scripts, Chrome profile, state dir, and spawned
+  Chrome/uvicorn processes were cleaned up; no orphan listeners left behind.

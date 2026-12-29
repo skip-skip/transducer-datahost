@@ -139,9 +139,10 @@ def test_instance_rows_and_modal_are_keyboard_and_small_viewport_friendly(tmp_pa
             _assert_viewport_bounded_modal_css(sheet)
     assert any(":focus-visible" in sheet for sheet in modal.stylesheets)
 
-    # Icon-like canvas/speed-dial controls have descriptions.
-    assert shell.tool_button.description
-    assert all(getattr(b, "description", None) for b in shell.tool_buttons.values())
+    # Native SpeedDial exposes an accessible FAB name and item labels.
+    assert shell.dial.label
+    assert all(item.get("label") for item in shell.dial.items)
+    assert shell.dial.persistent_tooltips is True
 
 
 def _instance_modal_buttons(modal: pn.Modal) -> dict[str, pn.widgets.Button]:

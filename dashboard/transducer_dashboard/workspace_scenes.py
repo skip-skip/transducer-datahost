@@ -45,6 +45,7 @@ from .workspace_common import (
     FOCUS_CSS,
     RAIL_CSS,
     SPEEDDIAL_CSS,
+    SPEEDDIAL_GUARD_JS,
     TOOL_OPTIONS,
     drawer_title,
 )
@@ -801,60 +802,37 @@ class WorkspaceScenesMixin:
 
 
     def _build_tool_dial(self) -> pn.Column:
-        active = TOOL_OPTIONS[self._tool]
-        self.tool_button = pn.widgets.Button(
-            label=active["label"],
-            icon=active["icon"],
-            description="Open canvas tool selector",
-            css_classes=["td-speeddial-main"],
+        items = [
+            {"label": option["label"], "icon": option["icon"], "tool": tool}
+            for tool, option in TOOL_OPTIONS.items()
+        ]
+        self.dial = pn.ui.SpeedDial(
+            items=items,
+            direction="up",
+            size="medium",
+            color="primary",
+            label="Canvas tool",
             margin=0,
+            persistent_tooltips=True,
         )
-        self.tool_button.on_click(self._on_tool_button_click)
-
-        self.tool_buttons = {}
-        option_buttons: list[Any] = []
-        for tool, option in TOOL_OPTIONS.items():
-            button = pn.widgets.Button(
-                label=option["label"],
-                icon=option["icon"],
-                description=f"Select {option['label']} tool",
-                margin=0,
-                sizing_mode="stretch_width",
-            )
-
-            def on_tool_click(event: Any, selected: str = tool) -> None:
-                self._on_tool_select(selected)
-
-            button.on_click(on_tool_click)
-            self.tool_buttons[tool] = button
-            option_buttons.append(button)
-
-        self.tool_options = pn.Column(
-            *option_buttons,
-            css_classes=["td-speeddial-options"],
-            visible=self._dial_open,
-            margin=0,
-            sizing_mode="stretch_width",
-        )
-        dial = pn.Column(
-            self.tool_options,
-            self.tool_button,
+        self.dial.on_click(self._on_tool_select)
+        self.dial.jscallback(**{"data.color": SPEEDDIAL_GUARD_JS})
+        self.tool_dial = pn.Column(
+            self.dial,
             css_classes=["td-speeddial"],
             stylesheets=[SPEEDDIAL_CSS, FOCUS_CSS],
             margin=0,
         )
         self._refresh_tool()
-        return dial
+        return self.tool_dial
 
 
-    def _on_tool_button_click(self, event: Any) -> None:
-        if self._selected_scene_id is None:
+    def _on_tool_select(self, value: Any) -> None:
+        if not isinstance(value, dict):
             return
-        self._dial_open = not self._dial_open
-        self._refresh_tool()
-
-
-    def _on_tool_select(self, tool: str) -> None:
+        tool = value.get("tool")
+        if tool not in TOOL_OPTIONS or self._selected_scene_id is None:
+            return
         self.set_tool(tool)
 
 
@@ -863,7 +841,6 @@ class WorkspaceScenesMixin:
             raise ValueError(f"unknown tool: {tool}")
         self._tool = tool
         self._locked = tool == "lock"
-        self._dial_open = False
         if self._grid is not None:
             self._grid.tool = self._tool
             self._grid.locked = self._locked
@@ -884,16 +861,11 @@ class WorkspaceScenesMixin:
 
 
     def _refresh_tool(self) -> None:
-        disabled = self._selected_scene_id is None
-        active = TOOL_OPTIONS[self._tool]
-        self.tool_button.disabled = disabled
-        self.tool_button.label = active["label"]
-        self.tool_button.icon = active["icon"]
-        self.tool_button.button_type = "warning" if self._locked else "primary"
-        for tool, button in self.tool_buttons.items():
-            button.disabled = disabled
-            button.button_type = "primary" if tool == self._tool else "light"
-        self.tool_options.visible = self._dial_open and not disabled
+        self.dial.disabled = self._selected_scene_id is None
+        self.dial.color = "warning" if self._locked else "primary"
+        tool_index = list(TOOL_OPTIONS).index(self._tool)
+        if self.dial.active != tool_index:
+            self.dial.active = tool_index
 
 
     def on_remote_changes(self, events: Sequence[ChangeEvent]) -> None:

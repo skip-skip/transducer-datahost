@@ -519,10 +519,17 @@ Scene canvas (right of the drawers):
   and creating figures never changes its size or card density.
 - The canvas is light gray with 1 px grid lines on the cell boundaries, so
   empty cells read as a working grid behind the white figure cards.
-- A three-option tool SpeedDial fixed to the bottom-right overlays the canvas:
-  **Lock**, **Figure**, and **Legend**. The active tool is session-local: it is
-  not saved and starts on **Figure** after a reload. The dial stays visible but
-  is disabled while no scene is selected.
+- A native Panel `pn.ui.SpeedDial` fixed to the bottom-right overlays the
+  canvas: **Lock**, **Figure**, and **Legend** actions stack above the main FAB
+  (`direction="up"`, `persistent_tooltips=True`, accessible names on the FAB and
+  each action). In **Figure** and **Legend** modes the FAB is `primary` and
+  opens on hover or click; in **Lock** mode it turns `warning` and opens only
+  on click (hover and focus are suppressed by a shadow-root capture guard).
+  The dial closes natively on mouse-leave, `Escape`, or a click on the FAB;
+  selecting an action in hover mode leaves the menu open until the pointer
+  leaves. The active tool is session-local: it is not saved and starts on
+  **Figure** after a reload. The dial stays visible but is disabled while no
+  scene is selected.
 - **Figure** is the editing tool: figures move and resize, and painting an empty
   rectangle creates a figure. Hovering an empty cell shows a one-cell preview;
   click to create a single-cell figure, or drag to grow the highlight toward the
@@ -880,7 +887,7 @@ Automated coverage in `dashboard/tests` for the current design:
   legend CRUD, linked-figure cascade deletion, and mixed item layouts.
 - FastAPI auth, health, security headers, the per-route CSP, Panel mount,
   self-hosted resources, and the absence of external CDN URLs.
-- Panel shell, grid tool SpeedDial, canvas painting for figures and legends,
+- Panel shell, native tool SpeedDial, canvas painting for figures and legends,
   settings-drawer callbacks, PNG and Bokeh chart rendering, the per-figure
   renderer selector, legend rendering and channel toggles, and site-time-zone
   windowing.
@@ -942,9 +949,15 @@ Manual browser checklist:
    clear a channel, and edit the title; each change saves immediately and the
    card re-renders with only the chosen subgroups. Deleting the linked figure
    removes the legend pane.
-6. Choose Lock; figures and legend panes no longer move, resize, or respond to
-   selection, and neither painting tool is available. Choose Figure to edit
-   again. Reload; the tool resets to Figure.
+6. Hover the bottom-right FAB in Figure/Legend mode to open the actions without
+   clicking; choose Lock. The FAB turns orange (`warning`), figures and legend
+   panes no longer move, resize, or respond to selection, and neither painting
+   tool is available. Hovering or focusing the warning FAB does not open it;
+   click it (or press `Enter`/`Space`, or `ArrowUp` to focus the first action)
+   to open. Hovering an open action keeps the menu open; clicking Legend or
+   Figure switches back to `primary` and restores editing. `Escape` closes the
+   open menu and leaves it closed even though focus returns to the FAB; moving
+   the pointer away also closes it. Reload; the tool resets to Figure.
 7. Collapse each drawer independently. The scenes drawer stays collapsed after a
    reload; the settings drawer resets to open.
 8. Click a ribbon; the figure highlights and the settings drawer keeps its
@@ -965,10 +978,15 @@ Manual browser checklist:
     it is dropped.
 13. Log in with a second token; the same scenes are visible.
 14. Confirm no `POSTGRES_*` variables in the dashboard container.
-15. Confirm no external network requests in the browser network log. The
-    `cdn.jsdelivr.net/*.map` messages that appear with devtools open are blocked
-    source-map fetches from local bundle comments, not code loads.
-16. Confirm the console has no `EvalError` and no blocked `blob:` script, and that
+15. Confirm no external (non-app-origin) network requests in the browser network
+    log. Same-origin `/static/extensions/panel-material-ui/` JS/CSS bundles and
+    Material icon / Roboto font loads are expected for the native SpeedDial;
+    they are local assets, not external CDN calls. The `cdn.jsdelivr.net/*.map`
+    messages that appear with devtools open are blocked source-map fetches from
+    local bundle comments, not code loads. No CSP change is needed (`CSP_PANEL`
+    already allows `'unsafe-eval'` for the Bokeh `jscallback` guard).
+16. Confirm the console has no `EvalError`, no `SyntaxError` from the dial
+    guard callback, no CSP violations, and no blocked `blob:` script, and that
     `/login` still returns the strict CSP without `'unsafe-eval'`.
 17. Open the same scene in two browsers. Create a figure in one; the other adds
     only that card. Publish a change in one; the other updates that figure and

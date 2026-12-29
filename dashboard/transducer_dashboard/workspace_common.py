@@ -339,38 +339,80 @@ SPEEDDIAL_CSS = """
   right: 1rem;
   bottom: 1rem;
   z-index: 9000;
-  width: max-content !important;
+  width: 64px !important;
   height: auto !important;
+  min-width: 0 !important;
+  overflow: visible !important;
 }
-.td-speeddial {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 0.4rem;
+"""
+
+
+# Capture-phase shadow-root guard that makes the native MUI SpeedDial click-only
+# in Lock mode (warning FAB). MUI opens on hover and focus natively; window-level
+# listeners cannot see unretargeted events across Bokeh's nested shadow roots.
+# Plain string (no // comments): Bokeh embeds jscallback code inside a
+# 'use strict' function with a trailing catch clause.
+SPEEDDIAL_GUARD_JS = """
+if (window.__tdDialGuardStarted) return;
+window.__tdDialGuardStarted = true;
+var observedRoots = new WeakMap();
+var scheduled = false;
+var pendingScan = [];
+function queueScan(root) {
+  pendingScan.push(root);
+  if (scheduled) return;
+  scheduled = true;
+  Promise.resolve().then(function () {
+    scheduled = false;
+    var roots = pendingScan;
+    pendingScan = [];
+    for (var i = 0; i < roots.length; i++) scan(roots[i]);
+  });
 }
-.td-speeddial-options {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 0.35rem;
+function attachSr(sr) {
+  if (!sr || observedRoots.has(sr)) return;
+  observedRoots.set(sr, true);
+  function handler(e) {
+    var fab = sr.querySelector('.MuiSpeedDial-fab');
+    if (!fab || !fab.classList || !fab.classList.contains('MuiFab-warning')) return;
+    if (e.type === 'focusin') {
+      if (e.target === fab) e.stopPropagation();
+      return;
+    }
+    var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (!btn || btn === fab) e.stopPropagation();
+  }
+  sr.addEventListener('mouseover', handler, true);
+  sr.addEventListener('pointerover', handler, true);
+  sr.addEventListener('focusin', handler, true);
+  if (typeof MutationObserver !== 'undefined') {
+    var obs = new MutationObserver(function () { queueScan(sr); });
+    obs.observe(sr, {childList: true, subtree: true});
+    observedRoots.set(sr, obs);
+  }
 }
-.td-speeddial .bk-btn {
-  border-radius: 999px;
-  padding: 0.45rem 0.9rem;
-  font-weight: 600;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+function scan(root) {
+  if (!root || !root.querySelectorAll) return;
+  var elements = root.querySelectorAll('*');
+  for (var i = 0; i < elements.length; i++) {
+    var el = elements[i];
+    if (el.shadowRoot) {
+      attachSr(el.shadowRoot);
+      scan(el.shadowRoot);
+    }
+  }
 }
-.td-speeddial-main.bk-btn {
-  background: #1f6feb;
-  color: #fff;
-  border-color: #1f6feb;
+if (typeof MutationObserver !== 'undefined') {
+  var docObs = new MutationObserver(function () { queueScan(document); });
+  docObs.observe(document.documentElement, {childList: true, subtree: true});
 }
+scan(document);
 """
 
 
 TOOL_OPTIONS = {
     "lock": {"label": "Lock", "icon": "lock"},
-    "figure": {"label": "Figure", "icon": "chart-line"},
+    "figure": {"label": "Figure", "icon": "insert_chart"},
     "legend": {"label": "Legend", "icon": "list"},
 }
 

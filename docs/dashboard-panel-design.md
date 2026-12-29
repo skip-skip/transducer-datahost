@@ -471,9 +471,10 @@ root, where the shell stylesheet cannot reach.
 
 ### Tool dial
 
-The bottom-right corner holds a `pn.widgets.SpeedDial` with exactly three
-options: **Lock**, **Figure**, and **Legend**. The active tool is session-local:
-it is not written to the state file and resets to **Figure** on reload.
+The bottom-right corner holds a native `pn.ui.SpeedDial` with exactly three
+options: **Lock**, **Figure**, and **Legend** (Material icons `lock`,
+`insert_chart`, `list`). The active tool is session-local: it is not written to
+the state file and resets to **Figure** on reload.
 
 `Figure` and `Legend` are the edit tools: items move and resize, and painting an
 empty rectangle creates a figure or a legend pane respectively. `Lock` disables
@@ -489,11 +490,36 @@ new grid after a refresh, so rebuilding the canvas does not drop it.
 which prevents selection, and `DashboardShell.select_figure` and
 `select_legend` also return early while locked.
 
-The dial is a fixed `pn.Column` wrapper around the `SpeedDial`. It is always
-rendered but disabled while no scene is selected. The toast sits to its left at
-`right: 7.5rem` so the two do not overlap. `set_locked` remains as a
-compatibility shim: `True` maps to `tool="lock"` and `False` to
-`tool="figure"`.
+The dial is a fixed `pn.Column` wrapper (`SPEEDDIAL_CSS` with `position: fixed`,
+`right: 1rem`, `bottom: 1rem`, `z-index: 9000`, `width: 64px !important`,
+`overflow: visible !important`) around `self.dial = pn.ui.SpeedDial(...)` with
+`direction="up"`, `label="Canvas tool"`, and `persistent_tooltips=True`. It is
+only in the shell's visible objects on the Dashboards page and is disabled while
+no scene is selected. The toast sits to its left at `right: 7.5rem` so the two
+do not overlap. `set_locked` remains as a compatibility shim: `True` maps to
+`tool="lock"` and `False` to `tool="figure"`.
+
+In Figure/Legend modes `dial.color` is `primary` (`MuiFab-primary`) and MUI's
+native hover, focus, and click opening applies. In Lock mode `dial.color` is
+`warning` (`MuiFab-warning`) and the dial must open only on click (or keyboard
+activation), not on hover or FAB focus. `pn.ui.SpeedDial` does not expose MUI's
+`disableHoverListener`/`disableFocusListener` props, so a comment-free
+`SPEEDDIAL_GUARD_JS` string is installed via
+`self.dial.jscallback(**{"data.color": SPEEDDIAL_GUARD_JS})` during dial
+construction (before `get_root()`; the callback path must be `data.color` on the
+`ReactComponent` model). A one-time `window.__tdDialGuardStarted` flag installs
+capture-phase `mouseover`, `pointerover`, and `focusin` listeners directly on
+each SpeedDial `ShadowRoot` discovered by a `MutationObserver` over the document
+and shadow roots, so it survives Dashboards -> Datasets -> Dashboards remounts
+without another color change. The handler returns immediately unless the shadow
+root's `.MuiSpeedDial-fab` has class `MuiFab-warning`. For `focusin` it calls
+`stopPropagation()` only when `e.target === fab` (blocking MUI's open-on-focus
+and Escape-refocus reopen while leaving action-button focus intact); for
+`mouseover`/`pointerover` it stops propagation only when no ancestor `button`
+exists or the hovered button is the FAB (so hovering an open lock menu keeps it
+open). Native MUI close behavior is preserved: mouse-leave, `Escape`, or a click
+on the FAB closes the dial; selecting an action in Lock leaves it open until one
+of those close events occurs.
 
 ### Canvas painting
 

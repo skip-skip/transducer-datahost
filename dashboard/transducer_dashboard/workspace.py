@@ -73,6 +73,7 @@ from .workspace_common import (
     SCALE_OPTIONS,
     SHELL_CSS,
     SPEEDDIAL_CSS,
+    SPEEDDIAL_GUARD_JS,
     TOOL_OPTIONS,
     PublishConflict,
     WorkspaceCommonMixin,
@@ -142,6 +143,7 @@ __all__ = [
     "SCALE_OPTIONS",
     "SHELL_CSS",
     "SPEEDDIAL_CSS",
+    "SPEEDDIAL_GUARD_JS",
     "ShellViewState",
     "TOOL_OPTIONS",
     "ViewStateMixin",
@@ -228,7 +230,6 @@ class DashboardShell(
         self._delete_confirm = False
         self._tool = "figure"
         self._locked = False
-        self._dial_open = False
         self._legend_delete_confirm_id: str | None = None
         self._dataset_delete_confirm_id: str | None = None
 
@@ -306,11 +307,8 @@ class DashboardShell(
         self.confirm_delete_button: pn.widgets.Button | None = None
         self.cancel_delete_button: pn.widgets.Button | None = None
         self.notice: pn.pane.HTML
-        self.lock_control: pn.Column
         self.tool_dial: pn.Column
-        self.tool_button: pn.widgets.Button
-        self.tool_options: pn.Column
-        self.tool_buttons: dict[str, pn.widgets.Button] = {}
+        self.dial: pn.ui.SpeedDial
         self.header: pn.Column | None = None
         self.header_bar: pn.Row | None = None
         self.header_left: pn.Row | None = None
@@ -385,8 +383,6 @@ class DashboardShell(
             margin=0,
         )
         self.tool_dial = self._build_tool_dial()
-        # Kept as an alias for callers that referenced the old fixed control.
-        self.lock_control = self.tool_dial
 
         self._load()
         self._load_catalog()
