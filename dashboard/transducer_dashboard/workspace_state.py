@@ -39,7 +39,7 @@ class SelectionState:
     dataset_id: str | None = None
     page: str = PAGE_DASHBOARDS
     tray_collapsed: bool = False
-    settings_collapsed: bool = False
+    settings_collapsed: bool = True
     delete_confirm: bool = False
     legend_delete_confirm_id: str | None = None
     dataset_delete_confirm_id: str | None = None

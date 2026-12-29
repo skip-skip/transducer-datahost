@@ -165,7 +165,7 @@ def test_build_shell_seeds_a_demo_scene(tmp_path) -> None:
     assert len(shell.figure_cards) == 2
     assert shell.selected_figure_id is not None
     assert shell.settings_card is not None
-    assert shell.settings_card.collapsed is False
+    assert shell.settings_card.collapsed is True
 
     figure = shell.store.load()["scenes"][0]["figures"][0]
     assert figure["y_label"] == "Water level (ft)"

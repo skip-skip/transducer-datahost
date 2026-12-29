@@ -358,6 +358,7 @@ Rules:
   valid across additive state migrations.
 - The selected scene, selected figure, scenes drawer collapse state, selected page,
   and selected dataset are stored per token label under `ui`. The settings drawer
+  (Figure settings or Legend settings) defaults to closed on page open/reload; its
   collapse state and unpublished figure drafts are session-only and are not persisted.
 - `datasets` are shared between every valid read token. Each dataset stores `id`,
   `name`, `operations`, `sources`, `sync`, `created_at`, and `updated_at`. A dataset
@@ -438,7 +439,8 @@ Left rail (two independent full-height ribbon drawers):
 The rail is a row of vertical tabs docked to the left edge of the page. Scenes
 is the leftmost tab and figure settings is immediately to its right. Each title
 reads bottom-to-top, and its arrow points right when the drawer is closed and
-down when it is open. Opening a drawer reveals a 340 px body to the right; the
+left when it is open, rotating a full 180 degrees (animated) on toggle. Opening a
+drawer reveals a 340 px body to the right; the
 tab and the body both span the full height of the viewport below the header, and
 the body scrolls when its content is taller than the screen. Drawers stay in
 flow left-to-right, so opening scenes pushes the settings drawer and the canvas
@@ -451,7 +453,8 @@ Scenes drawer:
 - `+ New scene` creates and selects a scene.
 - `Delete scene` takes two clicks (delete, then confirm) and removes its
   figures.
-- Its collapse state persists per token label.
+- Its collapse state persists per token label and defaults to open on a clean
+  profile (`scenes_tray_collapsed: false`).
 
 Figure settings drawer (four sections, in this order):
 
@@ -497,9 +500,11 @@ Figure settings drawer (four sections, in this order):
   closing it keeps the draft.
 - `Delete figure` takes two clicks (delete, then confirm). Deleting a figure also
   deletes every legend pane linked to it.
-- Its collapse state is per browser session and resets on reload. Selecting or
-  creating a figure updates the drawer contents without changing its open state;
-  only the drawer tab toggles it.
+- It defaults to closed on page open/reload. Its collapse state is per browser
+  session and never written to persisted `ui` state (`settings_collapsed` is not
+  stored). An explicit open or close in-session survives drawer content updates
+  and selecting or creating figures and scenes; only the drawer tab toggles it,
+  and a full reload returns it to closed.
 
 Legend settings drawer (shown when a legend pane is selected):
 
@@ -510,6 +515,9 @@ Legend settings drawer (shown when a legend pane is selected):
   supported channels.
 - Every change (title, linked figure, or channel) saves immediately; legend panes
   have no draft or Publish step. `Delete legend` takes two clicks.
+- It shares the settings drawer's closed-by-default, session-only collapse
+  behavior: closed on page open/reload, explicit toggles preserved across
+  rebuilds within the session, and no settings-collapse key persisted.
 
 Scene canvas (right of the drawers):
 
@@ -958,8 +966,10 @@ Manual browser checklist:
    Figure switches back to `primary` and restores editing. `Escape` closes the
    open menu and leaves it closed even though focus returns to the FAB; moving
    the pointer away also closes it. Reload; the tool resets to Figure.
-7. Collapse each drawer independently. The scenes drawer stays collapsed after a
-   reload; the settings drawer resets to open.
+7. Collapse each drawer independently. Both arrows point right when closed and
+   left when open after a full 180-degree rotation. The scenes drawer stays
+   collapsed after a reload (and open by default for a clean profile); the
+   settings drawer defaults to closed on load and on reload.
 8. Click a ribbon; the figure highlights and the settings drawer keeps its
    current open/closed state.
 9. Set title, chart title, grid/aspect/scale, axis labels, template settings, and
@@ -1003,6 +1013,13 @@ Manual browser checklist:
 ### Accessibility and responsive manual checks (ticket 049)
 
 Run these checks on the non-canvas pages (`Datasets`, `Connections`/`Data sources`, `Users`) and on canvas controls:
+
+- Left rail drawers: on page open/reload, Figure settings (and Legend settings)
+  is closed by default while Scenes respects its persisted per-token-label state
+  (open by default). Clicking either the drawer header or its `.card-button`
+  toggles the drawer; the arrow animates a full 180-degree turn and points right
+  when closed and left when open on both trays, while the vertical title text
+  still reads bottom-to-top.
 
 - Keyboard focus is visible on buttons, inputs/selects, row-open controls, drawer toggles, and modal controls (Tab/Shift+Tab).
 - Dataset and configured-instance rows can be opened with keyboard (focus row name button, press Enter/Space) and by pointer click.

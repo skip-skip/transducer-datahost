@@ -472,6 +472,30 @@ DRAWER_CSS = f"""
 .card-button {{
   margin: 0 0 0.5rem 0 !important;
   flex: none;
+  position: relative !important;
+  transform: rotate(0deg) !important;
+  transform-origin: center !important;
+  transition: transform 0.25s ease !important;
+}}
+.card-button:has(svg.icon-tabler-chevron-down) {{
+  transform: rotate(180deg) !important;
+}}
+.card-button svg {{
+  visibility: hidden !important;
+}}
+.card-button::after {{
+  content: "" !important;
+  position: absolute !important;
+  top: 50% !important;
+  left: 50% !important;
+  width: 7px !important;
+  height: 7px !important;
+  margin: -3.5px 0 0 -3.5px !important;
+  border-style: solid !important;
+  border-color: #1d2433 !important;
+  border-width: 2px 2px 0 0 !important;
+  box-sizing: border-box !important;
+  transform: rotate(45deg) !important;
 }}
 .card-header-row {{
   align-self: stretch !important;

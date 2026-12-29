@@ -245,7 +245,8 @@ def test_empty_state_shows_the_create_prompt(tmp_path) -> None:
     assert "Select a figure" in shell.settings_body.objects[0].object
     assert shell.delete_scene_button.disabled is True
     assert shell.tray_card.collapsed is False
-    assert shell.settings_card.collapsed is False
+    assert shell.settings_card.collapsed is True
+    assert shell._settings_collapsed is True
     assert shell.rail.objects == [shell.tray_card, shell.settings_card]
 
 
@@ -270,6 +271,7 @@ def test_rail_is_a_full_height_ribbon_row(tmp_path) -> None:
     assert "align-self: stretch" in DRAWER_CSS
     assert "overflow-y: auto" in DRAWER_CSS
     assert "writing-mode: vertical-rl" in DRAWER_TITLE_CSS
+    assert "transform: rotate(180deg)" in DRAWER_TITLE_CSS
     assert shell.rail is not None
     assert isinstance(shell.rail, pn.Row)
     assert shell.rail.objects == [shell.tray_card, shell.settings_card]
@@ -295,6 +297,33 @@ def test_the_rail_overrides_the_panel_minimum_width(tmp_path) -> None:
     assert shell.rail.stylesheets == [RAIL_CSS]
     assert "min-width: 0 !important" in RAIL_CSS
     assert "width: max-content !important" in RAIL_CSS
+
+
+def test_drawer_arrows_rotate_180_degrees_and_titles_stay_vertical(tmp_path) -> None:
+    shell, _ = make_shell(tmp_path)
+
+    for card in (shell.tray_card, shell.settings_card):
+        assert card.stylesheets == [DRAWER_CSS]
+        assert card.header.stylesheets == [DRAWER_TITLE_CSS]
+
+    # The persistent .card-button wrapper tweens a full 180-degree turn
+    # (0deg pointing right when closed, 180deg pointing left when open).
+    assert ".card-button {" in DRAWER_CSS
+    assert "transform: rotate(0deg) !important" in DRAWER_CSS
+    assert "transition: transform 0.25s ease !important" in DRAWER_CSS
+    assert ".card-button:has(svg.icon-tabler-chevron-down) {" in DRAWER_CSS
+    assert "transform: rotate(180deg) !important" in DRAWER_CSS
+    assert ".card-button svg {" in DRAWER_CSS
+    assert "visibility: hidden !important" in DRAWER_CSS
+    assert ".card-button::after {" in DRAWER_CSS
+    assert "border-width: 2px 2px 0 0 !important" in DRAWER_CSS
+    assert "transform: rotate(45deg) !important" in DRAWER_CSS
+
+    # The vertical title label rotation is separate and unchanged.
+    assert DRAWER_TITLE_CSS.startswith("\n:host {")
+    assert "writing-mode: vertical-rl" in DRAWER_TITLE_CSS
+    assert "transform: rotate(180deg);" in DRAWER_TITLE_CSS
+    assert "writing-mode" not in DRAWER_CSS
 
 
 class FakeAdminClient:
@@ -932,16 +961,78 @@ def test_tray_collapse_survives_a_rebuild(tmp_path) -> None:
 
 
 def test_settings_collapse_is_ephemeral(tmp_path) -> None:
-    shell, _ = make_shell(tmp_path)
-    shell.create_scene()
-
-    shell.settings_card.collapsed = True
-    shell.create_scene()
-
+    shell, store = make_shell(tmp_path)
     assert shell.settings_card.collapsed is True
+    assert shell._settings_collapsed is True
+
+    shell.create_scene()
+
+    # An explicit open (the card's collapsed param watch drives
+    # _on_settings_toggle) survives shell rebuilds and item selection.
+    shell.settings_card.collapsed = False
+    assert shell.settings_card.collapsed is False
+    assert shell._settings_collapsed is False
+
+    shell.create_scene()
+    assert shell.settings_card.collapsed is False
+    assert shell._settings_collapsed is False
+
+    shell._render()
+    assert shell.settings_card.collapsed is False
+    assert shell._settings_collapsed is False
+
+    first = shell.create_figure(0, 0)
+    assert first is not None
+    assert shell.settings_card.collapsed is False
+    assert shell._settings_collapsed is False
+
+    # An explicit close also survives rebuilds.
+    shell.settings_card.collapsed = True
+    assert shell.settings_card.collapsed is True
+    assert shell._settings_collapsed is True
+    shell.create_scene()
+    shell._render()
+    assert shell.settings_card.collapsed is True
+    assert shell._settings_collapsed is True
+
+    ui = store.load()["ui"][shell.session.label]
+    assert "settings_collapsed" not in ui
+    assert not any("settings" in key and "collapse" in key for key in ui)
 
     reloaded, _ = make_shell(tmp_path)
-    assert reloaded.settings_card.collapsed is False
+    assert reloaded.settings_card.collapsed is True
+    assert reloaded._settings_collapsed is True
+
+
+def test_legend_settings_defaults_closed_and_toggle_is_ephemeral(tmp_path) -> None:
+    shell, store = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    shell.create_scene()
+    shell.create_figure(0, 0)
+    shell.set_tool("legend")
+    legend = shell.create_legend_span(0, 2, 3, 2)
+    assert legend is not None
+
+    assert "Legend settings" in shell.settings_card.header.object
+    assert shell.settings_card.collapsed is True
+    assert shell._settings_collapsed is True
+
+    shell.settings_card.collapsed = False
+    assert shell.settings_card.collapsed is False
+    assert shell._settings_collapsed is False
+
+    shell._render()
+    assert "Legend settings" in shell.settings_card.header.object
+    assert shell.settings_card.collapsed is False
+    assert shell._settings_collapsed is False
+
+    ui = store.load()["ui"][shell.session.label]
+    assert "settings_collapsed" not in ui
+    assert not any("settings" in key and "collapse" in key for key in ui)
+
+    reloaded, _ = make_shell(tmp_path, client=FakeReadClient(api_catalog()))
+    assert "Legend settings" in reloaded.settings_card.header.object
+    assert reloaded.settings_card.collapsed is True
+    assert reloaded._settings_collapsed is True
 
 
 def test_delete_scene_requires_confirmation(tmp_path) -> None:

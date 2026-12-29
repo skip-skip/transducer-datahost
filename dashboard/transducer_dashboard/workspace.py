@@ -226,7 +226,7 @@ class DashboardShell(
         self._selected_dataset_id: str | None = None
         self._selected_page: str = PAGE_DASHBOARDS
         self._tray_collapsed = False
-        self._settings_collapsed = False
+        self._settings_collapsed = True
         self._delete_confirm = False
         self._tool = "figure"
         self._locked = False
