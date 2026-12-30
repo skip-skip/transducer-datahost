@@ -3,11 +3,16 @@ import json
 import re
 import threading
 import time
+from contextlib import contextmanager
+from copy import deepcopy
 from datetime import date, datetime
 from typing import Any
 
 import panel as pn
 import pytest
+from bokeh.document import Document
+from bokeh.models import Select as BokehSelect
+from panel.io.state import set_curdoc, state as panel_state
 
 from transducer_dashboard import chart_templates, datasets, scenes, time_windows
 from transducer_dashboard.auth import Session
@@ -3939,6 +3944,386 @@ def test_dataset_detail_mode_switch_clears_date_when_returning_to_today(tmp_path
     stored = next(d for d in store.load()["datasets"] if d["id"] == did)
     assert stored["sync"]["window_end_mode"] == "today"
     assert stored["sync"]["window_end_date"] is None
+
+
+@contextmanager
+def _real_document_session(shell: DashboardShell):
+    """Mount shell.view on a real bokeh Document so Panel model lifecycle runs."""
+
+    doc = Document()
+    prev_doc = shell._document
+    shell._document = doc
+    with set_curdoc(doc):
+        root = shell._view.get_root(doc)
+        doc.add_root(root)
+        try:
+            yield doc, root
+        finally:
+            shell._invalidate_dataset_probes()
+            for thread in list(shell._dataset_probe_threads):
+                thread.join(2)
+            try:
+                shell._view._release_model(root)
+            except Exception:
+                pass
+            panel_state._views.pop(root.ref["id"], None)
+            panel_state._change_callbacks.pop(doc, None)
+            shell._document = prev_doc
+
+
+def _header_select_models(root: Any) -> list[Any]:
+    matches: list[Any] = []
+    for model in root.select({"type": BokehSelect}):
+        values = [opt[0] if isinstance(opt, tuple) else opt for opt in model.options]
+        if "dashboards" in values and "datasets" in values:
+            matches.append(model)
+    return matches
+
+
+def _apply_model_value_patch(doc: Document, model: Any, value: Any) -> None:
+    payload = {
+        "events": [
+            {
+                "kind": "ModelChanged",
+                "model": {"id": model.id},
+                "attr": "value",
+                "new": value,
+            }
+        ],
+        "references": [],
+    }
+    doc.apply_json_patch(payload)
+
+
+@pytest.mark.parametrize("preset", ["today", "fixed_date"])
+def test_dataset_detail_on_real_document_preserves_sync_and_navigation(
+    tmp_path, monkeypatch, preset
+) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    store = shell.store
+
+    sync_saves: list[dict[str, Any]] = []
+    demand_calls: list[str] = []
+    render_passes: list[int] = []
+    mutate_count = {"n": 0}
+    track_saves = {"on": False}
+
+    orig_save_sync = shell._save_dataset_sync
+    orig_demands = shell._sync_dataset_demands
+    orig_mutate = store.mutate
+
+    def wrapped_save_sync(dataset_id: str, **changes: Any) -> None:
+        if track_saves["on"]:
+            sync_saves.append(dict(changes))
+        orig_save_sync(dataset_id, **changes)
+
+    def wrapped_demands(dataset_id: str) -> bool:
+        if track_saves["on"]:
+            demand_calls.append(dataset_id)
+        return orig_demands(dataset_id)
+
+    def on_view_objects_change(event: Any) -> None:
+        if track_saves["on"]:
+            render_passes.append(event.new)
+
+    def wrapped_mutate(operation: Any):
+        if track_saves["on"]:
+            mutate_count["n"] += 1
+        return orig_mutate(operation)
+
+    monkeypatch.setattr(shell, "_save_dataset_sync", wrapped_save_sync)
+    monkeypatch.setattr(shell, "_sync_dataset_demands", wrapped_demands)
+    monkeypatch.setattr(store, "mutate", wrapped_mutate)
+    watcher = shell._view.param.watch(on_view_objects_change, "objects")
+
+    with _real_document_session(shell) as (doc, root):
+        try:
+            def current_header_model() -> Any:
+                models = _header_select_models(root)
+                assert len(models) == 1
+                model = models[0]
+                own = shell.page_selector._models.get(root.ref["id"], (None,))[0]
+                assert own is model
+                assert model.document is doc
+                return model
+
+            header_model = current_header_model()
+            initial_header_model_id = header_model.id
+            ps_widget = shell.page_selector
+            header_widget = shell.header
+            assert len(header_model._callbacks.get("value", [])) > 0
+
+            # Browser-driven switch to Datasets.
+            _apply_model_value_patch(doc, header_model, "datasets")
+            assert shell._selected_page == "datasets"
+            assert scenes.get_ui(store.load(), shell.session.label)["page"] == "datasets"
+            assert shell.dataset_create_end_mode.value == "Today (sliding)"
+            create_em_model = shell.dataset_create_end_mode._models[root.ref["id"]][0]
+            assert create_em_model.value == "Today (sliding)"
+
+            ds = shell.create_dataset("Real doc DS")
+            assert ds is not None
+            did = ds["id"]
+            if preset == "fixed_date":
+                store.mutate(
+                    lambda data: datasets.update_sync(
+                        data,
+                        did,
+                        {"window_end_mode": "fixed_date", "window_end_date": "2026-09-02"},
+                    )
+                )
+                shell._state = store.load()
+                shell._back_to_datasets()
+            else:
+                shell._back_to_datasets()
+            assert shell.dataset_create_end_mode.value == "Today (sliding)"
+
+            ds_before = deepcopy(datasets.get_dataset(store.load(), did))
+            admin_sync_calls_before = len(admin.dataset_sync_calls)
+            track_saves["on"] = True
+
+            # Open detail via the exact row button callback path.
+            shell._open_dataset(did)
+
+            assert sync_saves == []
+            assert demand_calls == []
+            assert len(admin.dataset_sync_calls) == admin_sync_calls_before
+            assert len(render_passes) == 1  # one render pass, no nested/trailing pass
+            assert mutate_count["n"] == 1  # only select_dataset's set_ui selection write
+
+            ds_after = datasets.get_dataset(store.load(), did)
+            assert ds_after["sync"] == ds_before["sync"]
+            assert ds_after["updated_at"] == ds_before["updated_at"]
+            assert "Dataset sync settings saved." not in (shell.notice.object or "")
+            assert "Dataset sync settings saved." not in (shell.dataset_sync_message.object or "")
+            assert shell.dataset_sync_message.visible is False
+
+            expected_label = "Today (sliding)" if preset == "today" else "Fixed date"
+            assert shell.dataset_sync_end_mode.value == expected_label
+            em_model = shell.dataset_sync_end_mode._models[root.ref["id"]][0]
+            assert em_model.value == expected_label
+
+            # Repeated navigation and detail opens without reload via real patches.
+            sequence = ["users", "dashboards", "datasources", "datasets", "users", "dashboards"]
+            for index, target in enumerate(sequence):
+                model = current_header_model()
+                assert model.id == initial_header_model_id
+                assert len(model._callbacks.get("value", [])) > 0
+                _apply_model_value_patch(doc, model, target)
+                assert shell._selected_page == target
+                assert scenes.get_ui(store.load(), shell.session.label)["page"] == target
+                assert shell.page_selector.value == target
+                assert model.value == target
+                assert model.document is doc
+                assert shell.page_selector is ps_widget
+                assert shell.header is header_widget
+
+                if target == "datasets":
+                    assert shell.dataset_create_end_mode.value == "Today (sliding)"
+                    shell._open_dataset(did)
+                    assert shell.dataset_sync_end_mode.value == expected_label
+                    assert sync_saves == []
+                    assert "Dataset sync settings saved." not in (shell.notice.object or "")
+
+            assert len(render_passes) >= 1
+        finally:
+            shell._view.param.unwatch(watcher)
+
+
+def test_dataset_end_mode_genuine_user_changes_persist_once_on_real_document(
+    tmp_path, monkeypatch
+) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    store = shell.store
+
+    with _real_document_session(shell) as (doc, root):
+        header_model = _header_select_models(root)[0]
+        _apply_model_value_patch(doc, header_model, "datasets")
+        ds = shell.create_dataset("Mode user")
+        assert ds is not None
+        did = ds["id"]
+        shell._open_dataset(did)
+
+        assert shell.dataset_sync_end_mode.value == "Today (sliding)"
+        calls_before_mode = len(admin.dataset_sync_calls)
+        attached_selects = list(root.select({"type": BokehSelect}))
+        em_model = shell.dataset_sync_end_mode._models[root.ref["id"]][0]
+        assert em_model in attached_selects
+        assert em_model.document is doc
+
+        # Browser selects Fixed date: local-only until an end date is chosen.
+        _apply_model_value_patch(doc, em_model, "Fixed date")
+        assert len(admin.dataset_sync_calls) == calls_before_mode
+        stored = datasets.get_dataset(store.load(), did)["sync"]
+        assert stored["window_end_mode"] == "today"
+
+        shell.dataset_sync_end_date.value = date(2026, 9, 2)
+        assert len(admin.dataset_sync_calls) == calls_before_mode + 1
+        stored = datasets.get_dataset(store.load(), did)["sync"]
+        assert stored["window_end_mode"] == "fixed_date"
+        assert stored["window_end_date"] == "2026-09-02"
+        assert shell.dataset_sync_end_mode.value == "Fixed date"
+
+        # Browser switches back to Today (sliding) via label option value.
+        em_model_after = shell.dataset_sync_end_mode._models[root.ref["id"]][0]
+        _apply_model_value_patch(doc, em_model_after, "Today (sliding)")
+        assert len(admin.dataset_sync_calls) == calls_before_mode + 2
+        stored = datasets.get_dataset(store.load(), did)["sync"]
+        assert stored["window_end_mode"] == "today"
+        assert stored["window_end_date"] is None
+        assert shell.dataset_sync_end_mode.value == "Today (sliding)"
+        assert shell.dataset_sync_end_date.disabled is True
+
+
+def test_save_dataset_sync_ignores_noop_changes(tmp_path, monkeypatch) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+    store = shell.store
+    shell.page_selector.value = "datasets"
+    ds = shell.create_dataset("Noop")
+    assert ds is not None
+    did = ds["id"]
+    shell._clear_notice()
+
+    counts = {"mutate": 0, "refresh": 0, "demands": 0}
+    orig_mutate = store.mutate
+    orig_refresh = shell.refresh
+    orig_demands = shell._sync_dataset_demands
+
+    def count_mutate(operation: Any):
+        counts["mutate"] += 1
+        return orig_mutate(operation)
+
+    def count_refresh() -> None:
+        counts["refresh"] += 1
+        orig_refresh()
+
+    def count_demands(dataset_id: str) -> bool:
+        counts["demands"] += 1
+        return orig_demands(dataset_id)
+
+    monkeypatch.setattr(store, "mutate", count_mutate)
+    monkeypatch.setattr(shell, "refresh", count_refresh)
+    monkeypatch.setattr(shell, "_sync_dataset_demands", count_demands)
+
+    # Identical scalar settings: complete no-op.
+    shell._save_dataset_sync(did, window_end_mode="today", window_end_date=None)
+    assert counts == {"mutate": 0, "refresh": 0, "demands": 0}
+    assert shell.notice.visible is False
+    assert "Dataset sync settings saved." not in (shell.dataset_sync_message.object or "")
+
+    # Identical partial frame settings also no-op.
+    current_frame = datasets.get_dataset(store.load(), did)["sync"]["frame"]
+    shell._save_dataset_sync(did, frame={"size": current_frame["size"]})
+    assert counts == {"mutate": 0, "refresh": 0, "demands": 0}
+
+    # Real change still saves and syncs once.
+    shell._save_dataset_sync(did, window_days=5)
+    assert counts == {"mutate": 1, "refresh": 1, "demands": 1}
+    assert "Dataset sync settings saved." in (shell.notice.object or "")
+
+    # Invalid change still surfaces validation error rather than being swallowed.
+    shell._clear_notice()
+    shell._save_dataset_sync(did, window_end_mode="fixed_date", window_end_date=None)
+    assert counts["mutate"] == 2  # attempted write rejected by validation
+    assert shell.notice.visible is True
+    assert "Dataset sync settings saved." not in (shell.notice.object or "")
+    assert datasets.get_dataset(store.load(), did)["sync"]["window_end_mode"] == "today"
+
+
+def test_render_non_reentrant_and_rollback_keep_page_selector_attached(
+    tmp_path, monkeypatch
+) -> None:
+    admin = FakeAdminClient()
+    shell = _owner_shell(tmp_path, admin)
+
+    with _real_document_session(shell) as (doc, root):
+        shell.page_selector.value = "datasets"
+        header_model = _header_select_models(root)[0]
+        ps_widget = shell.page_selector
+
+        # Part 1: nested refresh() requests during a render are deferred/coalesced.
+        orig_once = shell._render_once
+        orig_header = shell._render_header
+        state = {"active": 0, "max_active": 0, "passes": 0, "triggered": False}
+
+        def tracked_once() -> None:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+            state["passes"] += 1
+            try:
+                orig_once()
+            finally:
+                state["active"] -= 1
+
+        def header_with_nested_refresh() -> Any:
+            result = orig_header()
+            if not state["triggered"]:
+                state["triggered"] = True
+                shell.refresh()
+                shell.refresh()
+                assert shell._render_depth == 1
+            return result
+
+        monkeypatch.setattr(shell, "_render_once", tracked_once)
+        monkeypatch.setattr(shell, "_render_header", header_with_nested_refresh)
+        shell.refresh()
+        assert state["max_active"] == 1
+        assert state["passes"] == 2  # outer pass + one coalesced trailing pass
+        assert shell._render_depth == 0
+        assert shell._render_queued is False
+
+        models = _header_select_models(root)
+        assert len(models) == 1
+        assert models[0] is header_model
+        assert shell.page_selector is ps_widget
+        assert shell.header in shell._view.objects
+        assert header_model.document is doc
+        assert len(header_model._callbacks.get("value", [])) > 0
+
+        # Top-level _render exceptions propagate unchanged and reset guard state.
+        orig_once_raise = shell._render_once
+        monkeypatch.setattr(shell, "_render_once", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+        with pytest.raises(RuntimeError, match="boom"):
+            shell.refresh()
+        assert shell._render_depth == 0
+        assert shell._render_queued is False
+        monkeypatch.setattr(shell, "_render_once", orig_once_raise)
+
+        # Part 2: failing page switch with nested refresh drops queued pass on
+        # rollback and preserves ticket 052's error banner behavior.
+        orig_render_page = shell._render_page
+        passes_before = state["passes"]
+
+        def failing_users_page() -> Any:
+            if shell._selected_page == "users":
+                shell.refresh()  # nested request that must be discarded on failure
+                raise RuntimeError("synthetic users render failure")
+            return orig_render_page()
+
+        monkeypatch.setattr(shell, "_render_page", failing_users_page)
+        _apply_model_value_patch(doc, header_model, "users")
+
+        assert state["passes"] - passes_before == 2  # failed attempt + rollback render
+        assert shell._render_depth == 0
+        assert shell._render_queued is False
+        assert shell._selected_page == "datasets"
+        assert shell.page_selector.value == "datasets"
+        assert header_model.value == "datasets"
+        assert header_model.document is doc
+        assert len(header_model._callbacks.get("value", [])) > 0
+        assert "Could not open Users" in (shell.notice.object or "")
+        assert shell.notice.visible is True
+
+        # Selector remains fully functional after rollback.
+        monkeypatch.setattr(shell, "_render_page", orig_render_page)
+        _apply_model_value_patch(doc, header_model, "users")
+        assert shell._selected_page == "users"
+        assert shell.page_selector.value == "users"
+        assert header_model.value == "users"
+        assert header_model.document is doc
 
 
 def test_api_endpoints_page_shows_templates_and_instances_to_owner_only(tmp_path) -> None:

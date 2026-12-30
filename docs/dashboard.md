@@ -680,7 +680,10 @@ Dataset detail page (ordered sections):
    end date (active/required only for fixed-date mode), refresh interval (hours,
    1-hour increments), aggregation method, frame size, and frame unit. Edits save
    immediately and trigger the inferred-demand sync with the full sync payload;
-   switching to fixed-date mode stays local until a date is selected.
+   switching to fixed-date mode stays local until a date is selected. Re-selecting
+   settings that match the saved sync configuration is a no-op (no write, demand
+   sync, re-render, or notice), and opening a dataset detail never changes its
+   sync settings.
 3. **Filters** (bottom): existing dataset operations (`column_filter`,
    `date_range`, `value_range`) applied downstream to canonical DB/cache data
    after materialization. Filters do not create upstream pull filters.

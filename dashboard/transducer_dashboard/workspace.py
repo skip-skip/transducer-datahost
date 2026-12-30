@@ -205,6 +205,10 @@ class DashboardShell(
         # probes. Bumped on every re-render/session teardown; workers stop paging
         # as soon as their epoch is stale and results are applied only on a match.
         self._dataset_render_epoch = 0
+        # Non-reentrancy state for _render: widget callbacks fired while Panel
+        # builds Bokeh models must never start an interleaved render.
+        self._render_depth = 0
+        self._render_queued = False
         self._dataset_probe_lock = threading.Lock()
         self._dataset_probe_pending: dict[str, tuple[int, str]] = {}
         self._dataset_probe_threads: set[threading.Thread] = set()
@@ -670,6 +674,28 @@ class DashboardShell(
 
 
     def _render(self) -> None:
+        if self._render_depth > 0:
+            # Defer and coalesce nested refresh() requests (e.g. from widget
+            # watchers during model construction) until the outer render has
+            # finished swapping _view.objects and releasing its hold.
+            self._render_queued = True
+            return
+
+        self._render_depth = 1
+        try:
+            self._render_once()
+        except Exception:
+            self._render_queued = False
+            raise
+        finally:
+            self._render_depth = 0
+
+        if self._render_queued:
+            self._render_queued = False
+            self._render()
+
+
+    def _render_once(self) -> None:
         # Every render replaces the widget set, so older probe completions must
         # no longer be allowed to mutate it.
         saved = self._capture_render_caches()

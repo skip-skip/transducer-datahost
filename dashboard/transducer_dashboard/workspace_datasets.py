@@ -31,6 +31,7 @@ from .state import (
     PAGE_DATASETS,
     StateError,
     default_dataset_sync,
+    normalize_dataset_sync,
 )
 
 DATASET_EXPORT_ROW_LIMIT = dataset_contract.DATASET_EXPORT_ROW_LIMIT
@@ -395,9 +396,11 @@ class WorkspaceDatasetsMixin:
             margin=0,
         )
         self.dataset_create_window_days = window_days
+        # Label-list options keep Panel's value in self.values so
+        # Select._process_param_change never rewrites value during model build.
         end_mode = pn.widgets.Select(
             name="",
-            options=DATASET_END_MODE_OPTIONS,
+            options=list(DATASET_END_MODE_OPTIONS),
             value=_dataset_end_mode_label(defaults["window_end_mode"]),
             width=170,
             margin=0,
@@ -652,10 +655,31 @@ class WorkspaceDatasetsMixin:
             self._dataset_sync_pending.discard(dataset_id)
 
 
+    def _dataset_sync_is_unchanged(
+        self, dataset_id: str, changes: dict[str, Any]
+    ) -> bool:
+        """Return True if ``changes`` would leave normalized sync settings unchanged."""
+
+        current = datasets.find_dataset(self._state or {}, dataset_id)
+        if current is None:
+            return False
+        probe = {"datasets": [deepcopy(current)]}
+        try:
+            datasets.update_sync(probe, dataset_id, changes)
+        except (datasets.DatasetError, StateError):
+            # Invalid changes fall through to store.mutate for error reporting.
+            return False
+        before = normalize_dataset_sync(current.get("sync"))
+        updated = probe["datasets"][0].get("sync")
+        return updated == before
+
+
     def _save_dataset_sync(self, dataset_id: str, **changes: Any) -> None:
         if dataset_id in self._dataset_sync_pending:
             return
         if not self._require_active_session(action="save dataset sync settings"):
+            return
+        if self._dataset_sync_is_unchanged(dataset_id, changes):
             return
         self._dataset_sync_pending.add(dataset_id)
         try:
@@ -742,7 +766,7 @@ class WorkspaceDatasetsMixin:
         self.dataset_sync_window_days = window_days
         end_mode = pn.widgets.Select(
             name="",
-            options=DATASET_END_MODE_OPTIONS,
+            options=list(DATASET_END_MODE_OPTIONS),
             value=_dataset_end_mode_label(sync.get("window_end_mode")),
             width=170,
             margin=0,

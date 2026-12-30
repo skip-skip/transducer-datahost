@@ -859,80 +859,105 @@ class WorkspaceCommonMixin:
         page_value = (
             self._selected_page if self._selected_page in page_options.values() else PAGE_DASHBOARDS
         )
-        self.page_selector = pn.widgets.Select(
-            name="Page",
-            options=page_options,
-            value=page_value,
-            width=160,
-            margin=0,
-            sizing_mode="fixed",
-        )
-        self.page_selector.param.watch(self._on_page_change, "value")
-
-        left = pn.Row(
-            self.page_selector,
-            sizing_mode="fixed",
-            width=220,
-            margin=0,
-            styles={"justify-self": "start", "align-items": "center"},
-        )
-        center = pn.pane.HTML(
-            f'<div class="td-header-center" style="{HEADER_CENTER_STYLE}">{summary}</div>',
-            sizing_mode="stretch_width",
-            margin=0,
-        )
+        center_html = f'<div class="td-header-center" style="{HEADER_CENTER_STYLE}">{summary}</div>'
         csrf_token = html.escape(pn.state.cookies.get(CSRF_COOKIE_NAME, ""))
         # Relative action resolves under the app root_path (/dashboard/ in prod).
         logout_action = LOGOUT_ROUTE.lstrip("/")
-        right = pn.pane.HTML(
+        right_html = (
             f'<div class="td-header-right" style="{HEADER_RIGHT_STYLE}">'
             f'<span class="td-muted" style="{MUTED_STYLE}">'
             f"Signed in as {label}</span>"
             f'<form method="post" action="{logout_action}" style="margin:0">'
             f'<input type="hidden" name="{CSRF_FORM_FIELD}" value="{csrf_token}">'
             '<button type="submit" aria-label="Sign out" title="Sign out">Sign out</button></form>'
-            "</div>",
-            sizing_mode="stretch_width",
-            margin=0,
+            "</div>"
         )
-        header_bar = pn.Row(
-            left,
-            center,
-            right,
-            css_classes=["td-header-bar"],
-            stylesheets=[RESPONSIVE_CSS],
-            height=HEADER_HEIGHT,
-            sizing_mode="stretch_width",
-            margin=0,
-            styles={
-                "position": "fixed",
-                "top": "0",
-                "left": "0",
-                "right": "0",
-                "width": "100vw",
-                "box-sizing": "border-box",
-                "z-index": "5000",
-                "display": "grid",
-                "grid-template-columns": "1fr auto 1fr",
-                "align-items": "center",
-                "gap": "1rem",
-                "background": "#fff",
-                "border-bottom": "1px solid #d8dde6",
-                "padding": "0.65rem 1rem",
-            },
-        )
-        # Flow placeholder so content starts below fixed header.
-        self.header = pn.Column(
-            header_bar,
-            pn.Spacer(height=HEADER_HEIGHT, sizing_mode="stretch_width", margin=0),
-            sizing_mode="stretch_width",
-            height=HEADER_HEIGHT,
-            margin=0,
-        )
-        self.header_bar = header_bar
-        self.header_left = left
-        self.header_center = center
-        self.header_right = right
+
+        # Reuse the persistent header subtree (and page_selector widget) so
+        # _view.objects swaps never release and re-create its Bokeh model.
+        if (
+            self.header is None
+            or self.header_bar is None
+            or self.page_selector is None
+            or self.header_center is None
+            or self.header_right is None
+        ):
+            self.page_selector = pn.widgets.Select(
+                name="Page",
+                options=page_options,
+                value=page_value,
+                width=160,
+                margin=0,
+                sizing_mode="fixed",
+            )
+            self.page_selector.param.watch(self._on_page_change, "value")
+
+            left = pn.Row(
+                self.page_selector,
+                sizing_mode="fixed",
+                width=220,
+                margin=0,
+                styles={"justify-self": "start", "align-items": "center"},
+            )
+            center = pn.pane.HTML(
+                center_html,
+                sizing_mode="stretch_width",
+                margin=0,
+            )
+            right = pn.pane.HTML(
+                right_html,
+                sizing_mode="stretch_width",
+                margin=0,
+            )
+            header_bar = pn.Row(
+                left,
+                center,
+                right,
+                css_classes=["td-header-bar"],
+                stylesheets=[RESPONSIVE_CSS],
+                height=HEADER_HEIGHT,
+                sizing_mode="stretch_width",
+                margin=0,
+                styles={
+                    "position": "fixed",
+                    "top": "0",
+                    "left": "0",
+                    "right": "0",
+                    "width": "100vw",
+                    "box-sizing": "border-box",
+                    "z-index": "5000",
+                    "display": "grid",
+                    "grid-template-columns": "1fr auto 1fr",
+                    "align-items": "center",
+                    "gap": "1rem",
+                    "background": "#fff",
+                    "border-bottom": "1px solid #d8dde6",
+                    "padding": "0.65rem 1rem",
+                },
+            )
+            # Flow placeholder so content starts below fixed header.
+            self.header = pn.Column(
+                header_bar,
+                pn.Spacer(height=HEADER_HEIGHT, sizing_mode="stretch_width", margin=0),
+                sizing_mode="stretch_width",
+                height=HEADER_HEIGHT,
+                margin=0,
+            )
+            self.header_bar = header_bar
+            self.header_left = left
+            self.header_center = center
+            self.header_right = right
+            return self.header
+
+        if self.page_selector.options != page_options:
+            self.page_selector.options = page_options
+        if self.page_selector.value != page_value:
+            # _on_page_change returns early because value == _selected_page.
+            self.page_selector.value = page_value
+        if self.header_center.object != center_html:
+            self.header_center.object = center_html
+        if self.header_right.object != right_html:
+            self.header_right.object = right_html
         return self.header
 
 
