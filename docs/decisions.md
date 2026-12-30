@@ -888,3 +888,49 @@ transport Bokeh documents as JSON over the existing read API.
   magnitude more than a PNG) and is cached the same way.
 - Matplotlib remains the default, so existing figures and the fixed
   `/charts/timeseries.png` route behave unchanged.
+
+---
+
+## ADR-032: Demand-controlled cache for dataset-driven API ingestion
+
+**Status:** Proposed (planned; tickets 015-019)
+
+**Context:** The datasource module can fetch/transform/load external API data into
+`observation.*`, but pulls are manual and the dashboard "Datasets" are UI-only filter
+definitions over existing data. The desired operating model is: the main project database acts
+as an intermediate demand-controlled cache; Datasets determine what external data is pulled;
+unreferenced data becomes stale, is not refreshed by scheduled pulls, and is retired under
+space/age policy.
+
+**Decision (planned):**
+
+- **Datasets declare demand**, not only query filters. A Dataset includes:
+  - target API endpoint/capability (from datasource catalog),
+  - refresh frequency in 1-hour increments,
+  - value aggregation method,
+  - aggregation window size,
+  - downstream filter definition evaluated against canonical DB schema.
+- **Scheduler plans API pulls from Dataset declarations.** Only active dataset demand produces
+  scheduled fetch/materialization work. No dataset reference => no scheduled refresh.
+- **Main DB role becomes an intermediate cache/materialized store** for demand-referenced data.
+  Canonical schema semantics remain the contract for downstream filtering/reads.
+- **Dataset filtering is downstream of main DB handling.** Pull planning/materialization uses
+  dataset demand declarations; row/subset filtering uses canonical DB schema after data is
+  materialized/queryable.
+- **Cache lifecycle is explicit.** Materialized data carries freshness/reference metadata;
+  unreferenced data is marked stale, excluded from refresh planning, and retired by GC when
+  space/age policy requires.
+- **Control plane remains durable.** Datasource configs, credential refs/encrypted blobs,
+  dataset definitions, demand plans, and run/audit records are durable; secrets never appear in
+  configs/logs.
+
+**Consequences:**
+
+- Requires datasource config metadata v2 (API name/protocol/capabilities/generic pull mapping,
+  credential schema, schema mappings, tags/replayability flags).
+- Requires DB-backed dataset demand model and scheduler/worker changes (current local JSON
+  dataset state is insufficient as the execution source of truth).
+- Improves cost/control by avoiding pulls for unused data, but means first-use may require a
+  backfill/materialization wait.
+- GC must respect replayability: non-replayable/side-effecting sources need raw archive or
+  no-evict policy.

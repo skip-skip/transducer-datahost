@@ -57,6 +57,45 @@ separate admin tokens (`ADMIN_API_TOKENS`) and never accept read/upload tokens. 
 write endpoints accept secret payloads for store/rotate flows only; list/get/status/test
 responses return metadata/redacted summaries and never plaintext secret values.
 
+## 6. Planned: demand-controlled cache and dataset-driven API pulls (tickets 015-019)
+
+**Status:** planned (documentation/tickets only; no implementation yet).
+
+The current datasource runtime is manual/pull-first (`source load` / admin test-connection) and
+loads canonical records into durable `observation.*`. The planned model makes the main project
+database a demand-controlled intermediate cache:
+
+- **Datasets are the demand source.** A Dataset declares which datasource endpoint/capability is
+  targeted, refresh frequency (1-hour increments), value aggregation method, and aggregation
+  window size. Datasets may also declare downstream query filters over the canonical DB schema.
+- **Scheduler plans pulls from Dataset demand.** Only data referenced by active Dataset demand is
+  refreshed. If no Dataset references a series/window, it is not scheduled for cron/API pulls.
+- **Main DB/cache is intermediate.** Materialized API data is stored for query performance but is
+  demand-owned: unreferenced data becomes stale, stops refreshing, and is retired when space/age
+  policy requires reclamation.
+- **Dataset filtering is downstream.** API pull/materialization is driven by Dataset demand
+  declarations; Dataset filter operations are applied after materialization against canonical DB
+  schema (query-time), not by changing source-of-truth API semantics.
+
+### Planned control-plane / cache split
+
+| Plane | Purpose | Durability |
+|---|---|---|
+| Control plane (`ingest`/catalog tables) | Datasource catalog/config, encrypted credentials, dataset definitions, demand plans, scheduler/run state, audit | Durable |
+| Canonical cache/materialization (`cache` or designated observation-cache tier) | Windowed/aggregated data materialized for active dataset demand | Ephemeral by policy (rebuildable where API allows) |
+| Raw payload/archive (object/file + metadata) | Optional replay/audit for non-replayable or side-effecting sources | Durable per retention policy |
+
+### Safety constraints
+
+- No plaintext secrets in datasource configs or dataset defs; credential payloads remain in the
+  encrypted store (`ingest.datasource_credential`) and are referenced by `cred:` IDs.
+- Side-effecting API operations (e.g. queue-consuming reads) remain opt-in and must not be used by
+  automatic demand refresh unless explicitly configured.
+- Non-replayable sources must be marked as such; eviction/GC must not discard the only copy of
+  data that cannot be re-pulled unless an explicit retention/archive policy allows it.
+- Scheduler and loader runs record audit/status in DB (`datasource_run`/planned demand-run tables);
+  no secrets in logs or run summaries.
+
 ## 3. System context
 
 ```
