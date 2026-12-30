@@ -13,6 +13,11 @@ dependencies = [
     "opentelemetry-api>=1.44,<1.46",
     "uvicorn[standard]>=0.29",
     "panel>=1.5,<2",
+    # Panel declares linkify-it-py unpinned and markdown-it-py only caps it (<3) in
+    # its optional linkify extra; linkify-it-py 3.0.0 removed LinkifyIt.pretest,
+    # which markdown-it-py still calls on every non-empty Markdown render.
+    # Lift <3 only once markdown-it-py officially supports linkify-it-py 3.x.
+    "linkify-it-py>=2.2.1,<3",
     "python-multipart>=0.0.9",
     "httpx>=0.27",
     "itsdangerous>=2.2",
