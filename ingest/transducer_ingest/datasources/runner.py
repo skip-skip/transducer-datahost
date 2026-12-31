@@ -14,6 +14,7 @@ from .models import SourceConfig
 from .runtime import CanonicalBatch, RawBatch
 from .transforms.mace_webcomm import MaceWebcommTransform
 from .transforms.soap_datatable import SoapDataTableTransform
+from .transforms.json_records import JsonRecordsTransform
 
 
 def _connector_for(source: SourceConfig, *, resolver=None):
@@ -33,6 +34,8 @@ def _transform_for(source: SourceConfig):
         return MaceWebcommTransform()
     if ttype == "soap_datatable":
         return SoapDataTableTransform()
+    if ttype in {"json_records", "tabular_mapping"}:
+        return JsonRecordsTransform()
     raise ConfigError(f"transform runtime not implemented: {ttype}", field="transform.type")
 
 
@@ -42,11 +45,14 @@ def _save_artifact(batch: RawBatch, artifacts_dir: str | Path) -> str:
     return str(save_http_artifact(batch, artifacts_dir))
 
 
-def _source_from_path_or_obj(config: str | Path | SourceConfig, *, require_runnable: bool = False) -> tuple[SourceConfig, Path | None]:
+def _source_from_path_or_obj(config: str | Path | SourceConfig | dict[str, Any], *, require_runnable: bool = False) -> tuple[SourceConfig, Path | None]:
     if isinstance(config, SourceConfig):
         if require_runnable and config.kind != "instance":
             raise ConfigError("datasource template is not runnable; create an instance from the template", field="source.kind")
         return config, None
+    if isinstance(config, dict):
+        cfg = parse_source_config(config, path=str(config.get("path") or "<memory>"), require_runnable=require_runnable)
+        return cfg, None
     p = Path(config)
     cfg = load_source_config(p)
     if require_runnable and cfg.kind != "instance":

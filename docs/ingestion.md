@@ -58,6 +58,13 @@ param schema, cadence/constraints, side-effect/replayability flags), `credential
 fields to canonical observation targets (type/unit/timezone metadata). See
 `ingest/config/datasources/*.example.yaml`.
 
+HTTP pull datasource notes (generic): `endpoint.request.body` is supported for JSON object/list
+POST/PUT/PATCH/DELETE requests and is rendered with the same `{runtime.now}` / `{cursor.*}` /
+`{window.*}` templating used by params. JSON responses can be mapped with
+`transform.type: json_records` (or `tabular_mapping`, alias) using `transform.input.record_path`
+(dot path) + `transform.mappings`; GraphQL `errors` payloads with no usable records fail with a
+redacted error. Request metadata captures only redacted body shape/keys (never body values).
+
 ### 2.2 Planned demand-controlled pull model (tickets 015-019)
 
 **Ticket 017 (implemented, first slice):** `transducer-ingest scheduler --once [--dry-run] [--json]` plans pulls from active DB dataset-demand rows (`ingest.dataset_demand`) and executes due jobs using existing datasource connector/transform/loader. It uses hourly-aligned windows, 1-hour cadence due checks, per-source single-job-per-tick limiting, deterministic job keys, and skips side-effecting capabilities by default. Runs are recorded in `ingest.datasource_run/state` (no secrets).

@@ -1,0 +1,179 @@
+version: 2
+source:
+  id: bermad-graphql-example
+  name: Bermad GraphQL Example (water meter)
+  api_name: bermad
+  enabled: false
+  owner: operations
+  description: >-
+    Example BERMAD GraphQL datasource template-shaped config for water-meter
+    time-series pulls. No real credentials, project IDs, or user IDs.
+  tags:
+    vendor: bermad
+    protocol: https
+    api: graphql
+
+endpoint:
+  api_name: bermad
+  protocol: https
+  connector:
+    type: http_pull
+    engine: python_httpx
+    base_url: https://api2.bermad.io
+    path: /graphql
+    method: POST
+    timeout_s: 60
+    retry:
+      max_attempts: 3
+      backoff_s: 5
+      retry_on: [429, 500, 502, 503, 504]
+  auth:
+    type: header_api_key
+    token: env:BERMAD_API_KEY
+    params:
+      header_name: x-api-key
+  credential_schema:
+    type: header_api_key
+    required_fields: [token]
+    allow_secret_refs: true
+    notes: >-
+      Captured spec indicates x-api-key auth. Confirm whether additional headers
+      are required before production use.
+  capabilities:
+    - id: water_meter_timeseries
+      kind: pull_window
+      description: Pull daily water-meter totals via GraphQL getLogsWaterMeterTs.
+      method: POST
+      path: /graphql
+      params_schema:
+        pid: {type: string, required: true, description: Project identifier}
+        uid: {type: string, required: false, description: User identifier}
+        entityId: {type: string, required: false}
+        entityType: {type: string, required: false, default: WATERMETER}
+        from: {type: date, required: true, format: YYYY-MM-DD}
+        to: {type: date, required: true, format: YYYY-MM-DD}
+        timeSlice: {type: string, required: false, default: "1 days"}
+      request_defaults:
+        body:
+          operationName: getLogsWaterMeterTs
+          variables:
+            entityType: WATERMETER
+            timeSlice: "1 days"
+      response_schema: bermad_logsWaterMeterTs_v1
+      cadence: {min_interval_hours: 24}
+      constraints: {supports_cursor: false, window_semantics: "date YYYY-MM-DD; confirm timezone"}
+      side_effects: false
+      replayable: true
+  request:
+    headers:
+      Content-Type: application/json
+      Accept: application/json
+    body:
+      operationName: getLogsWaterMeterTs
+      query: |
+        query getLogsWaterMeterTs(
+          $from: String,
+          $to: String,
+          $uid: String,
+          $pid: String!,
+          $timeSlice: String,
+          $entityId: String,
+          $entityType: String
+        ) {
+          logsWaterMeterTs(
+            from: $from,
+            to: $to,
+            uid: $uid,
+            pid: $pid,
+            timeSlice: $timeSlice,
+            entityId: $entityId,
+            entityType: $entityType
+          ) {
+            dateTime
+            projectId
+            projectName
+            unitId
+            unitName
+            entityId
+            entityName
+            sumAmount
+            __typename
+          }
+        }
+      variables:
+        entityType: WATERMETER
+        # Bind these in a real instance (or via scheduler window bindings once confirmed).
+        from: "{window.start}"
+        to: "{window.end}"
+        # Set via instance override/runtime binding (do not commit real IDs). Example placeholder:
+        pid: "PROJECT_ID"
+        uid: "USER_ID"
+        timeSlice: "1 days"
+  response:
+    format: json
+    expect:
+      success_status: 200
+  cursor:
+    type: timestamp
+    key: bermad-water-meter
+    field: observed_at
+  provenance:
+    source_type: vendor_cloud
+    # Real instance should set a stable location code (project/unit/meter scope).
+    location_code: BERMAD-PROJECT
+    default_timezone: UTC
+
+transform:
+  type: json_records
+  input_schema: bermad_logsWaterMeterTs_v1
+  input:
+    format: json
+    record_path: data.logsWaterMeterTs
+  identity:
+    # Stable keys include entity + timestamp + aggregation; adjust after real API confirmation.
+    source_event_key: "bermad:{source.id}:{window.start}:{window.end}"
+    source_record_key: "bermad:{row.entityId}:{row.dateTime}:{row.__typename}:sumAmount"
+    observation_key: "bermad:{row.entityId}:water_meter_volume:{row.dateTime}:1d"
+  target:
+    kind: observation_result
+    defaults:
+      method_code: api_pull
+  mappings:
+    - target: observed_at
+      source: {field: dateTime}
+      type: timestamptz
+      timezone: UTC
+      required: true
+      description: Confirm API timezone/offset semantics.
+    - target: location_code
+      source: {field: entityId}
+      type: text
+      required: true
+      description: Uses meter entityId as location_code placeholder; confirm canonical location mapping.
+    - target: parameter
+      const: water_meter_volume
+      type: text
+      required: true
+    - target: unit
+      const: m3
+      type: text
+      required: true
+      description: Confirm sumAmount unit before production load.
+    - target: value
+      source: {field: sumAmount}
+      type: numeric
+      required: true
+    - target: quality_flag
+      const: provisional
+      type: text
+      required: false
+      description: Example-only marker; remove/adjust after field semantics confirmed.
+
+# Real-instance bindings/overrides (documented, not executable as-is):
+# - endpoint.auth.token: cred:<secret-id> (or env/file/docker_secret ref for local dev)
+# - request body variables pid/uid: bind to project/user IDs (do not commit real IDs)
+# - request body variables from/to: map to demand window dates (YYYY-MM-DD) once confirmed
+# - timeSlice: confirm supported values (example shows "1 days")
+# - provenance.location_code: set stable canonical location scope
+# - transform mappings/units: confirm sumAmount meaning/units and timezone
+

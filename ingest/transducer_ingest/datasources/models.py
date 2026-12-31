@@ -85,7 +85,7 @@ class CursorConfig:
 class RequestConfig:
     params: dict[str, Any] = field(default_factory=dict)
     headers: dict[str, Any] = field(default_factory=dict)
-    body: dict[str, Any] = field(default_factory=dict)
+    body: Any = field(default_factory=dict)
     operation: str | None = None
     args: dict[str, Any] = field(default_factory=dict)
 

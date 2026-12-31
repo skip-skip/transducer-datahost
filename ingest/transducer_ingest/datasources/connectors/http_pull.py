@@ -101,16 +101,7 @@ class HttpPullConnector:
     def build_params(
         self, source: SourceConfig, *, runtime: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        runtime = runtime or {}
-        now = runtime.get("now") or datetime.now(UTC).replace(microsecond=0).isoformat()
-        cursor = dict(runtime.get("cursor") or {})
-        window = dict(runtime.get("window") or {})
-        # common aliases
-        if "start" in window and "start" not in cursor:
-            cursor.setdefault("start", window["start"])
-            cursor.setdefault("last_observed_at", window["start"])
-        if "end" in window and "end" not in cursor:
-            cursor.setdefault("end", window["end"])
+        now, cursor, window = self._runtime_context(runtime)
         params: dict[str, Any] = {}
         for key, value in source.endpoint.request.params.items():
             params[key] = self._render_value(value, now=now, cursor=cursor, window=window)
@@ -129,12 +120,12 @@ class HttpPullConnector:
         if isinstance(value, str):
             rendered = value
             rendered = rendered.replace("{runtime.now}", str(now))
-            rendered = rendered.replace("{window.start}", str(window.get("start", "")))
-            rendered = rendered.replace("{window.end}", str(window.get("end", "")))
+            for wk, wv in window.items():
+                rendered = rendered.replace("{" + f"window.{wk}" + "}", "" if wv is None else str(wv))
             for ck, cv in cursor.items():
-                rendered = rendered.replace(f"{{cursor.{ck}}}", str(cv))
-            # unresolved optional placeholder -> None
-            if rendered.startswith("{cursor.") and rendered.endswith("}"):
+                rendered = rendered.replace("{" + f"cursor.{ck}" + "}", "" if cv is None else str(cv))
+            # unresolved optional placeholder -> None (common for optional cursor/window bounds)
+            if ((rendered.startswith("{cursor.") or rendered.startswith("{window.")) and rendered.endswith("}")):
                 return None
             return rendered
         if isinstance(value, dict):
@@ -153,6 +144,44 @@ class HttpPullConnector:
         if isinstance(value, list):
             return [self._render_value(v, now=now, cursor=cursor, window=window) for v in value]
         return value
+
+    def _runtime_context(self, runtime: dict[str, Any] | None = None) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        runtime = runtime or {}
+        now = runtime.get("now") or datetime.now(UTC).replace(microsecond=0).isoformat()
+        cursor = dict(runtime.get("cursor") or {})
+        window = dict(runtime.get("window") or {})
+        # common aliases
+        if "start" in window and "start" not in cursor:
+            cursor.setdefault("start", window["start"])
+            cursor.setdefault("last_observed_at", window["start"])
+        if "end" in window and "end" not in cursor:
+            cursor.setdefault("end", window["end"])
+        return str(now), cursor, window
+
+    def build_body(self, source: SourceConfig, *, runtime: dict[str, Any] | None = None) -> Any:
+        body = source.endpoint.request.body
+        if body is None:
+            return None
+        if isinstance(body, dict) and not body:
+            return None
+        if isinstance(body, list) and not body:
+            return None
+        now, cursor, window = self._runtime_context(runtime)
+        return self._render_value(body, now=now, cursor=cursor, window=window)
+
+    @staticmethod
+    def _redacted_body_meta(body: Any) -> dict[str, Any] | None:
+        """Return non-sensitive body metadata for request capture.
+
+        Never records body values because bodies may contain secrets or PII.
+        """
+        if body is None:
+            return None
+        if isinstance(body, dict):
+            return {"present": True, "type": "object", "keys": sorted(str(k) for k in body.keys())}
+        if isinstance(body, list):
+            return {"present": True, "type": "array", "length": len(body)}
+        return {"present": True, "type": type(body).__name__}
 
     def build_url(self, source: SourceConfig) -> str:
         base = source.endpoint.connector.base_url or ""
@@ -189,18 +218,24 @@ class HttpPullConnector:
         url = self.build_url(source)
         headers = self.build_headers(source)
         params = self.build_params(source, runtime=runtime)
+        body = self.build_body(source, runtime=runtime)
         method = source.endpoint.connector.method.upper()
         timeout = source.endpoint.connector.timeout_s
         retry = source.endpoint.connector.retry
         last_exc: Exception | None = None
         last_resp: httpx.Response | None = None
 
+        request_kwargs: dict[str, Any] = {"headers": headers, "params": params}
+        if body is not None:
+            # JSON payloads (including GraphQL POST bodies) are the supported body shape.
+            request_kwargs["json"] = body
+
         with httpx.Client(
             timeout=timeout, follow_redirects=True, transport=self.transport
         ) as client:
             for attempt in range(max(1, retry.max_attempts)):
                 try:
-                    resp = client.request(method, url, headers=headers, params=params)
+                    resp = client.request(method, url, **request_kwargs)
                 except httpx.TimeoutException as exc:
                     last_exc = exc
                     if attempt >= retry.max_attempts - 1:
@@ -238,6 +273,7 @@ class HttpPullConnector:
     def fetch(self, source: SourceConfig, *, runtime: dict[str, Any] | None = None) -> RawBatch:
         resp = self._request(source, runtime=runtime)
         redacted_url = self._redacted_url(str(resp.request.url), source=source)
+        body = self.build_body(source, runtime=runtime)
         request_meta = {
             "url": redacted_url,
             "method": resp.request.method,
@@ -256,6 +292,7 @@ class HttpPullConnector:
                 )
                 for k, v in dict(resp.request.url.params).items()
             },
+            "body": self._redacted_body_meta(body),
         }
         expected_empty = source.endpoint.response.expect.get("empty_status")
         if expected_empty is not None and int(expected_empty) == resp.status_code:

@@ -12,7 +12,7 @@ CONNECTOR_ENGINES = {
     "local_file": frozenset({"local_scan"}),
 }
 AUTH_TYPES = frozenset({"none", "basic", "bearer", "header_api_key", "query_api_key", "soap_args"})
-TRANSFORM_TYPES = frozenset({"mace_webcomm_csv", "soap_datatable", "tabular_mapping"})
+TRANSFORM_TYPES = frozenset({"mace_webcomm_csv", "soap_datatable", "tabular_mapping", "json_records"})
 CURSOR_TYPES = frozenset({"none", "timestamp", "queue_ack", "opaque_token"})
 RESPONSE_FORMATS = frozenset({"csv", "json", "xml", "soap_datatable"})
 SECRET_PROVIDERS = frozenset({"env", "file", "docker_secret", "cred"})

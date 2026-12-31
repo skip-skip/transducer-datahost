@@ -398,6 +398,23 @@ def _parse_cursor(raw: dict[str, Any], *, path: str) -> CursorConfig:
     return CursorConfig(type=ctype, key=key, params=params)
 
 
+def _parse_jsonish(value: Any, *, path: str, field: str) -> Any:
+    """Validate a JSON-serializable config value (dict/list/scalar/null)."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ConfigError("object keys must be strings", path=path, field=field)
+            out[k] = _parse_jsonish(v, path=path, field=f"{field}.{k}")
+        return out
+    if isinstance(value, list):
+        return [_parse_jsonish(v, path=path, field=f"{field}[{i}]") for i, v in enumerate(value)]
+    # YAML may produce dates/timestamps; allow them as strings only when explicitly represented? No - keep strict.
+    raise ConfigError("must be a JSON-compatible value (object/list/string/number/bool/null)", path=path, field=field)
+
+
 def _parse_request(raw: dict[str, Any], *, path: str) -> RequestConfig:
     req = raw.get("request", {})
     if req is None:
@@ -405,7 +422,13 @@ def _parse_request(raw: dict[str, Any], *, path: str) -> RequestConfig:
     req = _expect_dict(req, path=path, field="endpoint.request")
     params = _expect_dict(req.get("params", {}), path=path, field="endpoint.request.params")
     headers = _expect_dict(req.get("headers", {}), path=path, field="endpoint.request.headers")
-    body = _expect_dict(req.get("body", {}), path=path, field="endpoint.request.body")
+    body_raw = req.get("body", {})
+    if body_raw is None:
+        body: Any = {}
+    elif isinstance(body_raw, (dict, list)):
+        body = _parse_jsonish(body_raw, path=path, field="endpoint.request.body")
+    else:
+        raise ConfigError("must be an object/mapping or list", path=path, field="endpoint.request.body")
     operation = _optional_str(req.get("operation"), path=path, field="endpoint.request.operation")
     args = _expect_dict(req.get("args", {}), path=path, field="endpoint.request.args")
     return RequestConfig(params=params, headers=headers, body=body, operation=operation, args=args)
@@ -730,6 +753,24 @@ def _parse_endpoint(raw: dict[str, Any], *, path: str, version: int, require_run
                 field="endpoint.request.operation",
             )
 
+    body_non_empty = not (
+        request.body is None
+        or (isinstance(request.body, dict) and len(request.body) == 0)
+        or (isinstance(request.body, list) and len(request.body) == 0)
+    )
+    if body_non_empty and connector.type != "http_pull":
+        raise ConfigError(
+            "endpoint.request.body is currently supported only for http_pull connectors",
+            path=path,
+            field="endpoint.request.body",
+        )
+    if body_non_empty and connector.type == "http_pull" and connector.method.upper() not in {"POST", "PUT", "PATCH", "DELETE"}:
+        raise ConfigError(
+            "endpoint.request.body requires an HTTP method that supports a request body (POST/PUT/PATCH/DELETE)",
+            path=path,
+            field="endpoint.connector.method",
+        )
+
     if version >= 2:
         if not api_name:
             raise ConfigError("endpoint.api_name is required for v2 configs", path=path, field="endpoint.api_name")
@@ -1038,6 +1079,22 @@ def parse_source_config(raw: dict[str, Any], *, path: str = "<memory>", template
             path=path,
             field="transform.type",
         )
+    if endpoint.connector.type == "http_pull" and endpoint.response.format == "json":
+        if transform.type not in {"json_records", "tabular_mapping"}:
+            raise ConfigError(
+                "json http_pull sources currently require transform.type 'json_records' or 'tabular_mapping'",
+                path=path,
+                field="transform.type",
+            )
+        if kind == "instance" and not (transform.mappings or transform.fields):
+            raise ConfigError(
+                "json http_pull sources require transform.mappings (or explicit field mappings)",
+                path=path,
+                field="transform.mappings",
+            )
+        record_path = (transform.input or {}).get("record_path") if isinstance(transform.input, dict) else None
+        if record_path is not None and (not isinstance(record_path, str) or not record_path.strip()):
+            raise ConfigError("transform.input.record_path must be a non-empty string", path=path, field="transform.input.record_path")
     if endpoint.connector.type == "soap_wsdl" and transform.type not in {"soap_datatable"}:
         raise ConfigError(
             "soap_wsdl sources currently require transform.type 'soap_datatable'",
