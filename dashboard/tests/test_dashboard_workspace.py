@@ -4358,7 +4358,9 @@ def test_template_create_preserves_unknown_keys_and_drops_secrets(tmp_path) -> N
     shell._ds_view = "templates"
     shell._render()
     html = _all_text(shell.view)
-    assert "credential fields (names only): username, password" in html
+    assert "username, password" in html
+    assert "Create / edit template" not in html
+    assert "Add template" in html
 
     shell._ds_template_load("tpl-mace")
     body = shell._ds_merge_structured(

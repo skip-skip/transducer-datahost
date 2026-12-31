@@ -256,14 +256,21 @@ class WorkspaceDatasourcesMixin:
         """Templates are reusable definitions: no runtime status, no secret inputs."""
         search = pn.widgets.TextInput(name="Search templates", placeholder="name / id / api", width=220)
         tag_filter = pn.widgets.TextInput(name="Tag filter (key=value)", width=200)
+        add_btn = pn.widgets.Button(
+            name="Add template",
+            description="Add a template definition",
+            button_type=ui.BUTTON_PRIMARY,
+            width=130,
+        )
+        add_btn.on_click(lambda _e: self._ds_open_template_modal(None))
 
         def _matches(tpl: dict[str, Any]) -> bool:
             endpoint = tpl.get("endpoint_config") if isinstance(tpl.get("endpoint_config"), dict) else {}
             meta = tpl.get("metadata") if isinstance(tpl.get("metadata"), dict) else {}
             source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
-            text = " ".join(
-                str(tpl.get(k) or "") for k in ("config_id", "name")
-            ) + " " + str(source.get("api_name") or endpoint.get("api_name") or "")
+            text = " ".join(str(tpl.get(k) or "") for k in ("config_id", "name")) + " " + str(
+                source.get("api_name") or endpoint.get("api_name") or ""
+            )
             term = (search.value or "").strip().lower()
             if term and term not in text.lower():
                 return False
@@ -271,134 +278,100 @@ class WorkspaceDatasourcesMixin:
             tags = source.get("tags") if isinstance(source.get("tags"), dict) else {}
             return all(str(tags.get(k, "")) == str(v) for k, v in wanted.items())
 
-        rows = []
+        rows: list[Any] = []
         for tpl in templates:
             if not _matches(tpl):
                 continue
-            tid = str(tpl.get("config_id") or "")
-            endpoint = tpl.get("endpoint_config") if isinstance(tpl.get("endpoint_config"), dict) else {}
-            meta = tpl.get("metadata") if isinstance(tpl.get("metadata"), dict) else {}
-            source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
-            tags = source.get("tags") if isinstance(source.get("tags"), dict) else {}
-            caps = endpoint.get("capabilities") if isinstance(endpoint.get("capabilities"), list) else []
-            required = self._ds_required_credential_fields(tpl)
-            info = pn.pane.HTML(
-                f"<div style='font-weight:600'>{html.escape(str(tpl.get('name') or tid))}</div>"
-                f"<div class='td-muted'>id={html.escape(tid)} · enabled={bool(tpl.get('enabled'))} · v={tpl.get('version')} · "
-                f"api={html.escape(str(source.get('api_name') or endpoint.get('api_name') or '(unset)'))} · "
-                f"protocol={html.escape(str(endpoint.get('protocol') or '(unset)'))} · capabilities={len(caps)}</div>"
-                f"<div class='td-muted'>tags: {html.escape(', '.join(f'{k}={v}' for k, v in tags.items()) or '(none)')}</div>"
-                f"<div class='td-muted'>credential fields (names only): {html.escape(', '.join(required) or '(none)')}</div>"
+            rows.append(self._render_template_row(tpl))
+        if not rows:
+            rows.append(
+                pn.pane.HTML(ui.empty_state("No endpoint templates."), sizing_mode="stretch_width", margin=0)
             )
-            btn_row = pn.Row(sizing_mode="stretch_width")
-            for label, action in (
-                ("Load/Edit", lambda e, c=tid: self._ds_template_load(c)),
-                ("Clone", lambda e, t=tpl: self._ds_template_clone(t)),
-                ("Validate", lambda e, c=tid: self._ds_validate(c)),
-                ("Enable/Disable", lambda e, c=tid: self._ds_toggle_enabled(c)),
-                ("Delete", lambda e, c=tid: self._ds_delete(c)),
-            ):
-                b = pn.widgets.Button(name=label, description=f"{label} template", width=115)
-                b.on_click(action)
-                btn_row.append(b)
-            rows.append(pn.Column(info, btn_row, pn.layout.Divider(), sizing_mode="stretch_width"))
-
-        selected = None
-        for tpl in templates:
-            if str(tpl.get("config_id")) == str(self._ds_template_selected_id):
-                selected = tpl
-                break
-        if selected is None and self._ds_template_loaded_raw is not None:
-            selected = self._ds_template_loaded_raw
-        form = self._ds_form_from_record(selected or self._ds_default_body())
-
-        config_id = pn.widgets.TextInput(name="Template ID", value=str(form["config_id"]), width=220)
-        name = pn.widgets.TextInput(name="Name", value=str(form["name"]), width=260)
-        enabled = pn.widgets.Checkbox(name="Enabled (available to instances)", value=bool(form["enabled"]))
-        version = pn.widgets.IntInput(name="Version (for update)", value=int(form["version"]), start=1, width=140)
-        api_name = pn.widgets.TextInput(name="API name", value=str(form["api_name"]), width=220)
-        owner = pn.widgets.TextInput(name="Owner", value=str(form["owner"]), width=180)
-        protocol = pn.widgets.TextInput(name="Protocol (http/soap/etc)", value=str(form["protocol"]), width=160)
-        description = pn.widgets.TextAreaInput(name="Description", value=str(form["description"]), height=60, sizing_mode="stretch_width")
-        tags_text = pn.widgets.TextAreaInput(name="Tags (one per line, key=value)", value=str(form["tags_text"]), height=90, sizing_mode="stretch_width")
-        connector_json = pn.widgets.TextAreaInput(name="Connector JSON", value=str(form["connector_json"]), height=140, sizing_mode="stretch_width")
-        auth_json = pn.widgets.TextAreaInput(
-            name="Auth definition JSON (type only; no secret refs or values)",
-            value=_json_dumps(self._ds_template_auth_definition(self._ds_parse_json("Auth JSON", form["auth_json"], {}))),
-            height=100,
-            sizing_mode="stretch_width",
-        )
-        request_json = pn.widgets.TextAreaInput(name="Request JSON", value=str(form["request_json"]), height=100, sizing_mode="stretch_width")
-        response_json = pn.widgets.TextAreaInput(name="Response JSON", value=str(form["response_json"]), height=90, sizing_mode="stretch_width")
-        provenance_json = pn.widgets.TextAreaInput(name="Provenance JSON", value=str(form["provenance_json"]), height=100, sizing_mode="stretch_width")
-        capabilities_json = pn.widgets.TextAreaInput(name="Capabilities JSON", value=str(form["capabilities_json"]), height=170, sizing_mode="stretch_width")
-        credential_schema_json = pn.widgets.TextAreaInput(
-            name="Credential schema JSON (required field names/metadata; no secret values)",
-            value=str(form["credential_schema_json"]),
-            height=110,
-            sizing_mode="stretch_width",
-        )
-        transform_json = pn.widgets.TextAreaInput(name="Transform JSON (type/mappings/input/identity/target/options)", value=str(form["transform_json"]), height=180, sizing_mode="stretch_width")
-        metadata_json = pn.widgets.TextAreaInput(name="Metadata JSON (advanced; unknown keys preserved)", value=str(form["metadata_json"]), height=120, sizing_mode="stretch_width")
-
-        def _collect_body():
-            base = self._ds_template_loaded_raw or self._ds_default_body()
-            body = self._ds_merge_structured(
-                base,
-                config_id=config_id.value, name=name.value, enabled=enabled.value, api_name=api_name.value,
-                owner=owner.value, description=description.value, tags_text=tags_text.value, protocol=protocol.value,
-                connector_json=connector_json.value, auth_json=auth_json.value, request_json=request_json.value,
-                response_json=response_json.value, provenance_json=provenance_json.value,
-                capabilities_json=capabilities_json.value, credential_schema_json=credential_schema_json.value,
-                transform_json=transform_json.value, metadata_json=metadata_json.value, version=version.value,
-            )
-            body["kind"] = "template"
-            body["template_id"] = None
-            body["instance_bindings"] = {}
-            body["instance_overrides"] = {}
-            body["endpoint_config"]["auth"] = self._ds_template_auth_definition(body["endpoint_config"].get("auth"))
-            body.pop("runnable", None)
-            body.pop("status", None)
-            return body
-
-        save_new = pn.widgets.Button(name="Create template", description="Create a new template", button_type="primary", width=140)
-        save_upd = pn.widgets.Button(name="Update template", description="Update selected template", width=140)
-        load_btn = pn.widgets.Button(name="Load by ID", description="Load template by ID", width=110)
-        validate_btn = pn.widgets.Button(name="Validate definition", description="Validate template definition", width=150)
-        load_btn.on_click(lambda e: self._ds_template_load(config_id.value.strip()) if config_id.value.strip() else None)
-        save_new.on_click(lambda e: self._ds_template_save(False, _collect_body))
-        save_upd.on_click(lambda e: self._ds_template_save(True, _collect_body))
-        validate_btn.on_click(lambda e: self._ds_template_validate_definition(_collect_body))
 
         return pn.Column(
             pn.Card(
-                pn.Row(search, tag_filter, css_classes=["td-form-row"], stylesheets=[RESPONSIVE_CSS], sizing_mode="stretch_width"),
-                *(rows or [pn.pane.HTML("<p class='td-muted'>No endpoint templates.</p>")]),
+                pn.Row(
+                    search,
+                    tag_filter,
+                    add_btn,
+                    css_classes=["td-form-row"],
+                    stylesheets=[RESPONSIVE_CSS],
+                    sizing_mode="stretch_width",
+                    styles={"align-items": "end", "gap": ui.SPACE_MD},
+                ),
+                pn.pane.HTML(
+                    ui.muted_text(
+                        "Templates define reusable endpoint contracts and credential field names only. "
+                        "Click a template name to edit; runtime secrets belong on instances."
+                    ),
+                    margin=(0, 0, 8, 0),
+                ),
+                self._render_template_list_header(),
+                *rows,
                 title="Templates (reusable definitions, no runtime status)",
-                sizing_mode="stretch_width",
-            ),
-            pn.Card(
-                pn.Row(config_id, name, enabled, version, css_classes=["td-form-row"], stylesheets=[RESPONSIVE_CSS], sizing_mode="stretch_width"),
-                pn.Row(api_name, owner, protocol, css_classes=["td-form-row"], stylesheets=[RESPONSIVE_CSS], sizing_mode="stretch_width"),
-                description,
-                tags_text,
-                pn.pane.HTML("<p class='td-muted' style='margin:0.25rem 0;'>Templates declare connector/transform contracts and credential field names only. Runtime secret refs belong on instances. Unknown keys are preserved on edit.</p>"),
-                connector_json,
-                auth_json,
-                pn.Row(request_json, response_json, sizing_mode="stretch_width"),
-                provenance_json,
-                capabilities_json,
-                credential_schema_json,
-                transform_json,
-                metadata_json,
-                pn.Row(load_btn, save_new, save_upd, validate_btn, css_classes=["td-form-row"], stylesheets=[RESPONSIVE_CSS], sizing_mode="stretch_width"),
-                title="Create / edit template (definition only; no secrets)",
+                collapsible=False,
+                collapsed=False,
+                css_classes=["td-table-scroll"],
+                styles={"overflow-x": "auto", "max-width": "100%"},
                 sizing_mode="stretch_width",
             ),
             sizing_mode="stretch_width",
         )
 
+    def _render_template_list_header(self) -> pn.Row:
+        return pn.Row(
+            pn.pane.HTML("<strong>Name</strong>", width=220, margin=0),
+            pn.pane.HTML("<strong>ID / API</strong>", width=220, margin=0),
+            pn.pane.HTML("<strong>Protocol</strong>", width=120, margin=0),
+            pn.pane.HTML("<strong>Capabilities</strong>", width=110, margin=0),
+            pn.pane.HTML("<strong>Credential fields</strong>", width=240, margin=0),
+            pn.pane.HTML("<strong>Status</strong>", width=120, margin=0),
+            css_classes=["td-table-head"],
+            stylesheets=[RESPONSIVE_CSS],
+            sizing_mode="stretch_width",
+            styles=ui.table_header_styles(),
+            margin=0,
+        )
 
+    def _render_template_row(self, tpl: dict[str, Any]) -> pn.Row:
+        tid = str(tpl.get("config_id") or "")
+        endpoint = tpl.get("endpoint_config") if isinstance(tpl.get("endpoint_config"), dict) else {}
+        meta = tpl.get("metadata") if isinstance(tpl.get("metadata"), dict) else {}
+        source = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+        caps = endpoint.get("capabilities") if isinstance(endpoint.get("capabilities"), list) else []
+        required = self._ds_required_credential_fields(tpl)
+        enabled = bool(tpl.get("enabled", True))
+        status_kind = "healthy" if enabled else "disabled"
+        status_label = "Enabled" if enabled else "Disabled"
+        name = str(tpl.get("name") or tid)
+
+        name_button = row_open_button(
+            name,
+            lambda _event, record=tpl: self._ds_open_template_modal(record),
+            width=220,
+            description=f"Edit template {name}",
+        )
+        api = str(source.get("api_name") or endpoint.get("api_name") or "(unset)")
+        proto = str(endpoint.get("protocol") or "(unset)")
+        cred = ", ".join(required) or "(none)"
+        return pn.Row(
+            name_button,
+            pn.pane.HTML(ui.muted_text(f"id: {tid} | api: {api}"), width=220, margin=0),
+            pn.pane.HTML(ui.muted_text(proto), width=120, margin=0),
+            pn.pane.HTML(ui.muted_text(str(len(caps))), width=110, margin=0),
+            pn.pane.HTML(ui.muted_text(cred), width=240, margin=0),
+            pn.pane.HTML(
+                f"<div>{ui.status_pill(status_kind, text=status_label)}"
+                f"<div class='td-muted' style='margin-top:0.2rem;color:{ui.COLOR_MUTED};font-size:{ui.FONT_SIZE_SM};'>v={html.escape(str(tpl.get('version') or 1))}</div></div>",
+                width=120,
+                margin=0,
+            ),
+            css_classes=["td-table-row"],
+            stylesheets=[RESPONSIVE_CSS],
+            sizing_mode="stretch_width",
+            styles=ui.table_row_styles(),
+            margin=0,
+        )
     def _ds_parse_json(self, label: str, raw: str, default: Any) -> Any:
         raw = (raw or "").strip()
         if not raw:
@@ -1363,6 +1336,245 @@ class WorkspaceDatasourcesMixin:
         self._render()
 
 
+    def _ds_close_template_modal(self) -> None:
+        if self._ds_add_modal is not None:
+            try:
+                self._ds_add_modal.open = False
+            except Exception:
+                pass
+        self._ds_add_modal = None
+        self._ds_template_modal_widgets = {}
+        self._ds_template_selected_id = None
+        self._ds_template_loaded_raw = None
+
+    def _ds_open_template_modal(self, record: dict[str, Any] | None = None, *, clone: bool = False) -> None:
+        if not self._require_active_session(action="open template modal"):
+            return
+        if not self._is_owner() or self.admin_client is None:
+            self._ds_notice = "Not authorized."
+            self._render()
+            return
+        existing = deepcopy(record) if isinstance(record, dict) else self._ds_default_body()
+        is_edit = bool(existing.get("config_id")) and not clone
+        if clone:
+            existing["config_id"] = ""
+            existing["name"] = f"{record.get('name') or record.get('config_id') or 'Template'} copy"
+            existing["kind"] = "template"
+            existing["template_id"] = None
+            existing.pop("status", None)
+            existing.pop("runnable", None)
+        existing.setdefault("kind", "template")
+        existing.setdefault("template_id", None)
+        self._ds_template_selected_id = str(existing.get("config_id") or "") or None
+        self._ds_template_loaded_raw = deepcopy(existing)
+        modal = self._ds_build_template_modal(existing, is_edit=is_edit)
+        self._ds_add_modal = modal
+        self._render()
+        modal.open = True
+
+    def _ds_collect_template_modal_body(self) -> dict[str, Any]:
+        w = self._ds_template_modal_widgets
+        base = self._ds_template_loaded_raw or self._ds_default_body()
+        body = self._ds_merge_structured(
+            base,
+            config_id=str(w["config_id"].value or ""),
+            name=str(w["name"].value or ""),
+            enabled=bool(w["enabled"].value),
+            api_name=str(w["api_name"].value or ""),
+            owner=str(w["owner"].value or ""),
+            description=str(w["description"].value or ""),
+            tags_text=str(w["tags_text"].value or ""),
+            protocol=str(w["protocol"].value or ""),
+            connector_json=str(w["connector_json"].value or ""),
+            auth_json=str(w["auth_json"].value or ""),
+            request_json=str(w["request_json"].value or ""),
+            response_json=str(w["response_json"].value or ""),
+            provenance_json=str(w["provenance_json"].value or ""),
+            capabilities_json=str(w["capabilities_json"].value or ""),
+            credential_schema_json=str(w["credential_schema_json"].value or ""),
+            transform_json=str(w["transform_json"].value or ""),
+            metadata_json=str(w["metadata_json"].value or ""),
+            version=int(w["version"].value or 1),
+        )
+        body["kind"] = "template"
+        body["template_id"] = None
+        body["instance_bindings"] = {}
+        body["instance_overrides"] = {}
+        body["endpoint_config"]["auth"] = self._ds_template_auth_definition(body["endpoint_config"].get("auth"))
+        body.pop("runnable", None)
+        body.pop("status", None)
+        return body
+
+    def _ds_build_template_modal(self, existing: dict[str, Any], *, is_edit: bool) -> pn.Modal:
+        form = self._ds_form_from_record(existing or self._ds_default_body())
+        status = pn.pane.HTML("", sizing_mode="stretch_width")
+
+        config_id = pn.widgets.TextInput(name="Template ID *", value=str(form["config_id"]), width=None, min_width=0, sizing_mode="stretch_width", disabled=is_edit)
+        name = pn.widgets.TextInput(name="Name *", value=str(form["name"]), width=None, min_width=0, sizing_mode="stretch_width")
+        enabled = pn.widgets.Checkbox(name="Enabled (available to instances)", value=bool(form["enabled"]))
+        version = pn.widgets.IntInput(name="Version (for update)", value=int(form["version"]), start=1, width=160)
+        api_name = pn.widgets.TextInput(name="API name", value=str(form["api_name"]), width=None, min_width=0, sizing_mode="stretch_width")
+        owner = pn.widgets.TextInput(name="Owner", value=str(form["owner"]), width=None, min_width=0, sizing_mode="stretch_width")
+        protocol = pn.widgets.TextInput(name="Protocol (http/soap/etc)", value=str(form["protocol"]), width=None, min_width=0, sizing_mode="stretch_width")
+        description = pn.widgets.TextAreaInput(name="Description", value=str(form["description"]), height=60, sizing_mode="stretch_width")
+        tags_text = pn.widgets.TextAreaInput(name="Tags (one per line, key=value)", value=str(form["tags_text"]), height=80, sizing_mode="stretch_width")
+        connector_json = pn.widgets.TextAreaInput(name="Connector JSON", value=str(form["connector_json"]), height=120, sizing_mode="stretch_width")
+        auth_json = pn.widgets.TextAreaInput(
+            name="Auth definition JSON (type only; no secret refs or values)",
+            value=_json_dumps(self._ds_template_auth_definition(self._ds_parse_json("Auth JSON", form["auth_json"], {}))),
+            height=90,
+            sizing_mode="stretch_width",
+        )
+        request_json = pn.widgets.TextAreaInput(name="Request JSON", value=str(form["request_json"]), height=90, sizing_mode="stretch_width")
+        response_json = pn.widgets.TextAreaInput(name="Response JSON", value=str(form["response_json"]), height=90, sizing_mode="stretch_width")
+        provenance_json = pn.widgets.TextAreaInput(name="Provenance JSON", value=str(form["provenance_json"]), height=90, sizing_mode="stretch_width")
+        capabilities_json = pn.widgets.TextAreaInput(name="Capabilities JSON", value=str(form["capabilities_json"]), height=140, sizing_mode="stretch_width")
+        credential_schema_json = pn.widgets.TextAreaInput(
+            name="Credential schema JSON (required field names/metadata; no secret values)",
+            value=str(form["credential_schema_json"]),
+            height=100,
+            sizing_mode="stretch_width",
+        )
+        transform_json = pn.widgets.TextAreaInput(name="Transform JSON (type/mappings/input/identity/target/options)", value=str(form["transform_json"]), height=150, sizing_mode="stretch_width")
+        metadata_json = pn.widgets.TextAreaInput(name="Metadata JSON (advanced; unknown keys preserved)", value=str(form["metadata_json"]), height=110, sizing_mode="stretch_width")
+
+        widgets = {
+            "config_id": config_id, "name": name, "enabled": enabled, "version": version,
+            "api_name": api_name, "owner": owner, "protocol": protocol, "description": description,
+            "tags_text": tags_text, "connector_json": connector_json, "auth_json": auth_json,
+            "request_json": request_json, "response_json": response_json, "provenance_json": provenance_json,
+            "capabilities_json": capabilities_json, "credential_schema_json": credential_schema_json,
+            "transform_json": transform_json, "metadata_json": metadata_json,
+        }
+        self._ds_template_modal_widgets = widgets
+
+        save_btn = pn.widgets.Button(name="Save template", description="Save template definition", button_type="primary", width=130)
+        validate_btn = pn.widgets.Button(name="Validate definition", description="Validate template definition", width=150)
+        clone_btn = pn.widgets.Button(name="Clone as new", description="Clone this template into a new draft", width=120)
+        enable_btn = pn.widgets.Button(name=("Disable" if bool(form["enabled"]) else "Enable"), description="Enable or disable template", width=110)
+        delete_btn = pn.widgets.Button(name="Delete", description="Delete template", button_type="danger", width=90)
+        cancel_btn = pn.widgets.Button(name="Cancel", description="Close template modal", width=90)
+
+        def _on_cancel(_e):
+            self._ds_close_template_modal()
+            self._render()
+
+        def _on_validate(_e):
+            with self._pending_button(validate_btn, busy_label="Validating...") as already:
+                if already:
+                    return
+                if not self._require_active_session(action="validate template"):
+                    return
+                try:
+                    body = self._ds_collect_template_modal_body()
+                    self._ds_validate_template_definition_body(body)
+                    status.object = ui.banner(f"Template definition looks valid for {body.get('config_id') or '(new template)'} (server validation occurs on save).", kind="info")
+                except Exception as exc:
+                    status.object = ui.banner(f"Template validation failed: {safe_error_text(exc, service='admin API')}", kind="error")
+
+        def _on_save(_e):
+            with self._pending_button(save_btn, busy_label="Saving...") as already:
+                if already:
+                    return
+                if not self._require_active_session(action="save datasource template"):
+                    return
+                if not self._is_owner() or self.admin_client is None:
+                    status.object = ui.banner("Not authorized.", kind="error")
+                    return
+                try:
+                    body = self._ds_collect_template_modal_body()
+                    if not body.get("config_id") or not body.get("name"):
+                        raise ValueError("template ID and name are required")
+                    if is_edit:
+                        self.admin_client.update_datasource(body["config_id"], body)
+                        self._audit("dashboard.datasource.template.update", config_id=body["config_id"])
+                        verb = "Updated"
+                    else:
+                        self.admin_client.create_datasource(body)
+                        self._audit("dashboard.datasource.template.create", config_id=body["config_id"])
+                        verb = "Created"
+                    self._ds_notice = f"{verb} template {body['config_id']}"
+                    self._ds_close_template_modal()
+                    self._render()
+                except Exception as exc:
+                    status.object = ui.banner(f"Template save failed: {safe_error_text(exc, service='admin API')}", kind="error")
+
+        def _on_clone(_e):
+            try:
+                body = self._ds_collect_template_modal_body()
+            except Exception:
+                body = deepcopy(existing)
+            self._ds_close_template_modal()
+            self._ds_open_template_modal(body, clone=True)
+
+        def _on_enable(_e):
+            if not is_edit:
+                enabled.value = not bool(enabled.value)
+                return
+            self._ds_toggle_enabled(str(existing.get("config_id") or ""))
+            self._ds_close_template_modal()
+
+        def _on_delete(_e):
+            if not is_edit:
+                status.object = ui.banner("Save the template before deleting.", kind="error")
+                return
+            cid = str(existing.get("config_id") or "")
+            self._ds_close_template_modal()
+            self._ds_delete(cid)
+
+        validate_btn.on_click(_on_validate)
+        save_btn.on_click(_on_save)
+        clone_btn.on_click(_on_clone)
+        enable_btn.on_click(_on_enable)
+        delete_btn.on_click(_on_delete)
+        cancel_btn.on_click(_on_cancel)
+
+        title = f"Edit template {existing.get('config_id')}" if is_edit else "Add template"
+        modal = pn.Modal(
+            pn.pane.HTML(f"<h3>{html.escape(title)}</h3>"),
+            pn.pane.HTML(
+                "<p class='td-muted'>Templates declare connector/transform contracts and credential field names only. "
+                "Runtime secret refs belong on instances. Unknown keys are preserved on edit/save.</p>"
+            ),
+            status,
+            pn.Row(config_id, name, enabled, version, css_classes=["td-form-row"], stylesheets=[RESPONSIVE_CSS], sizing_mode="stretch_width"),
+            pn.Row(api_name, owner, protocol, css_classes=["td-form-row"], stylesheets=[RESPONSIVE_CSS], sizing_mode="stretch_width"),
+            description,
+            tags_text,
+            pn.Accordion(
+                ("Advanced JSON (connector/auth/request/response/provenance/capabilities/schema/transform/metadata)",
+                 pn.Column(
+                    connector_json,
+                    auth_json,
+                    pn.Row(request_json, response_json, sizing_mode="stretch_width"),
+                    provenance_json,
+                    capabilities_json,
+                    credential_schema_json,
+                    transform_json,
+                    metadata_json,
+                    sizing_mode="stretch_width",
+                 )),
+                active=[],
+                sizing_mode="stretch_width",
+            ),
+            pn.Row(
+                cancel_btn,
+                clone_btn,
+                validate_btn,
+                enable_btn,
+                delete_btn,
+                save_btn,
+                sizing_mode="stretch_width",
+                css_classes=["td-form-row", "td-modal-actions"],
+            ),
+            width=760,
+            css_classes=["td-modal"],
+            stylesheets=[MODAL_CSS],
+            scroll=True,
+            show_close_button=True,
+            background_close=True,
+        )
+        return bind_modal_escape(modal)
     def _ds_template_load(self, config_id: str) -> None:
         if not self._is_owner() or self.admin_client is None:
             return
@@ -1425,24 +1637,25 @@ class WorkspaceDatasourcesMixin:
         self._render()
 
 
+    def _ds_validate_template_definition_body(self, body: dict[str, Any]) -> None:
+        schema = (body.get("endpoint_config") or {}).get("credential_schema")
+        if not isinstance(schema, dict) or not self._ds_required_credential_fields({"endpoint_config": body.get("endpoint_config")}):
+            raise ValueError("credential_schema with required_fields metadata is required")
+        auth = (body.get("endpoint_config") or {}).get("auth") or {}
+        if any(k in auth for k in ("username", "password", "token", "credential")):
+            raise ValueError("templates must not contain runtime secret refs; declare credential_schema fields instead")
+
     def _ds_template_validate_definition(self, body_or_builder) -> None:
         if not self._is_owner() or self.admin_client is None:
             return
         try:
             body = body_or_builder() if callable(body_or_builder) else body_or_builder
-            schema = (body.get("endpoint_config") or {}).get("credential_schema")
-            if not isinstance(schema, dict) or not self._ds_required_credential_fields({"endpoint_config": body.get("endpoint_config")}):
-                raise ValueError("credential_schema with required_fields metadata is required")
-            auth = (body.get("endpoint_config") or {}).get("auth") or {}
-            if any(k in auth for k in ("username", "password", "token", "credential")):
-                raise ValueError("templates must not contain runtime secret refs; declare credential_schema fields instead")
+            self._ds_validate_template_definition_body(body)
             self._ds_notice = f"Template definition looks valid for {body.get('config_id')} (server validation occurs on save)."
             self._audit("dashboard.datasource.template.validate", config_id=str(body.get("config_id") or ""))
         except Exception as exc:
             self._ds_notice = f"Template validation failed: {safe_error_text(exc, service='admin API')}"
         self._render()
-
-
     def _ds_toggle_enabled(self, config_id: str) -> None:
         if not self._require_active_session(action="toggle datasource"):
             return

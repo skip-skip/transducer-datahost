@@ -151,6 +151,7 @@ class DatasourceViewState:
     add_template_id: str | None = None
     add_instance_id: str | None = None
     add_widgets: dict[str, Any] = field(default_factory=dict)
+    template_modal_widgets: dict[str, Any] = field(default_factory=dict)
 
     def close_modal(self) -> None:
         """Clear all instance-modal references."""
@@ -159,6 +160,14 @@ class DatasourceViewState:
         self.add_template_id = None
         self.add_instance_id = None
         self.add_widgets = {}
+
+    def close_template_modal(self) -> None:
+        """Clear template-modal references."""
+
+        self.add_modal = None
+        self.template_selected_id = None
+        self.template_loaded_raw = None
+        self.template_modal_widgets = {}
 
 
 @dataclass
@@ -277,6 +286,7 @@ class ViewStateMixin:
     _ds_add_template_id = _state_property("datasource", "add_template_id")
     _ds_add_instance_id = _state_property("datasource", "add_instance_id")
     _ds_add_widgets = _state_property("datasource", "add_widgets")
+    _ds_template_modal_widgets = _state_property("datasource", "template_modal_widgets")
 
     # Users page and transient notices
     _user_notice = _state_property("users", "notice")

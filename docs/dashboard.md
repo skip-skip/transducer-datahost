@@ -162,7 +162,7 @@ values.
     `instance_bindings`, and scoped `instance_overrides` — template JSON is
     never copied. Existing/migrated instance-style configs are shown with
     `template_id=null` and remain editable.
-- The Templates view has structured editors for name/id/enabled/api name/owner/
+- The Templates view uses a compact row-based table and a modal editor (Add template / click name). It has structured fields for name/id/enabled/api name/owner/
   description/tags/protocol/connector/auth/capabilities/transform/metadata plus
   an **Advanced JSON** escape hatch. Unknown config keys are preserved when
   editing templates; the instance modal preserves unknown keys on edit. Template

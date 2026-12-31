@@ -300,6 +300,7 @@ class DashboardShell(
         self._ds_add_template_id: str | None = None
         self._ds_add_instance_id: str | None = None
         self._ds_add_widgets: dict[str, Any] = {}
+        self._ds_template_modal_widgets: dict[str, Any] = {}
 
         # The catalog is fetched from the read API. A minimal built-in catalog
         # keeps the v4 settings usable when geofig metadata is unavailable, and
