@@ -85,46 +85,8 @@ class DatasourceConfigRecord:
 
 class ConfigStore(Protocol):
     def list(self, *, kind: str | None = None) -> list[DatasourceConfigRecord]: ...
-    def get(self, config_id: str) -> DatasourceConfigRecord | None:
-        with self.conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT config_id, name, enabled, endpoint_config, transform_config, metadata,
-                       version, kind, template_id, instance_bindings, instance_overrides,
-                       created_at, updated_at, updated_by
-                  FROM ingest.datasource_config
-                 WHERE config_id = %s
-                """,
-                (config_id,),
-            )
-            row = cur.fetchone()
-        return self._row(row) if row else None
-
-    def _template_for(self, record: DatasourceConfigRecord) -> dict[str, Any] | None:
-        if (record.kind or "instance") != "instance" or not record.template_id:
-            return None
-        tpl = self.get(record.template_id)
-        if tpl is None:
-            raise ConfigError(f"template_id {record.template_id!r} was not found", field="template_id")
-        if (tpl.kind or "instance") != "template":
-            raise ConfigError("template_id must reference a config with kind='template'", field="template_id")
-        return tpl.to_source_dict()
-
-    def resolve_source_dict(self, record: DatasourceConfigRecord) -> dict[str, Any]:
-        """Return resolved effective source dict (templates normalize; instances merge template+bindings)."""
-        return resolve_source_config(record.to_source_dict(), path=f"db:{record.config_id}", template=self._template_for(record))
-
-    def parse_record(self, record: DatasourceConfigRecord, *, require_runnable: bool = False):
-        return parse_source_config(
-            record.to_source_dict(),
-            path=f"db:{record.config_id}",
-            template=self._template_for(record),
-            require_runnable=require_runnable,
-        )
-
-    def create(
-        self, record: DatasourceConfigRecord, *, actor: str | None = None
-    ) -> DatasourceConfigRecord: ...
+    def get(self, config_id: str) -> DatasourceConfigRecord | None: ...
+    def create(self, record: DatasourceConfigRecord, *, actor: str | None = None) -> DatasourceConfigRecord: ...
     def update(
         self,
         record: DatasourceConfigRecord,
@@ -193,6 +155,28 @@ class DbConfigStore:
             )
             row = cur.fetchone()
         return self._row(row) if row else None
+
+    def _template_for(self, record: DatasourceConfigRecord) -> dict[str, Any] | None:
+        if (record.kind or "instance") != "instance" or not record.template_id:
+            return None
+        tpl = self.get(record.template_id)
+        if tpl is None:
+            raise ConfigError(f"template_id {record.template_id!r} was not found", field="template_id")
+        if (tpl.kind or "instance") != "template":
+            raise ConfigError("template_id must reference a config with kind='template'", field="template_id")
+        return tpl.to_source_dict()
+
+    def resolve_source_dict(self, record: DatasourceConfigRecord) -> dict[str, Any]:
+        """Return resolved effective source dict (templates normalize; instances merge template+bindings)."""
+        return resolve_source_config(record.to_source_dict(), path=f"db:{record.config_id}", template=self._template_for(record))
+
+    def parse_record(self, record: DatasourceConfigRecord, *, require_runnable: bool = False):
+        return parse_source_config(
+            record.to_source_dict(),
+            path=f"db:{record.config_id}",
+            template=self._template_for(record),
+            require_runnable=require_runnable,
+        )
 
     def create(
         self, record: DatasourceConfigRecord, *, actor: str | None = None

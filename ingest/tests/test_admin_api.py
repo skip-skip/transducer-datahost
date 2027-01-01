@@ -390,3 +390,25 @@ def test_template_instance_crud_and_validation(monkeypatch):
     assert r.status_code == 200
     assert r.json()["runnable"] is False
     assert r.json()["status"] is None
+
+def test_db_config_store_parse_record_template_smoke():
+    from transducer_ingest.datasources.config_store import DatasourceConfigRecord, DbConfigStore
+
+    store = DbConfigStore(conn=None)
+    b = _template_body()
+    rec = DatasourceConfigRecord(
+        config_id=b["config_id"],
+        name=b["name"],
+        enabled=True,
+        endpoint_config=b["endpoint_config"],
+        transform_config=b["transform_config"],
+        metadata=b["metadata"],
+        version=1,
+        kind="template",
+        template_id=None,
+        instance_bindings={},
+        instance_overrides={},
+    )
+    cfg = store.parse_record(rec, require_runnable=False)
+    assert cfg.kind == "template"
+    assert cfg.id == "tpl1"
