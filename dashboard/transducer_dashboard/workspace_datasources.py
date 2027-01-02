@@ -719,39 +719,59 @@ class WorkspaceDatasourcesMixin:
         """Return a short, secret-safe test failure summary."""
         if not isinstance(result, dict):
             return "connection test failed"
+
+        def _classify(name: str, err: Any, *, status: Any = None) -> str | None:
+            if status is not None and str(status).strip() != "":
+                return f"{name} failed (HTTP {status})"
+            if not isinstance(err, str) or not err:
+                return None
+            lower = err.lower()
+            if "timeout" in lower:
+                return f"{name} timed out"
+            if "unauthorized" in lower or "forbidden" in lower or "401" in lower or "403" in lower:
+                return f"{name} authentication failed"
+            if "name or service not known" in lower or "nodename nor servname" in lower or "dns" in lower:
+                return f"{name} DNS lookup failed"
+            if "httpx is required" in lower or "missing dependency" in lower or "no module named" in lower:
+                return f"{name} failed (missing runtime dependency)"
+            if "missing required" in lower or "credential" in lower or "secret" in lower:
+                return "missing or invalid credentials/configuration"
+            if "connection" in lower:
+                return f"{name} could not connect"
+            return None
+
         checks = result.get("checks")
         if isinstance(checks, list):
             for check in checks:
                 if not isinstance(check, dict) or check.get("ok", True):
                     continue
-                name = str(check.get("name") or "check")
+                name = str(check.get("name") or check.get("operation") or "check")
                 detail = check.get("detail")
                 if isinstance(detail, dict):
-                    status = detail.get("status_code")
-                    if status is not None:
-                        return f"{name} failed (HTTP {status})"
-                    err = detail.get("error")
-                    if isinstance(err, str) and err:
-                        # Keep only a coarse category; never echo raw payloads/URLs.
-                        lower = err.lower()
-                        if "timeout" in lower:
-                            return f"{name} timed out"
-                        if "unauthorized" in lower or "forbidden" in lower or "401" in lower or "403" in lower:
-                            return f"{name} authentication failed"
-                        if "name or service not known" in lower or "nodename nor servname" in lower or "dns" in lower:
-                            return f"{name} DNS lookup failed"
-                        if "connection" in lower:
-                            return f"{name} could not connect"
+                    msg = _classify(name, detail.get("error"), status=detail.get("status_code"))
+                    if msg:
+                        return msg
+                msg = _classify(name, check.get("error"), status=check.get("status_code"))
+                if msg:
+                    return msg
                 return f"{name} failed"
+
         err = result.get("error")
         if isinstance(err, str) and err:
             lower = err.lower()
+            if "httpx is required" in lower or "missing dependency" in lower or "no module named" in lower:
+                return "connection test failed (missing runtime dependency)"
             if "missing required" in lower or "credential" in lower or "secret" in lower:
                 return "missing or invalid credentials/configuration"
             if "timeout" in lower:
                 return "connection timed out"
+            if "name or service not known" in lower or "nodename nor servname" in lower or "dns" in lower:
+                return "DNS lookup failed"
             if "connect" in lower:
                 return "could not connect"
+        status = result.get("status_code")
+        if status is not None and str(status).strip() != "":
+            return f"connection test failed (HTTP {status})"
         return "connection test failed"
 
 
