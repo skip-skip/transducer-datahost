@@ -161,6 +161,7 @@ def build_chart_query(
     end: str,
     points: int,
     observation_enabled: bool = False,
+    aggregation: str | None = None,
 ) -> ChartQuery:
     """Build a normalized query, falling back to legacy when the flag is off.
 
@@ -226,7 +227,7 @@ def build_chart_query(
         unsupported.append(f"Y mapping {y!r} is not supported; using 'value'.")
         y = "value"
 
-    aggregation = str(figure.get("aggregation") or "mean")
+    aggregation = str(aggregation or figure.get("aggregation") or "mean")
     return ChartQuery(
         source=source,
         start=start,

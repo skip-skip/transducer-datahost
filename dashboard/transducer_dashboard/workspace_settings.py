@@ -116,10 +116,8 @@ class WorkspaceSettingsMixin:
             self.settings_chart_yscale = None
             self.settings_chart_renderer = None
             self.settings_template_settings = {}
-            self.settings_start_date = None
-            self.settings_end_date = None
+            self.settings_dataset = None
             self.settings_template = None
-            self.settings_aggregation = None
             self.settings_mapping = {}
             self.settings_message = None
             self.settings_publish = None
@@ -144,6 +142,7 @@ class WorkspaceSettingsMixin:
             return objects
 
         # A figure selection never shares the drawer with a legend selection.
+        self.settings_dataset = None
         self.settings_legend_title = None
         self.settings_legend_figure = None
         self.settings_legend_channels = {}
@@ -248,20 +247,23 @@ class WorkspaceSettingsMixin:
         )
         self.settings_chart_renderer = renderer
 
-        start_value = date.fromisoformat(figure["start_date"]) if figure.get("start_date") else None
-        end_value = date.fromisoformat(figure["end_date"]) if figure.get("end_date") else None
-        start_date = pn.widgets.DatePicker(
-            label="Start date",
-            value=start_value,
+        dataset_options = {"No dataset selected": ""}
+        for dataset in self._state.get("datasets", []):
+            if isinstance(dataset, dict):
+                ds_id = str(dataset.get("id") or "")
+                name = str(dataset.get("name") or ds_id or "Dataset")
+                if ds_id:
+                    dataset_options[name] = ds_id
+        dataset_value = str(figure.get("dataset_id") or "")
+        if dataset_value and dataset_value not in dataset_options.values():
+            dataset_options[f"Missing dataset ({dataset_value})"] = dataset_value
+        dataset = pn.widgets.Select(
+            name="Dataset",
+            options=dataset_options,
+            value=self._option_value(dataset_options, dataset_value),
             sizing_mode="stretch_width",
         )
-        self.settings_start_date = start_date
-        end_date = pn.widgets.DatePicker(
-            label="End date",
-            value=end_value,
-            sizing_mode="stretch_width",
-        )
-        self.settings_end_date = end_date
+        self.settings_dataset = dataset
 
         template_options = chart_templates.template_options(self._catalog)
         template = pn.widgets.Select(
@@ -273,14 +275,6 @@ class WorkspaceSettingsMixin:
             sizing_mode="stretch_width",
         )
         self.settings_template = template
-
-        aggregation = pn.widgets.Select(
-            label="Aggregation method",
-            options=AGGREGATION_OPTIONS,
-            value=self._option_value(AGGREGATION_OPTIONS, figure.get("aggregation", "mean")),
-            sizing_mode="stretch_width",
-        )
-        self.settings_aggregation = aggregation
 
         # Template-specific controls come from the catalog's settings.fields.
         # Geofig 0.9.0 declares none, so show an honest empty state.
@@ -420,17 +414,11 @@ class WorkspaceSettingsMixin:
         def on_y_label(event: Any, target: str = figure_id) -> None:
             self._on_settings_label_change(event, "y_label", target)
 
-        def on_start_date(event: Any, target: str = figure_id) -> None:
-            self._on_settings_date_change(event, "start_date", target)
-
-        def on_end_date(event: Any, target: str = figure_id) -> None:
-            self._on_settings_date_change(event, "end_date", target)
+        def on_dataset(event: Any, target: str = figure_id) -> None:
+            self._on_settings_dataset_change(event, target)
 
         def on_template(event: Any, target: str = figure_id) -> None:
             self._on_settings_template_change(event, target)
-
-        def on_aggregation(event: Any, target: str = figure_id) -> None:
-            self._on_settings_aggregation_change(event, target)
 
         def on_mapping(event: Any, field: str, target: str = figure_id) -> None:
             self._on_settings_mapping_change(event, field, target)
@@ -481,10 +469,8 @@ class WorkspaceSettingsMixin:
             lambda event, target=figure_id: on_chart_setting(event, "renderer", target),
             "value",
         )
-        start_date.param.watch(on_start_date, "value")
-        end_date.param.watch(on_end_date, "value")
+        dataset.param.watch(on_dataset, "value")
         template.param.watch(on_template, "value")
-        aggregation.param.watch(on_aggregation, "value")
         if source is not None:
             source.param.watch(on_chart_source, "value")
         for field_key, widget in self.settings_mapping.items():
@@ -511,10 +497,8 @@ class WorkspaceSettingsMixin:
             self._settings_heading("Figure settings"),
             title,
             *( [source] if source is not None else [] ),
+            dataset,
             template,
-            aggregation,
-            start_date,
-            end_date,
             self._settings_heading("Chart settings"),
             chart_title,
             x_label,
@@ -811,16 +795,11 @@ class WorkspaceSettingsMixin:
         )
 
 
-    def _on_settings_date_change(self, event: Any, field: str, figure_id: str) -> None:
+    def _on_settings_dataset_change(self, event: Any, figure_id: str) -> None:
         if self._suspend_settings:
             return
-        if isinstance(event.new, datetime):
-            value = event.new.date().isoformat()
-        elif isinstance(event.new, date):
-            value = event.new.isoformat()
-        else:
-            value = None
-        self._set_draft_field(figure_id, refresh_chart=True, **{field: value})
+        value = event.new or None
+        self._set_draft_field(figure_id, dataset_id=value, refresh_chart=True)
 
 
     def _on_settings_template_change(self, event: Any, figure_id: str) -> None:
@@ -839,10 +818,7 @@ class WorkspaceSettingsMixin:
         self._refresh_linked_legends(figure_id)
 
 
-    def _on_settings_aggregation_change(self, event: Any, figure_id: str) -> None:
-        if self._suspend_settings:
-            return
-        self._set_draft_field(figure_id, aggregation=event.new, refresh_chart=True)
+
 
 
     def _on_settings_mapping_change(self, event: Any, field: str, figure_id: str) -> None:
@@ -904,9 +880,6 @@ class WorkspaceSettingsMixin:
                 return f"{label} must not be blank."
         if not str(effective.get("template") or "").strip():
             return "Template must not be blank."
-        if effective.get("aggregation") not in AGGREGATIONS:
-            allowed = ", ".join(AGGREGATIONS)
-            return f"Aggregation must be one of {allowed}."
         try:
             validate_mappings(effective["mappings"])
         except StateError as exc:
@@ -926,16 +899,11 @@ class WorkspaceSettingsMixin:
             validate_template_settings(effective.get("template_settings") or {})
         except StateError as exc:
             return str(exc)
-        try:
-            start, end = validate_figure_date_range(
-                effective.get("start_date"), effective.get("end_date")
-            )
-        except StateError as exc:
-            return str(exc)
-        if start is not None and end is not None:
-            span_days = (date.fromisoformat(end) - date.fromisoformat(start)).days
-            if span_days + 1 > self.settings.max_range_days:
-                return f"Date range must be at most {self.settings.max_range_days} days."
+        dataset_id = effective.get("dataset_id")
+        if dataset_id:
+            exists = any(isinstance(ds, dict) and ds.get("id") == dataset_id for ds in self._state.get("datasets", []))
+            if not exists:
+                return "Selected dataset was not found. Choose another dataset."
         return None
 
 
@@ -1037,14 +1005,12 @@ class WorkspaceSettingsMixin:
                     ("x_label", 1, "X-label"),
                     ("y_label", 2, "Y-label"),
                     ("template", 3, "Template"),
-                    ("aggregation", 4, "Aggregation"),
+                    ("dataset_id", 4, "Dataset"),
                     ("mappings", 5, "Mappings"),
-                    ("start_date", 6, "Start date"),
-                    ("end_date", 7, "End date"),
-                    ("chart_settings", 8, "Chart settings"),
-                    ("template_settings", 9, "Template settings"),
-                    ("chart_source", 10, "Chart data source"),
-                    ("source_filters", 11, "Observation-result filters"),
+                    ("chart_settings", 6, "Chart settings"),
+                    ("template_settings", 7, "Template settings"),
+                    ("chart_source", 8, "Chart data source"),
+                    ("source_filters", 9, "Observation-result filters"),
                 )
                 changed = [
                     label
@@ -1062,12 +1028,10 @@ class WorkspaceSettingsMixin:
                 "x_label",
                 "y_label",
                 "template",
-                "aggregation",
+                "dataset_id",
                 "mappings",
                 "chart_settings",
                 "template_settings",
-                "start_date",
-                "end_date",
                 "chart_source",
                 "source_filters",
             ):

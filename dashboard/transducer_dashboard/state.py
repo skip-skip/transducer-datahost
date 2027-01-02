@@ -11,6 +11,8 @@ Version 3 documents (mappings without an aggregation method) are archived to
 ``state.v3.json``. Any of them is replaced with a fresh version 7 document.
 Version 4/5/6 documents are migrated additively to version 7 (scenes preserved;
 datasets gain window/frame sync fields and drop legacy aggregation_window).
+Version 7 documents are migrated additively to version 8 (figures gain
+dataset_id and no longer store start_date/end_date/aggregation).
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from filelock import FileLock
 
 from . import chart_sources
 
-STATE_VERSION = 7
+STATE_VERSION = 8
 STATE_FILENAME = "state.json"
 BACKUP_FILENAME = "state.json.bak"
 ARCHIVE_V1_FILENAME = "state.v1.json"
@@ -134,7 +136,9 @@ FIGURE_KEYS = frozenset(
         "layout",
         "created_at",
         "updated_at",
-        # Optional: absent or null means "use the dashboard-relative window".
+        # Optional dataset link; figure window/aggregation come from dataset sync.
+        "dataset_id",
+        # Legacy (v7 and earlier): retained for migration/compat reads only.
         "start_date",
         "end_date",
         # Optional: observation-results chart source adapter (ticket 046).
@@ -147,6 +151,7 @@ REQUIRED_FIGURE_KEYS = FIGURE_KEYS - {
     "aggregation",
     "chart_settings",
     "template_settings",
+    "dataset_id",
     "start_date",
     "end_date",
     "chart_source",
@@ -465,11 +470,11 @@ def normalize_template_settings(settings: Any) -> dict[str, dict[str, Any]]:
 
 
 def normalize_figure(figure: dict[str, Any]) -> dict[str, Any]:
-    """Return a v4 figure with template defaults applied.
+    """Return a normalized figure with defaults/legacy fields reconciled.
 
     Figures written before template-driven mappings stored ``aggregation``
-    inside ``mappings`` and had no ``template`` key. Normalization is read-only:
-    the stored document keeps its original shape until the figure is published.
+    inside ``mappings`` and had no ``template`` key. Figures before v8 stored
+    per-figure start/end/aggregation; v8 links figures to datasets instead.
     """
 
     normalized = dict(figure)
@@ -479,18 +484,25 @@ def normalize_figure(figure: dict[str, Any]) -> dict[str, Any]:
         aggregation = mappings.get("aggregation", DEFAULT_AGGREGATION)
     mappings.pop("aggregation", None)
     normalized["template"] = normalized.get("template") or DEFAULT_TEMPLATE
+    # Keep legacy field for migrated/read compat; chart rendering uses dataset.
     normalized["aggregation"] = aggregation
     normalized["mappings"] = mappings
     normalized["chart_settings"] = normalize_chart_settings(figure.get("chart_settings"))
     normalized["template_settings"] = normalize_template_settings(figure.get("template_settings"))
+    dataset_id = normalized.get("dataset_id")
+    if isinstance(dataset_id, str):
+        dataset_id = dataset_id.strip() or None
+    normalized["dataset_id"] = dataset_id
     if "source_filters" in normalized:
         try:
             normalized["source_filters"] = chart_sources.normalize_source_filters(
                 normalized["source_filters"]
             )
         except chart_sources.ChartSourceError:
-            # Leave malformed values for _validate_figure to reject on load.
             pass
+    # v8 figure settings no longer include per-figure date range.
+    normalized.pop("start_date", None)
+    normalized.pop("end_date", None)
     return normalized
 
 
@@ -567,7 +579,7 @@ def validate_figure_date_range(
     return start, end
 
 
-def _validate_figure(figure: Any, where: str) -> None:
+def _validate_figure(figure: Any, where: str, *, dataset_ids: set[str] | None = None) -> None:
     if not isinstance(figure, dict):
         raise StateError(f"{where} must be an object")
     _check_keys(figure, FIGURE_KEYS, where, required=False)
@@ -586,13 +598,17 @@ def _validate_figure(figure: Any, where: str) -> None:
     if "aggregation" in figure and figure["aggregation"] not in AGGREGATIONS:
         allowed = ", ".join(AGGREGATIONS)
         raise StateError(f"{where}.aggregation must be one of {allowed}")
+    if "dataset_id" in figure and figure["dataset_id"] is not None:
+        _non_empty_string(figure["dataset_id"], f"{where}.dataset_id")
     validate_mappings(figure["mappings"], f"{where}.mappings")
     if "chart_settings" in figure:
         validate_chart_settings(figure["chart_settings"], f"{where}.chart_settings")
     if "template_settings" in figure:
         validate_template_settings(figure["template_settings"], f"{where}.template_settings")
     validate_layout(figure["layout"], f"{where}.layout")
-    validate_figure_date_range(figure.get("start_date"), figure.get("end_date"), where)
+    # Legacy fields accepted for migration compatibility.
+    if "start_date" in figure or "end_date" in figure:
+        validate_figure_date_range(figure.get("start_date"), figure.get("end_date"), where)
     if "chart_source" in figure:
         try:
             chart_sources.validate_source(figure["chart_source"])
@@ -638,7 +654,7 @@ def _validate_legend(legend: Any, where: str, figure_ids: set[str]) -> None:
     _non_empty_string(legend["updated_at"], f"{where}.updated_at")
 
 
-def _validate_scene(scene: Any, where: str) -> None:
+def _validate_scene(scene: Any, where: str, *, dataset_ids: set[str] | None = None) -> None:
     if not isinstance(scene, dict):
         raise StateError(f"{where} must be an object")
     _check_keys(scene, SCENE_KEYS, where, required=False)
@@ -657,7 +673,7 @@ def _validate_scene(scene: Any, where: str) -> None:
     seen: set[str] = set()
     for index, figure in enumerate(figures):
         figure_where = f"{where}.figures[{index}]"
-        _validate_figure(figure, figure_where)
+        _validate_figure(figure, figure_where, dataset_ids=dataset_ids)
         figure_id = figure["id"]
         if figure_id in seen:
             raise StateError(f"{figure_where}.id is a duplicate")
@@ -964,12 +980,24 @@ def validate_state(data: Any) -> dict[str, Any]:
     if not isinstance(scenes, list):
         raise StateError("state.scenes must be a list")
 
+    datasets = data.get("datasets", [])
+    if not isinstance(datasets, list):
+        raise StateError("state.datasets must be a list")
+    dataset_ids: set[str] = set()
+    for index, dataset in enumerate(datasets):
+        where = f"state.datasets[{index}]"
+        _validate_dataset(dataset, where)
+        dataset_id = dataset["id"]
+        if dataset_id in dataset_ids:
+            raise StateError(f"{where}.id is a duplicate")
+        dataset_ids.add(dataset_id)
+
     scene_ids: set[str] = set()
     figure_ids: set[str] = set()
     legend_ids: set[str] = set()
     for index, scene in enumerate(scenes):
         where = f"state.scenes[{index}]"
-        _validate_scene(scene, where)
+        _validate_scene(scene, where, dataset_ids=dataset_ids)
         scene_id = scene["id"]
         if scene_id in scene_ids:
             raise StateError(f"{where}.id is a duplicate")
@@ -984,18 +1012,6 @@ def validate_state(data: Any) -> dict[str, Any]:
             if legend_id in legend_ids:
                 raise StateError(f"legend id {legend_id!r} is a duplicate")
             legend_ids.add(legend_id)
-
-    datasets = data.get("datasets", [])
-    if not isinstance(datasets, list):
-        raise StateError("state.datasets must be a list")
-    dataset_ids: set[str] = set()
-    for index, dataset in enumerate(datasets):
-        where = f"state.datasets[{index}]"
-        _validate_dataset(dataset, where)
-        dataset_id = dataset["id"]
-        if dataset_id in dataset_ids:
-            raise StateError(f"{where}.id is a duplicate")
-        dataset_ids.add(dataset_id)
 
     ui = data["ui"]
     if not isinstance(ui, dict):
@@ -1089,9 +1105,31 @@ class StateStore:
                 version = 6
             if version == 6:
                 migrated = dict(data)
+                migrated["version"] = 7
+                migrated.setdefault("datasets", [])
+                migrated.setdefault("ui", {})
+                data = migrated
+                version = 7
+            if version == 7:
+                migrated = dict(data)
                 migrated["version"] = STATE_VERSION
                 migrated.setdefault("datasets", [])
                 migrated.setdefault("ui", {})
+                scenes = migrated.get("scenes")
+                if isinstance(scenes, list):
+                    for scene in scenes:
+                        if not isinstance(scene, dict):
+                            continue
+                        figures = scene.get("figures")
+                        if not isinstance(figures, list):
+                            continue
+                        for figure in figures:
+                            if not isinstance(figure, dict):
+                                continue
+                            figure.setdefault("dataset_id", None)
+                            figure.pop("start_date", None)
+                            figure.pop("end_date", None)
+                            # aggregation remains tolerated by schema for compat but is no longer a figure setting.
                 migrated = normalize_state(validate_state(migrated))
                 self._write_unlocked(migrated)
                 return migrated

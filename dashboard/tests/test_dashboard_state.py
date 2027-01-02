@@ -57,7 +57,7 @@ def make_document(
     *scenes: dict[str, Any],
     ui: dict[str, Any] | None = None,
     datasets: list[dict[str, Any]] | None = None,
-    version: int = 7,
+    version: int = 8,
 ) -> dict[str, Any]:
     return {
         "version": version,
@@ -78,7 +78,7 @@ def test_ensure_creates_default_state(tmp_path) -> None:
 
     assert (tmp_path / "state.json").exists()
     assert store.load() == default_state()
-    assert default_state()["version"] == 7
+    assert default_state()["version"] == 8
 
 
 def test_roundtrip_and_backup(tmp_path) -> None:
@@ -196,7 +196,7 @@ def test_legacy_figure_fields_are_normalized_and_v4_is_migrated(tmp_path) -> Non
         "color": "identification",
     }
     persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
-    assert persisted["version"] == 7
+    assert persisted["version"] == 8
     assert persisted["datasets"] == []
     assert persisted["scenes"][0]["figures"][0]["template"] == "timeseries"
     assert persisted["scenes"][0]["figures"][0]["aggregation"] == "sum"
@@ -258,7 +258,7 @@ def test_a_single_cell_is_a_valid_figure_size(tmp_path) -> None:
     }
 
 
-def test_v4_document_migrates_to_v7_without_rewriting_unknown_chart_settings(
+def test_v4_document_migrates_to_v8_without_rewriting_unknown_chart_settings(
     tmp_path,
 ) -> None:
     store = StateStore(tmp_path)
@@ -282,7 +282,7 @@ def test_v4_document_migrates_to_v7_without_rewriting_unknown_chart_settings(
     }
     assert loaded["template_settings"] == {"bivariate": {"line_width": 3.5}}
     persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
-    assert persisted["version"] == 7
+    assert persisted["version"] == 8
     assert persisted["datasets"] == []
 
 
@@ -587,7 +587,10 @@ def test_figure_date_range_is_valid() -> None:
             ]
         )
     )
-    assert validate_state(document) == document
+    validated = validate_state(document)
+    # Legacy date fields are accepted for migration compatibility.
+    assert validated["scenes"][0]["figures"][0]["start_date"] == "2026-08-01"
+    assert validated["scenes"][0]["figures"][0]["end_date"] == "2026-08-13"
 
 
 def make_legend(
@@ -636,7 +639,7 @@ def test_a_legend_without_hidden_channels_is_normalized_in_memory(tmp_path) -> N
 
     assert loaded["hidden_channels"] == []
     persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
-    assert persisted["version"] == 7
+    assert persisted["version"] == 8
     assert persisted["datasets"] == []
 
 
@@ -757,7 +760,7 @@ def make_dataset(dataset_id: str = "ds1", **overrides: Any) -> dict[str, Any]:
     return dataset
 
 
-def test_v4_state_migrates_to_v7_with_dataset_defaults(tmp_path) -> None:
+def test_v4_state_migrates_to_v8_with_dataset_defaults(tmp_path) -> None:
     store = StateStore(tmp_path)
     store.ensure()
     write_document(
@@ -767,7 +770,7 @@ def test_v4_state_migrates_to_v7_with_dataset_defaults(tmp_path) -> None:
 
     loaded = store.load()
 
-    assert loaded["version"] == 7
+    assert loaded["version"] == 8
     assert loaded["datasets"] == []
     assert loaded["scenes"][0]["id"] == "s1"
     assert loaded["ui"]["alice"]["selected_scene_id"] == "s1"
@@ -796,7 +799,7 @@ def test_dataset_state_validation_accepts_operations() -> None:
     assert validated["datasets"][0]["operations"][0]["type"] == "column_filter"
 
 
-def test_v5_state_migrates_to_v7_with_dataset_window_frame_defaults(tmp_path) -> None:
+def test_v5_state_migrates_to_v8_with_dataset_window_frame_defaults(tmp_path) -> None:
     store = StateStore(tmp_path)
     store.ensure()
     write_document(
@@ -811,7 +814,7 @@ def test_v5_state_migrates_to_v7_with_dataset_window_frame_defaults(tmp_path) ->
 
     loaded = store.load()
 
-    assert loaded["version"] == 7
+    assert loaded["version"] == 8
     assert loaded["datasets"][0]["sources"] == []
     assert loaded["datasets"][0]["sync"] == {
         "enabled": True,
@@ -844,7 +847,7 @@ def test_dataset_state_validation_accepts_sources_and_sync_window_frame() -> Non
             )
         ],
         ui={"alice": {"page": "datasets", "selected_dataset_id": "ds1"}},
-        version=7,
+        version=8,
     )
 
     validated = validate_state(document)
@@ -882,7 +885,7 @@ def test_v6_state_migrates_legacy_aggregation_window_to_frame(tmp_path) -> None:
     loaded = store.load()
     sync = loaded["datasets"][0]["sync"]
 
-    assert loaded["version"] == 7
+    assert loaded["version"] == 8
     assert sync["window_days"] == 1
     assert sync["window_end_mode"] == "today"
     assert sync["window_end_date"] is None

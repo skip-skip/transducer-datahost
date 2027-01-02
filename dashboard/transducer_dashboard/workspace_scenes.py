@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import json
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import panel as pn
@@ -264,16 +264,11 @@ class WorkspaceScenesMixin:
         return "30d"
 
 
-    def _default_figure_dates(self) -> tuple[str, str]:
-        return time_windows.default_figure_dates(site_timezone=self.settings.site_timezone)
-
-
     def create_figure(self, x: int, y: int) -> dict[str, Any] | None:
         scene_id = self._selected_scene_id
         if scene_id is None or self._locked:
             return None
         label = self.session.label
-        start_date, end_date = self._default_figure_dates()
 
         def operation(data: dict[str, Any]) -> dict[str, Any]:
             figure = scenes.add_figure(
@@ -281,8 +276,6 @@ class WorkspaceScenesMixin:
                 scene_id,
                 x,
                 y,
-                start_date=start_date,
-                end_date=end_date,
             )
             scenes.set_ui(
                 data,
@@ -331,7 +324,6 @@ class WorkspaceScenesMixin:
         if scene_id is None or self._locked:
             return None
         label = self.session.label
-        start_date, end_date = self._default_figure_dates()
 
         def operation(data: dict[str, Any]) -> dict[str, Any]:
             figure = scenes.add_figure_at(
@@ -341,8 +333,6 @@ class WorkspaceScenesMixin:
                 y,
                 width,
                 height,
-                start_date=start_date,
-                end_date=end_date,
             )
             scenes.set_ui(
                 data,
@@ -576,14 +566,12 @@ class WorkspaceScenesMixin:
             separators=(",", ":"),
         )
         return (
-            figure["title"],
-            figure["x_label"],
-            figure["y_label"],
+            figure.get("title"),
+            figure.get("x_label"),
+            figure.get("y_label"),
             figure.get("template"),
-            figure.get("aggregation"),
+            figure.get("dataset_id"),
             mappings,
-            figure.get("start_date"),
-            figure.get("end_date"),
             chart_settings,
             template_settings,
             figure.get("chart_source"),
@@ -1352,30 +1340,78 @@ class WorkspaceScenesMixin:
     def _chart_query(self, figure: dict[str, Any]) -> chart_sources.ChartQuery | str:
         """Build the normalized chart query, or a message explaining a problem."""
 
-        try:
-            start_date, end_date = validate_figure_date_range(
-                figure.get("start_date"), figure.get("end_date")
-            )
-        except StateError as exc:
-            return str(exc)
-        if start_date is not None and end_date is not None:
-            span_days = (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days
-            # The end timestamp is inclusive through the selected day, so a
-            # 430-calendar-day selection spans just under 430 API days.
-            if span_days + 1 > self.settings.max_range_days:
-                return f"Date range exceeds the {self.settings.max_range_days}-day limit."
-            start = f"{start_date}T00:00:00"
-            end = f"{end_date}T23:59:59.999999"
-        else:
+        dataset_id = figure.get("dataset_id")
+        aggregation = str(figure.get("aggregation") or "mean")
+        if not dataset_id:
+            # Backward-compatible fallback for legacy/unlinked figures.
             start, end = time_windows.window(
                 self._default_range(), site_timezone=self.settings.site_timezone
             )
+            return chart_sources.build_chart_query(
+                figure,
+                start=start,
+                end=end,
+                points=self.settings.max_points,
+                observation_enabled=self._observation_results_enabled(),
+                aggregation=aggregation,
+            )
+        dataset = None
+        for item in self._state.get("datasets", []):
+            if isinstance(item, dict) and item.get("id") == dataset_id:
+                dataset = item
+                break
+        if dataset is None:
+            return "Selected dataset was not found. Choose another dataset."
+
+        sync = dataset.get("sync") or {}
+        try:
+            # Dataset sync settings define the figure window/aggregation.
+            window_days = int(sync.get("window_days") or self.settings.default_window_days)
+            if window_days < 1:
+                return "Dataset sync window is invalid."
+            end_mode = str(sync.get("window_end_mode") or "today")
+            end_date = sync.get("window_end_date")
+            if end_mode in {"date", "fixed_date"}:
+                if not end_date:
+                    return "Dataset sync end date is required."
+                # Use dataset end date as inclusive local day end.
+                end_local = date.fromisoformat(str(end_date))
+                start_local = end_local.fromordinal(end_local.toordinal() - (window_days - 1))
+                start = f"{start_local.isoformat()}T00:00:00"
+                end = f"{end_local.isoformat()}T23:59:59.999999"
+            else:
+                # "today"/"now": use current site-local time as end.
+                # Keep window semantics aligned with dashboard default window helper.
+                from zoneinfo import ZoneInfo
+                zone = ZoneInfo(self.settings.site_timezone)
+                end_dt = datetime.now(zone).replace(tzinfo=None, microsecond=0)
+                start_dt = end_dt - timedelta(days=window_days)
+                start = start_dt.isoformat(sep="T")
+                end = end_dt.isoformat(sep="T")
+        except Exception:
+            return "Dataset sync window is invalid."
+
+        # Validate max range guard against selected dataset window.
+        try:
+            start_d = date.fromisoformat(start[:10])
+            end_d = date.fromisoformat(end[:10])
+            span_days = (end_d - start_d).days
+            if span_days + 1 > self.settings.max_range_days:
+                return f"Date range exceeds the {self.settings.max_range_days}-day limit."
+        except Exception:
+            pass
+
+        aggregation = str(sync.get("aggregation_method") or "mean")
+        if aggregation not in {"mean","min","max","count","sum","median"}:
+            return f"Dataset aggregation '{aggregation}' is not supported by chart rendering."
+
         return chart_sources.build_chart_query(
             figure,
             start=start,
             end=end,
             points=self.settings.max_points,
             observation_enabled=self._observation_results_enabled(),
+            aggregation=aggregation,
         )
 
 

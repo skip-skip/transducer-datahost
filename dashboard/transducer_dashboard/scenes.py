@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from . import chart_sources
+from .datasets import find_dataset
 from .state import (
     AGGREGATIONS,
     DEFAULT_AGGREGATION,
@@ -243,6 +244,7 @@ def add_figure(
     x: int,
     y: int,
     *,
+    dataset_id: str | None = None,
     start_date: Any = None,
     end_date: Any = None,
 ) -> dict[str, Any]:
@@ -270,7 +272,7 @@ def add_figure(
         x, y = slot
 
     return _append_figure(
-        scene, x, y, width, height, start_date=start_date, end_date=end_date
+        scene, x, y, width, height, dataset_id=dataset_id, start_date=start_date, end_date=end_date
     )
 
 
@@ -282,6 +284,7 @@ def add_figure_at(
     width: int,
     height: int,
     *,
+    dataset_id: str | None = None,
     start_date: Any = None,
     end_date: Any = None,
 ) -> dict[str, Any]:
@@ -293,7 +296,7 @@ def add_figure_at(
     if not _cell_is_free(_scene_items(scene), x, y, width, height):
         raise SceneError("the selected cells are already occupied")
     return _append_figure(
-        scene, x, y, width, height, start_date=start_date, end_date=end_date
+        scene, x, y, width, height, dataset_id=dataset_id, start_date=start_date, end_date=end_date
     )
 
 
@@ -304,13 +307,16 @@ def _append_figure(
     width: int,
     height: int,
     *,
+    dataset_id: str | None = None,
     start_date: Any = None,
     end_date: Any = None,
 ) -> dict[str, Any]:
-    try:
-        start_date, end_date = validate_figure_date_range(start_date, end_date)
-    except StateError as exc:
-        raise SceneError(str(exc)) from exc
+    # Legacy start/end args are accepted for compatibility but v8 figures use dataset_id.
+    if start_date is not None or end_date is not None:
+        try:
+            validate_figure_date_range(start_date, end_date)
+        except StateError as exc:
+            raise SceneError(str(exc)) from exc
     now = _now()
     figure = {
         "id": new_id(),
@@ -318,12 +324,10 @@ def _append_figure(
         "x_label": DEFAULT_X_LABEL,
         "y_label": DEFAULT_Y_LABEL,
         "template": DEFAULT_TEMPLATE,
-        "aggregation": DEFAULT_AGGREGATION,
         "mappings": dict(DEFAULT_MAPPINGS),
         "chart_settings": dict(DEFAULT_CHART_SETTINGS),
         "template_settings": {},
-        "start_date": start_date,
-        "end_date": end_date,
+        "dataset_id": dataset_id,
         "layout": {"x": x, "y": y, "w": width, "h": height},
         "created_at": now,
         "updated_at": now,
@@ -500,6 +504,7 @@ def update_figure(
     x_label: str | None = None,
     y_label: str | None = None,
     template: str | None = None,
+    dataset_id: Any = _UNSET,
     aggregation: str | None = None,
     mappings: dict[str, Any] | None = None,
     chart_settings: dict[str, Any] | None = None,
@@ -520,7 +525,18 @@ def update_figure(
         if not isinstance(template, str) or not template.strip():
             raise SceneError("template must not be blank")
         figure["template"] = template.strip()
+    if dataset_id is not _UNSET:
+        if dataset_id is None or dataset_id == "":
+            figure["dataset_id"] = None
+        elif not isinstance(dataset_id, str) or not dataset_id.strip():
+            raise SceneError("dataset_id must be a dataset id or null")
+        else:
+            dsid = dataset_id.strip()
+            if find_dataset(state, dsid) is None:
+                raise SceneError("dataset_id must reference an existing dataset")
+            figure["dataset_id"] = dsid
     if aggregation is not None:
+        # Legacy compatibility; figure UI no longer exposes this.
         if aggregation not in AGGREGATIONS:
             allowed = ", ".join(AGGREGATIONS)
             raise SceneError(f"aggregation must be one of {allowed}")

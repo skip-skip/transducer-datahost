@@ -2678,6 +2678,8 @@ def test_opening_a_scene_loads_a_chart_for_every_figure(tmp_path) -> None:
     second = shell.create_figure(3, 0)
     assert first is not None
     assert second is not None
+    link_figure_to_dataset(shell, first["id"])
+    link_figure_to_dataset(shell, second["id"])
 
     shell.select_figure(first["id"])
     shell.settings_title.value = "First"
@@ -2697,11 +2699,14 @@ def test_a_new_figure_renders_a_chart_with_the_default_mappings(tmp_path) -> Non
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
+    link_figure_to_dataset(shell, figure["id"])
 
     chart = shell.figure_cards[figure["id"]].chart
     assert isinstance(chart, pn.pane.Image)
+    figure = shell._find_figure(figure["id"])
+    assert figure is not None
     assert figure["template"] == "timeseries"
-    assert figure["aggregation"] == "mean"
+    assert figure["dataset_id"] is not None
     assert figure["mappings"] == {
         "x": "ts",
         "y": "value",
@@ -2709,6 +2714,22 @@ def test_a_new_figure_renders_a_chart_with_the_default_mappings(tmp_path) -> Non
     }
 
 
+
+
+def link_figure_to_dataset(shell: DashboardShell, figure_id: str, *, window_days: int = 30, aggregation_method: str = "mean") -> str:
+    from transducer_dashboard import datasets, scenes
+
+    def op(data):
+        ds = datasets.create_dataset(data, name="DS")
+        ds["sync"]["window_days"] = window_days
+        ds["sync"]["window_end_mode"] = "today"
+        ds["sync"]["aggregation_method"] = aggregation_method
+        scenes.update_figure(data, shell._selected_scene_id, figure_id, dataset_id=ds["id"])
+        return ds["id"]
+
+    shell._state, ds_id = shell.store.mutate(op)
+    shell.select_figure(figure_id)
+    return ds_id
 def configure_and_publish(
     shell: DashboardShell,
     *,

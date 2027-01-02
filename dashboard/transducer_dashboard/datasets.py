@@ -129,6 +129,15 @@ def delete_dataset(state: dict[str, Any], dataset_id: str) -> None:
         if isinstance(ui, dict) and ui.get("selected_dataset_id") == dataset_id:
             ui["selected_dataset_id"] = None
 
+    # Figures are linked to datasets; deleting a dataset must not break scenes.
+    for scene in state.get("scenes", []):
+        if not isinstance(scene, dict):
+            continue
+        for figure in scene.get("figures", []):
+            if isinstance(figure, dict) and figure.get("dataset_id") == dataset_id:
+                figure["dataset_id"] = None
+                figure["updated_at"] = _now()
+
 
 def find_operation(dataset: dict[str, Any], operation_id: str) -> dict[str, Any] | None:
     for operation in dataset.get("operations", []):

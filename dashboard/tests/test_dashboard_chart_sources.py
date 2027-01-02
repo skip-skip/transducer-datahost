@@ -201,6 +201,20 @@ def _make_shell(tmp_path, client, *, chart_data_source: str = SOURCE_LEGACY):
     shell.create_scene()
     figure = shell.create_figure(0, 0)
     assert figure is not None
+    # Figures now render from a linked dataset's sync window/aggregation.
+    from transducer_dashboard import datasets, scenes
+    def op(data):
+        ds = datasets.create_dataset(data, name="DS1")
+        ds["sync"]["window_days"] = 30
+        ds["sync"]["window_end_mode"] = "today"
+        ds["sync"]["aggregation_method"] = "mean"
+        scenes.update_figure(data, shell._selected_scene_id, figure["id"], dataset_id=ds["id"])
+        return ds["id"]
+    shell._state, ds_id = shell.store.mutate(op)
+    figure = shell._find_figure(figure["id"])
+    assert figure is not None and figure["dataset_id"] == ds_id
+    # Refresh selection so settings/chart use the updated figure.
+    shell.select_figure(figure["id"])
     return shell, figure
 
 
