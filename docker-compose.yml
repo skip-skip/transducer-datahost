@@ -218,6 +218,8 @@ services:
       start_period: 10s
     networks:
       - backend
+      # External datasource test-connection/fetches need DNS+egress.
+      - edge
 
   demand-scheduler:
     build:
@@ -247,6 +249,8 @@ services:
       ]
     networks:
       - backend
+      # Scheduler pulls external datasource APIs (MACE/SolSat/BERMAD/etc.).
+      - edge
 
   read-api:
     build:
@@ -440,3 +444,4 @@ networks:
     ipam:
       config:
         - subnet: 172.30.0.0/24
+
