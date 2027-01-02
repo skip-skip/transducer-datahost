@@ -149,3 +149,101 @@ def test_validate_rejects_disabled_source():
 def test_default_capability_prefers_non_side_effect_window():
     cfg = FakeCfg()
     assert default_capability_for_source(cfg) == "download_window"
+
+class FakeTemplateCfg:
+    def __init__(self, config_id='tpl-mace', enabled=True):
+        self.config_id = config_id
+        self.enabled = enabled
+        self.name = 'MACE template'
+        self.kind = 'template'
+        self.template_id = None
+        self.metadata = {}
+
+    def to_source_dict(self):
+        return {
+            'version': 2,
+            'source': {'id': self.config_id, 'name': self.name, 'api_name': 'mace_webcomm', 'enabled': self.enabled, 'kind': 'template'},
+            'endpoint': {
+                'api_name': 'mace_webcomm',
+                'protocol': 'https',
+                'connector': {'type': 'http_pull', 'engine': 'python_httpx', 'base_url': 'https://example.test'},
+                'auth': {'type': 'basic', 'username': 'binding:username', 'password': 'binding:password'},
+                'credential_schema': {'type': 'basic', 'required_fields': ['username', 'password']},
+                'capabilities': [
+                    {'id': 'download_window', 'kind': 'pull_window', 'method': 'GET', 'path': '/download', 'side_effects': False, 'replayable': True, 'enabled': True}
+                ],
+                'request': {'params': {}},
+                'response': {'format': 'csv'},
+                'provenance': {'source_type': 'instrument_continuous', 'location_code': 'SC-2560', 'default_timezone': 'America/New_York'},
+            },
+            'transform': {
+                'type': 'mace_webcomm_csv',
+                'input_schema': 'mace_webcomm_csv_v1',
+                'input': {},
+                'identity': {'source_event_key': 'a', 'source_record_key': 'b', 'observation_key': 'c'},
+                'target': {'kind': 'observation_result'},
+                'mappings': [
+                    {'target': 'observed_at', 'source': {'column': 'DateTime'}, 'required': True},
+                    {'target': 'location_code', 'const': 'SC-2560', 'required': True},
+                    {'target': 'parameter', 'const': 'LEVEL', 'required': True},
+                    {'target': 'unit', 'const': 'm', 'required': True},
+                    {'target': 'value', 'source': {'column': 'Level'}, 'required': True},
+                ],
+            },
+        }
+
+
+class FakeInstanceCfg:
+    def __init__(self, config_id='mace-inst-1', template_id='tpl-mace', enabled=True):
+        self.config_id = config_id
+        self.enabled = enabled
+        self.name = 'Mace instance'
+        self.kind = 'instance'
+        self.template_id = template_id
+        self.metadata = {}
+        self.endpoint_config = {}
+        self.transform_config = {}
+        self.instance_bindings = {'username': 'cred:1:username', 'password': 'cred:2:password'}
+        self.instance_overrides = {}
+
+    def to_source_dict(self):
+        return {
+            'version': 2,
+            'source': {'id': self.config_id, 'name': self.name, 'api_name': 'mace_webcomm', 'enabled': self.enabled, 'kind': 'instance', 'template_id': self.template_id},
+            'endpoint': {},
+            'transform': {},
+            'metadata': {},
+            'instance_bindings': self.instance_bindings,
+            'instance_overrides': self.instance_overrides,
+        }
+
+
+class FakeTemplateAwareConfigStore:
+    def __init__(self, recs):
+        self.recs = {r.config_id: r for r in recs}
+
+    def get(self, config_id):
+        return self.recs.get(config_id)
+
+    def parse_record(self, record, *, require_runnable=False):
+        from transducer_ingest.datasources.config import parse_source_config
+        template = None
+        if getattr(record, 'kind', 'instance') == 'instance' and getattr(record, 'template_id', None):
+            tpl = self.get(record.template_id)
+            if tpl is None:
+                raise ConfigError(f"template_id {record.template_id!r} was not found", field='template_id')
+            template = tpl.to_source_dict()
+        return parse_source_config(record.to_source_dict(), path=f'db:{record.config_id}', template=template, require_runnable=require_runnable)
+
+
+def test_default_capability_resolves_template_backed_instance():
+    store = FakeTemplateAwareConfigStore([FakeTemplateCfg(), FakeInstanceCfg()])
+    inst = store.get('mace-inst-1')
+    assert default_capability_for_source(inst, config_store=store) == 'download_window'
+
+
+def test_validate_dataset_demand_payload_resolves_template_backed_instance():
+    store = FakeTemplateAwareConfigStore([FakeTemplateCfg(), FakeInstanceCfg()])
+    rec = validate_dataset_demand_payload(_payload(target_source_id='mace-inst-1', target_capability_id='download_window'), config_store=store)
+    assert rec.target_source_id == 'mace-inst-1'
+    assert rec.target_capability_id == 'download_window'

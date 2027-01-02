@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from .config import parse_source_config
+from .config import parse_source_config, resolve_source_config
 from .config_store import DatasourceConfigRecord
 from .errors import ConfigError
 
@@ -327,7 +327,7 @@ def validate_dataset_demand_payload(
             raise ConfigError(
                 f"target_source_id {target_source_id!r} is disabled", field="target_source_id"
             )
-        source = parse_source_config(cfg.to_source_dict(), path=f"db:{cfg.config_id}")
+        source = _parse_cfg_record(cfg, config_store=config_store, require_runnable=True)
         caps = {c.id: c for c in source.endpoint.capabilities}
         if target_capability_id not in caps:
             raise ConfigError(
@@ -372,8 +372,30 @@ class DatasetDemandStore(Protocol):
     def delete(self, dataset_id: str) -> bool: ...
 
 
-def default_capability_for_source(cfg) -> str | None:
-    source = parse_source_config(cfg.to_source_dict(), path=f"db:{cfg.config_id}")
+def _parse_cfg_record(cfg: Any, *, config_store: Any | None = None, require_runnable: bool = True):
+    # DbConfigStore/Fake stores may provide template-aware parse_record().
+    parse_record = getattr(config_store, "parse_record", None) if config_store is not None else None
+    if callable(parse_record):
+        return parse_record(cfg, require_runnable=require_runnable)
+
+    template = None
+    template_id = getattr(cfg, "template_id", None)
+    kind = getattr(cfg, "kind", "instance")
+    if kind == "instance" and template_id and config_store is not None:
+        tpl = config_store.get(template_id)
+        if tpl is None:
+            raise ConfigError(f"template_id {template_id!r} was not found", field="template_id")
+        template = tpl.to_source_dict()
+    return parse_source_config(
+        cfg.to_source_dict(),
+        path=f"db:{getattr(cfg, 'config_id', '<config>')}",
+        template=template,
+        require_runnable=require_runnable,
+    )
+
+
+def default_capability_for_source(cfg, *, config_store: Any | None = None) -> str | None:
+    source = _parse_cfg_record(cfg, config_store=config_store, require_runnable=True)
     caps = [c for c in source.endpoint.capabilities if c.enabled and c.kind != "push_receive"]
     if not caps:
         return None
@@ -556,7 +578,7 @@ class DbDatasetDemandStore:
                 raise ConfigError(f'target_source_id {source_id!r} is not a runnable instance', field='sources')
             if not cfg.enabled:
                 raise ConfigError(f'target_source_id {source_id!r} is disabled', field='sources')
-            capability_id = default_capability_for_source(cfg)
+            capability_id = default_capability_for_source(cfg, config_store=config_store)
             if not capability_id:
                 raise ConfigError(f'no suitable capability found for source {source_id!r}', field='sources')
             rec = validate_dataset_demand_payload({
